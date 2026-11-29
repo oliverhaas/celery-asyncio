@@ -1006,6 +1006,10 @@ upstream commit it came from.
   failed with `AttributeError: 'Manager' object has no attribute 'warn'` on its
   first retry. The warning is now written to the manager's stderr
   (upstream a5ca4c853)
+- `task_message_from_sig()` from `celery.contrib.testing.mocks` turned a
+  `countdown` or `expires` into a time one hour off when a daylight saving
+  change in the app's timezone fell inside it. It now counts elapsed seconds,
+  as `apply_async()` does
 
 ### Changed
 
