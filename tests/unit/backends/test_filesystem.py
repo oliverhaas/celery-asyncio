@@ -149,6 +149,31 @@ class test_FilesystemBackend:
         assert tb.get(b"key") == b"first"
         assert os.listdir(tb.path) == [b"key"]
 
+    def test_a_write_that_fails_part_way_leaves_the_old_value(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        tb.set(b"key", "old")
+
+        with patch("celery.backends.filesystem.ensure_bytes", side_effect=OSError("disk full")):
+            with pytest.raises(OSError, match="disk full"):
+                tb.set(b"key", "new")
+
+        assert tb.get(b"key") == b"old"
+        assert os.listdir(tb.path) == [b"key"]
+
+    def test_only_one_run_takes_over_a_lapsed_chord_unlock_claim(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        group_id = uuid()
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+        lapsed = tb.get(tb.get_key_for_chord(group_id, ".unlock"))
+
+        with (
+            patch("celery.backends.base.time.time", return_value=time.time() + tb.chord_unlock_claim_lease + 1),
+            patch.object(tb, "get", return_value=lapsed),
+        ):
+            outcomes = [tb.try_claim_chord_unlock(group_id), tb.try_claim_chord_unlock(group_id)]
+
+        assert outcomes == [ChordUnlockClaim.CLAIMED, ChordUnlockClaim.IN_PROGRESS]
+
     def test_only_one_chord_unlock_run_finishes_a_chord(self):
         tb = FilesystemBackend(app=self.app, url=self.url)
         group_id = uuid()

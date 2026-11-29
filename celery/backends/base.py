@@ -1782,7 +1782,9 @@ class BaseKeyValueStoreBackend(Backend):
             claimed_at = 0.0
         if time.time() - claimed_at < self.chord_unlock_claim_lease:
             return ChordUnlockClaim.IN_PROGRESS
-        # The run holding the claim was lost before it finished the chord.
+        # The claim lapsed with its run. Only the run that adds the takeover key replaces it.
+        if not self.add(self.get_key_for_chord(group_id, f".unlock.{claim}"), "1"):
+            return ChordUnlockClaim.IN_PROGRESS
         self.set(key, str(time.time()))
         return ChordUnlockClaim.CLAIMED
 

@@ -441,7 +441,7 @@ upstream commit it came from.
   first run now claims the chord in the result directory. A copy that finds the
   chord dispatched does nothing, and one that finds a claim younger than 60
   seconds polls again; an older claim counts as lost with its worker and is
-  taken over (upstream 9cb646b32)
+  taken over by one copy only (upstream 9cb646b32)
 - When the broker refused the publish of a `chord_unlock` retry, or its retries
   ran out, nothing polled the chord again and its body stayed `PENDING`
   forever. The chord now fails with a `ChordError` that names the cause, and
@@ -815,6 +815,10 @@ upstream commit it came from.
   Sentinel for the master. Both reached `redis.sentinel` through the parent
   package, which the retried import rebuilds without it. They now import from
   the submodule (upstream kombu 9799a6d6)
+- On the filesystem backend a reader could find a result file half written,
+  and a write that failed part way, on a full disk for example, left a
+  truncated file in place of the old value. A value is now written to a
+  separate file and moved into place
 
 #### Transports and connections
 

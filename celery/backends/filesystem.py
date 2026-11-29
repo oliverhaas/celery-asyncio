@@ -4,6 +4,7 @@
 
 import locale
 import os
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from kombu.utils.encoding import ensure_bytes
@@ -89,8 +90,18 @@ class FilesystemBackend(KeyValueStoreBackend):
             pass
 
     def set(self, key, value):
-        with self.open(self._filename(key), "wb") as outfile:
-            outfile.write(ensure_bytes(value))
+        # Moved into place from a staging file, so a reader never sees the file
+        # half written and a failed write leaves the old value.
+        filename = self._filename(key)
+        staging = filename + b".setting-" + uuid().encode()
+        try:
+            with self.open(staging, "wb") as outfile:
+                outfile.write(ensure_bytes(value))
+            os.replace(staging, filename)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                self.unlink(staging)
+            raise
 
     def add(self, key, value):
         # Linked into place from a staging file, so a reader never sees the file half written.
