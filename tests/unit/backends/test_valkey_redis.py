@@ -33,6 +33,9 @@ from celery.exceptions import (
 )
 from celery.result import AsyncResult, GroupResult
 from celery.utils.collections import AttributeDict
+from celery.worker import background, control
+from celery.worker import state as worker_state
+from celery.worker.control import UNSTARTED_STATES
 from tests.unit import conftest
 
 
@@ -123,7 +126,8 @@ class Redis(conftest.MockCallbacks):
             args = list(args)
             for key in keys:
                 payload, expires, count, *args = args
-                protected, args = args[:count], args[count:]
+                only = count < 0
+                listed, args = args[: abs(count)], args[abs(count) :]
                 # Off the keyspace, not self.get(): the script runs on the
                 # server, and a test counting the client's GETs must not see it.
                 stored = self.keyspace.get(key)
@@ -133,7 +137,7 @@ class Redis(conftest.MockCallbacks):
                         status = json.loads(stored)["status"]
                     except (ValueError, TypeError, KeyError):  # fmt: skip
                         status = None
-                if status in protected:
+                if status is not None and (status in listed) != only:
                     won.append(status.encode())
                     continue
                 if expires:
@@ -1563,6 +1567,21 @@ class test_RedisBackend_store_result(basetest_RedisBackend):
         self.b.store_result(task_id, TaskRevokedError("gone"), states.REVOKED)
         assert self.b.get_task_meta(task_id, cache=False)["status"] == states.FAILURE
 
+    @pytest.mark.parametrize("serializer", ["json", "pickle"])
+    @pytest.mark.parametrize(
+        ("stored", "expected"),
+        [(None, states.REVOKED), (states.RECEIVED, states.REVOKED), (states.STARTED, states.STARTED)],
+    )
+    def test_a_revoke_limited_to_unstarted_states(self, serializer, stored, expected):
+        b = self.Backend(app=self.app, serializer=serializer)
+        task_id = uuid()
+        if stored is not None:
+            b.store_result(task_id, None, stored)
+
+        b.mark_as_revoked(task_id, "revoked", overwrite_only=UNSTARTED_STATES)
+
+        assert b.get_task_meta(task_id, cache=False)["status"] == expected
+
     def test_write_dropped_by_the_script_is_logged(self, caplog):
         task_id = uuid()
         self.b.store_result(task_id, "done", states.SUCCESS)
@@ -1712,6 +1731,21 @@ class test_RedisBackend_astore_result:
         await self.b._astore_result(uuid(), "revoked", states.REVOKED)
 
         assert script.await_args.kwargs["args"][2:] == [len(states.READY_STATES), *sorted(states.READY_STATES)]
+
+    async def test_a_worker_revoke_leaves_a_task_started_after_its_check(self):
+        task_id = uuid()
+        await self.b.astore_result(task_id, None, states.STARTED)
+        state = Mock()
+        state.app.backend = self.b
+        stale_read = AsyncMock(return_value={"status": states.PENDING, "result": None})
+        try:
+            with patch.object(self.b, "_aget_task_meta_for", stale_read):
+                control.revoke(state, task_id)
+                await asyncio.gather(*tuple(background._running))
+        finally:
+            worker_state.revoked.discard(task_id)
+
+        assert self.b.get_task_meta(task_id, cache=False)["status"] == states.STARTED
 
     async def test_a_stored_success_survives_a_later_state_when_compressed(self):
         self.app.conf.result_compression = "gzip"

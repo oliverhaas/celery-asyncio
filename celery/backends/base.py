@@ -440,10 +440,18 @@ class Backend:
             return states.READY_STATES
         return {states.SUCCESS}
 
-    def mark_as_revoked(self, task_id, reason="", request=None, store_result=True, state=states.REVOKED):
+    def mark_as_revoked(
+        self, task_id, reason="", request=None, store_result=True, state=states.REVOKED, overwrite_only=None
+    ):
+        """Store the task as revoked and tell its chord.
+
+        `overwrite_only` limits the write to a task whose stored state is one
+        of these; the key/value backends check it when they write, which on
+        Valkey and Redis is one atomic step.
+        """
         exc = TaskRevokedError(reason)
         if store_result:
-            self.store_result(task_id, exc, state, traceback=None, request=request)
+            self.store_result(task_id, exc, state, traceback=None, request=request, overwrite_only=overwrite_only)
         if request and request.chord:
             self.on_chord_part_return(request, state, exc)
 
@@ -1183,11 +1191,15 @@ class Backend:
         """Async version of mark_as_retry."""
         return await self.astore_result(task_id, exc, state, traceback=traceback, request=request)
 
-    async def amark_as_revoked(self, task_id, reason="", request=None, store_result=True, state=states.REVOKED):
+    async def amark_as_revoked(
+        self, task_id, reason="", request=None, store_result=True, state=states.REVOKED, overwrite_only=None
+    ):
         """Async version of mark_as_revoked."""
         exc = TaskRevokedError(reason)
         if store_result:
-            await self.astore_result(task_id, exc, state, traceback=None, request=request)
+            await self.astore_result(
+                task_id, exc, state, traceback=None, request=request, overwrite_only=overwrite_only
+            )
         if request and request.chord:
             await self.aon_chord_part_return(request, state, exc)
 
@@ -1582,13 +1594,23 @@ class BaseKeyValueStoreBackend(Backend):
     def _forget(self, task_id):
         self.delete(self.get_key_for_task(task_id))
 
-    def _store_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
+    def _stored_state_wins(self, stored_state, state, overwrite_only):
+        if overwrite_only is not None:
+            return stored_state not in overwrite_only
+        return stored_state in self.states_not_to_overwrite(state)
+
+    def _store_result(self, task_id, result, state, traceback=None, request=None, overwrite_only=None, **kwargs):
+        """Store the result unless the stored state wins over `state`.
+
+        By default a stored state in :meth:`states_not_to_overwrite` wins.
+        With `overwrite_only`, every stored state wins that is not in it.
+        """
         meta = self._get_result_meta(result=result, state=state, traceback=traceback, request=request)
         meta["task_id"] = bytes_to_str(task_id)
 
         current_meta = self._get_task_meta_for(task_id)
 
-        if current_meta["status"] in self.states_not_to_overwrite(state):
+        if self._stored_state_wins(current_meta["status"], state, overwrite_only):
             return result
 
         try:
@@ -1598,13 +1620,13 @@ class BaseKeyValueStoreBackend(Backend):
 
         return result
 
-    async def _astore_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
+    async def _astore_result(self, task_id, result, state, traceback=None, request=None, overwrite_only=None, **kwargs):
         """Async version of _store_result for KV stores."""
         meta = self._get_result_meta(result=result, state=state, traceback=traceback, request=request)
         meta["task_id"] = bytes_to_str(task_id)
 
         current_meta = await self._aget_task_meta_for(task_id)
-        if current_meta["status"] in self.states_not_to_overwrite(state):
+        if self._stored_state_wins(current_meta["status"], state, overwrite_only):
             return result
 
         try:

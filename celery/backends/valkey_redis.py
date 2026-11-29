@@ -190,15 +190,20 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     _MAX_STR_VALUE_SIZE = 536870912
 
     #: Check-then-SET for any number of results in one round trip. For each key,
-    #: ARGV holds the payload, the TTL in seconds (0 for none), the number of
-    #: states the write must not overwrite and those states. Returns, for each
-    #: key, the stored state when it is one of them, else SETs and returns nil,
-    #: or the error of its GET or SET when that failed. JSON only (cjson).
+    #: ARGV holds the payload, the TTL in seconds (0 for none), a count n and n
+    #: states. With n > 0 the write must not overwrite them; with n < 0 it can
+    #: overwrite only them. A missing key is always written. Per key it returns
+    #: the stored state that kept the write out, nil after a SET, or the error of
+    #: its GET or SET. JSON only (cjson).
     _STORE_RESULTS_LUA = """\
 local won = {}
 local a = 1
 for i = 1, #KEYS do
     local n = tonumber(ARGV[a + 2])
+    local only = n < 0
+    if only then
+        n = -n
+    end
     local status = false
     local existing = redis.pcall('GET', KEYS[i])
     if type(existing) == 'table' then
@@ -207,11 +212,15 @@ for i = 1, #KEYS do
     elseif existing and existing ~= ARGV[a] then
         local ok, decoded = pcall(cjson.decode, existing)
         if ok and type(decoded) == 'table' then
+            local listed = false
             for j = a + 3, a + 2 + n do
                 if decoded.status == ARGV[j] then
-                    status = decoded.status
+                    listed = true
                     break
                 end
+            end
+            if listed ~= only and type(decoded.status) == 'string' then
+                status = decoded.status
             end
         end
     end
@@ -619,7 +628,7 @@ return 1
         """Registered Lua script for atomic _store_result (JSON path)."""
         return self.client.register_script(self._STORE_RESULTS_LUA)
 
-    def _store_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
+    def _store_result(self, task_id, result, state, traceback=None, request=None, overwrite_only=None, **kwargs):
         """Atomic check-then-SET via Lua, the sync twin of :meth:`_astore_result`.
 
         A sync task stores its result through here from its pool thread, and
@@ -630,7 +639,9 @@ return 1
         what the script cannot read.
         """
         if self.serializer != "json" or self.compression:
-            return super()._store_result(task_id, result, state, traceback, request=request, **kwargs)
+            return super()._store_result(
+                task_id, result, state, traceback, request=request, overwrite_only=overwrite_only, **kwargs
+            )
 
         meta = self._get_result_meta(result=result, state=state, traceback=traceback, request=request)
         meta["task_id"] = bytes_to_str(task_id)
@@ -643,18 +654,30 @@ return 1
                 self.get_key_for_task(task_id),
                 encoded,
                 self._expires_seconds(state),
-                sorted(self.states_not_to_overwrite(state)),
+                self._write_guard(state, overwrite_only),
             ),
         )
         if existing is not None:
             self._log_dropped_write(task_id, existing, state)
         return result
 
-    def _run_store_result_script(self, key, encoded, expires, protected_states):
-        (existing,) = self._store_result_script(
-            keys=[key], args=[encoded, expires, len(protected_states), *protected_states]
-        )
+    def _run_store_result_script(self, key, encoded, expires, guard):
+        (existing,) = self._store_result_script(keys=[key], args=[encoded, expires, *guard])
         return self._raise_failed_write(existing)
+
+    def _write_guard(self, state, overwrite_only=None):
+        """The store script's check for a write of `state`: a signed count, then its states.
+
+        By default the count is positive and the states are the stored ones
+        the write must leave alone, see :meth:`states_not_to_overwrite`. With
+        `overwrite_only` the count is negative and the states are the only
+        stored ones the write may replace.
+        """
+        if overwrite_only is None:
+            protected = sorted(self.states_not_to_overwrite(state))
+            return [len(protected), *protected]
+        allowed = sorted(overwrite_only)
+        return [-len(allowed), *allowed]
 
     def _expires_seconds(self, state):
         """The TTL the store script takes for a result in `state`, 0 for none."""
@@ -1084,7 +1107,7 @@ return 1
         """Registered Lua script for atomic _astore_result (JSON path)."""
         return self.async_client.register_script(self._STORE_RESULTS_LUA)
 
-    async def _astore_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
+    async def _astore_result(self, task_id, result, state, traceback=None, request=None, overwrite_only=None, **kwargs):
         """Atomic check-then-SET via Lua when serializer is JSON.
 
         One script call instead of the two round trips used by the
@@ -1099,7 +1122,9 @@ return 1
         fall back to the base implementation.
         """
         if self.serializer != "json" or self.compression:
-            return await super()._astore_result(task_id, result, state, traceback, request=request, **kwargs)
+            return await super()._astore_result(
+                task_id, result, state, traceback, request=request, overwrite_only=overwrite_only, **kwargs
+            )
 
         meta = self._get_result_meta(result=result, state=state, traceback=traceback, request=request)
         meta["task_id"] = bytes_to_str(task_id)
@@ -1108,13 +1133,13 @@ return 1
             self.get_key_for_task(task_id),
             encoded,
             self._expires_seconds(state),
-            sorted(self.states_not_to_overwrite(state)),
+            self._write_guard(state, overwrite_only),
         )
         if existing is not None:
             self._log_dropped_write(task_id, existing, state)
         return result
 
-    async def _astore_batched(self, key, encoded, expires, protected_states):
+    async def _astore_batched(self, key, encoded, expires, guard):
         """Run the store script for one result, together with the others stored alongside it.
 
         A script call per result was a round trip per task, the largest
@@ -1143,7 +1168,7 @@ return 1
             self._store_flushes.add(flush)
             flush.add_done_callback(partial(self._stores_flushed, loop, batch))
         index = len(batch.writes)
-        batch.writes.append((key, encoded, expires, protected_states))
+        batch.writes.append((key, encoded, expires, guard))
         batch.size += len(encoded)
         # Shielded: a task that is cancelled while waiting must not cancel
         # the writes of everyone else in the batch.
@@ -1162,8 +1187,8 @@ return 1
         if self._store_batches.get(loop) is batch:
             del self._store_batches[loop]
         args = []
-        for _, encoded, expires, protected_states in batch.writes:
-            args += (encoded, expires, len(protected_states), *protected_states)
+        for _, encoded, expires, guard in batch.writes:
+            args += (encoded, expires, *guard)
         try:
             won = await self._astore_result_script(keys=[key for key, *_ in batch.writes], args=args)
         except asyncio.CancelledError:

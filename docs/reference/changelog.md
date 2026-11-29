@@ -297,7 +297,10 @@ upstream commit it came from.
   does not stop the task, so it then stored its real result, and a caller that
   read the state in between saw `REVOKED`, and `get()` raised
   `TaskRevokedError`, for a task that went on to succeed. A revoke now stores
-  `REVOKED` only for a task that has not started (upstream bff6c2f53)
+  `REVOKED` only for a task that has not started. On Valkey and Redis the check
+  and the write are one step, so a task that starts between them keeps its
+  state; the other key/value backends check just before they write
+  (upstream bff6c2f53)
 - A lost broker connection logged its full traceback at warning level, so
   application log handlers such as Sentry reported every reconnect as an error.
   The warning now names the error, and the traceback is logged at debug level

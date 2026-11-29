@@ -7,6 +7,7 @@ import pytest
 
 from celery import states, uuid
 from celery.backends.valkey_redis import RedisBackend
+from celery.worker.control import UNSTARTED_STATES
 from kombu.transport._valkey_redis_compat import get_all_channel_errors
 
 
@@ -19,7 +20,7 @@ def backend(app):
 
 @pytest.fixture
 def task_ids(backend):
-    task_ids = [uuid(), uuid()]
+    task_ids = [uuid(), uuid(), uuid()]
     yield task_ids
     for task_id in task_ids:
         backend.delete(backend.get_key_for_task(task_id))
@@ -48,7 +49,7 @@ class test_store_result_script:
         assert backend.get_result(task_id) == 1
 
     async def test_a_key_of_another_type_fails_only_its_own_write(self, backend, task_ids):
-        wrong, right = task_ids
+        wrong, right, _ = task_ids
         backend.client.rpush(backend.get_key_for_task(wrong), "x")
 
         failed, stored = await asyncio.gather(
@@ -64,3 +65,19 @@ class test_store_result_script:
         assert backend.get_result(right) == 2
         with pytest.raises(get_all_channel_errors(), match="WRONGTYPE"):
             backend.store_result(wrong, 1, states.SUCCESS)
+
+    async def test_a_revoke_limited_to_unstarted_states_leaves_a_started_task(self, backend, task_ids):
+        started, unstarted, done = task_ids
+        backend.store_result(started, None, states.STARTED)
+        backend.store_result(unstarted, None, states.RECEIVED)
+
+        await asyncio.gather(
+            backend.amark_as_revoked(started, "revoked", overwrite_only=UNSTARTED_STATES),
+            backend.amark_as_revoked(unstarted, "revoked", overwrite_only=UNSTARTED_STATES),
+            backend.astore_result(done, 1, states.SUCCESS),
+        )
+        await backend.async_client.aclose(close_connection_pool=True)
+
+        assert backend.get_state(started) == states.STARTED
+        assert backend.get_state(unstarted) == states.REVOKED
+        assert backend.get_result(done) == 1

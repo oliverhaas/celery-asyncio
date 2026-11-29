@@ -264,14 +264,16 @@ async def _amark_revoked(app_backend, task_ids, requests_by_id):
         if isinstance(backend, DisabledBackend):
             continue
         try:
-            # Only the key/value backends have an async reader.
+            # Another worker can be running the task, or it has finished.
+            # Its state is then not this worker's to change.
             if isinstance(backend, BaseKeyValueStoreBackend):
-                stored_state = (await backend._aget_task_meta_for(task_id))["status"]
-            else:
-                stored_state = await asyncio.to_thread(backend.get_state, task_id)
-            if stored_state not in UNSTARTED_STATES:
-                # Another worker runs the task (STARTED, or a custom state it set)
-                # or it has finished, so its state is not this worker's to change.
+                # The write checks the stored state itself, so a task another
+                # worker starts in the meantime keeps its state.
+                await backend.amark_as_revoked(
+                    task_id, reason="revoked", store_result=True, overwrite_only=UNSTARTED_STATES
+                )
+                continue
+            if await asyncio.to_thread(backend.get_state, task_id) not in UNSTARTED_STATES:
                 continue
             await backend.amark_as_revoked(task_id, reason="revoked", store_result=True)
         except Exception as exc:

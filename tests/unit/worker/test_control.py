@@ -571,7 +571,9 @@ class test_ControlPanel:
         await self.panel.handle_message(m, None)
         await asyncio.gather(*tuple(background._running))
 
-        self.app.backend.amark_as_revoked.assert_awaited_once_with(tid, reason="revoked", store_result=True)
+        self.app.backend.amark_as_revoked.assert_awaited_once_with(
+            tid, reason="revoked", store_result=True, overwrite_only=control.UNSTARTED_STATES
+        )
 
     async def test_revoke_leaves_the_state_of_a_task_another_worker_runs(self):
         started, progress, unstarted = uuid(), uuid(), uuid()
