@@ -682,6 +682,10 @@ upstream commit it came from.
 - `@shared_task` applied twice to the same function made the app fail at
   finalize with a confusing `NotRegistered` error. It now raises a `TypeError`
   that says to remove the extra decorator (upstream 121eb7917)
+- `app.conf.value_set_for()` returned false for a setting given with the
+  app's namespace prefix, such as `CELERY_BROKER_URL`, or under its old name,
+  such as `BROKER_URL`, and for any setting asked for before the configuration
+  was read. It now finds a setting under each of its names
 
 #### Tasks
 

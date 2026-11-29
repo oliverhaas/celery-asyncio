@@ -137,10 +137,13 @@ class Settings(ConfigurationView):
 
     def without_defaults(self):
         """Return the current configuration, but without defaults."""
-        # the last stash is the default settings, so just skip that
-        return Settings({}, self.maps[:-1])
+        # the last stash is the default settings, so just skip that.
+        # The prefix and the old names still find a setting stored under them.
+        return Settings({}, self.maps[:-1], keys=self._keys, prefix=self.prefix)
 
     def value_set_for(self, key):
+        """Return true if the configuration sets `key`, under any of its names."""
+        self.finalize()
         return key in self.without_defaults()
 
     def find_option(self, name, namespace=""):

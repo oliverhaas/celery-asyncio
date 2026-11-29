@@ -48,6 +48,23 @@ class test_Settings:
 
         assert name in self.app.conf
 
+    @pytest.mark.parametrize("configured", [False, True], ids=["pending", "configured"])
+    @pytest.mark.parametrize(
+        "namespace,config",
+        [
+            (None, {"task_always_eager": True}),
+            ("CELERY", {"CELERY_TASK_ALWAYS_EAGER": True}),
+            (None, {"CELERY_ALWAYS_EAGER": True}),
+        ],
+        ids=["new-name", "namespaced", "old-name"],
+    )
+    def test_value_set_for_finds_a_setting_under_any_of_its_names(self, configured, namespace, config):
+        with self.Celery(set_as_current=False) as app:
+            app.config_from_object(config, namespace=namespace, force=configured)
+
+            assert app.conf.value_set_for("task_always_eager")
+            assert not app.conf.value_set_for("task_eager_propagates")
+
     @pytest.mark.parametrize("copy_settings", [copy, methodcaller("copy")], ids=["copy", "method"])
     @pytest.mark.parametrize("configured", [False, True], ids=["pending", "configured"])
     @pytest.mark.parametrize(
