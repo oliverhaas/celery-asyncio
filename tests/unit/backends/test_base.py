@@ -440,6 +440,7 @@ class DictBackend(BaseBackend):
     def _get_task_meta_for(self, task_id):
         if task_id == "task-exists":
             return {"result": "task"}
+        return {"status": states.PENDING, "result": None}
 
     def _delete_group(self, group_id):
         self._data.pop(group_id, None)
@@ -861,6 +862,83 @@ class test_BaseBackend_dict:
 
         assert sent == called
 
+    @pytest.mark.parametrize("kind", ["task", "group", "chord"])
+    def test_chord_error_from_stack_fails_the_chain_after_the_callback(self, kind):
+        callbacks = {
+            "task": signature("body", options={"task_id": "body-id"}),
+            "group": group([signature("x1", options={"task_id": "x1-id"})]),
+            "chord": chord([signature("h1")], signature("body", options={"task_id": "body-id"})),
+        }
+        callback = callbacks[kind]
+        callback.options["chain"] = [chord([signature("h2")], signature("after", options={"task_id": "after-id"}))]
+
+        with (
+            patch.object(self.b, "store_result") as store_result,
+            patch.object(self.b, "_handle_group_chord_error"),
+        ):
+            try:
+                raise ValueError("header failed")
+            except ValueError as exc:
+                self.b.chord_error_from_stack(callback, exc=exc)
+
+        failed = {c.args[0]: c.args[2] for c in store_result.call_args_list}
+        assert failed["after-id"] == states.FAILURE
+
+    def test_chord_error_from_stack_resolves_the_current_exception_for_the_chain(self):
+        after = signature("after", options={"task_id": "after-id"})
+        callback = signature("body", options={"task_id": "body-id", "chain": [after]})
+
+        with patch.object(self.b, "store_result") as store_result:
+            try:
+                raise ValueError("header failed")
+            except ValueError:
+                self.b.chord_error_from_stack(callback)
+
+        stored = {c.args[0]: c.args[1] for c in store_result.call_args_list}
+        assert isinstance(stored["after-id"], ValueError)
+
+    def test_chord_error_from_stack_fails_the_chain_with_the_errback_error(self):
+        after = signature("after", options={"task_id": "after-id"})
+        callback = signature("body", options={"task_id": "body-id", "chain": [after]})
+
+        with (
+            patch.object(self.b, "store_result") as store_result,
+            patch.object(self.b, "_call_task_errbacks", side_effect=KeyError("errback crashed")),
+        ):
+            self.b.chord_error_from_stack(callback, exc=ValueError("header failed"))
+
+        stored = {c.args[0]: type(c.args[1]) for c in store_result.call_args_list}
+        assert stored == {"body-id": KeyError, "after-id": KeyError}
+
+    def test_chord_error_from_stack_returns_a_chained_chord_part_once(self):
+        member = signature("member", options={"task_id": "member-id", "chord": signature("outer"), "group_id": "gid"})
+        callback = signature("body", options={"task_id": "body-id", "chain": [member]})
+
+        with (
+            patch.object(self.b, "store_result"),
+            patch.object(self.b, "get_state", side_effect=[states.PENDING, states.FAILURE]),
+            patch.object(self.b, "on_chord_part_return") as part_return,
+        ):
+            self.b.chord_error_from_stack(callback, exc=ValueError("header failed"))
+            self.b.chord_error_from_stack(callback, exc=ValueError("header failed"))
+
+        part_return.assert_called_once()
+        assert part_return.call_args.args[0].id == "member-id"
+
+    async def test_amark_as_failure_returns_a_chained_chord_part_once(self):
+        member = signature("member", options={"task_id": "member-id", "chord": signature("outer"), "group_id": "gid"})
+        request = Context(chain=[member], errbacks=[])
+
+        with (
+            patch.object(self.b, "astore_result"),
+            patch.object(self.b, "get_state", side_effect=[states.PENDING, states.FAILURE]),
+            patch.object(self.b, "aon_chord_part_return") as part_return,
+        ):
+            await self.b.amark_as_failure("fail-id", ValueError("boom"), request=request)
+            await self.b.amark_as_failure("fail-id", ValueError("boom"), request=request)
+
+        part_return.assert_awaited_once()
+
     def test_exception_to_python_when_None(self):
         b = BaseBackend(app=self.app)
         assert b.exception_to_python(None) is None
@@ -1181,7 +1259,7 @@ class test_BaseBackend_dict:
         frozen_group.revoke = Mock()
         return frozen_group
 
-    def _setup_group_chord_error_test(self, exc=None, errbacks=None, task_ids=None):
+    def _setup_group_chord_error_test(self, exc=None, errbacks=None, task_ids=None, task_errbacks=None):
         """Common setup for group chord error tests."""
         if exc is None:
             exc = ValueError("test error")
@@ -1189,6 +1267,8 @@ class test_BaseBackend_dict:
             errbacks = []
         if task_ids is None:
             task_ids = ["task-id-1"]
+        if task_errbacks is None:
+            task_errbacks = [[] for _ in task_ids]
 
         backend = Mock()
         backend._call_task_errbacks = Mock()
@@ -1197,6 +1277,10 @@ class test_BaseBackend_dict:
 
         group_callback = Mock(spec=group)
         group_callback.options = {"link_error": errbacks}
+        group_callback.tasks = [
+            signature("test.task", options={"task_id": task_id, "link_error": task_eb})
+            for task_id, task_eb in zip(task_ids, task_errbacks, strict=True)
+        ]
 
         frozen_group = self._create_mock_frozen_group(task_ids=task_ids)
         group_callback.freeze.return_value = frozen_group
@@ -1274,6 +1358,77 @@ class test_BaseBackend_dict:
         fake_request = backend._call_task_errbacks.call_args[0][0]
         assert fake_request.errbacks == [errback]
 
+    def test_handle_group_chord_error_calls_errbacks_of_each_task(self):
+        b, backend, group_callback, frozen_group, exc = self._setup_group_chord_error_test(
+            errbacks=["group-eb", "shared-eb"],
+            task_ids=["task-id-1", "task-id-2"],
+            task_errbacks=[["own-eb", "shared-eb"], []],
+        )
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        errbacks = {c[0][0].id: c[0][0].errbacks for c in backend._call_task_errbacks.call_args_list}
+        assert errbacks == {
+            "task-id-1": ["own-eb", "shared-eb", "group-eb"],
+            "task-id-2": ["group-eb", "shared-eb"],
+        }
+
+    def test_handle_group_chord_error_errbacks_given_as_a_signature(self):
+        b, backend, group_callback, frozen_group, exc = self._setup_group_chord_error_test(
+            errbacks=signature("group.eb"),
+            task_ids=["task-id-1", "task-id-2"],
+            task_errbacks=[signature("own.eb"), []],
+        )
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        errbacks = {c[0][0].id: c[0][0].errbacks for c in backend._call_task_errbacks.call_args_list}
+        assert errbacks == {
+            "task-id-1": [signature("own.eb"), signature("group.eb")],
+            "task-id-2": [signature("group.eb")],
+        }
+
+    def test_handle_group_chord_error_calls_errbacks_of_chord_in_group(self):
+        eb, own = signature("eb"), signature("own")
+        group_callback = group(
+            chord([signature("header")], signature("body", link_error=[eb])),
+            chord(
+                [signature("header")],
+                group(signature("body", link_error=[own, eb]), signature("body", link_error=[eb])),
+            ).set(link_error=[signature("chord.eb")]),
+            chord([signature("header")], chord([signature("header")], signature("body", link_error=[eb]))),
+            signature("task", link_error=[eb]),
+            app=self.app,
+        )
+        backend = Mock()
+
+        with patch.object(GroupResult, "revoke"):
+            self.b._handle_group_chord_error(group_callback, backend, ValueError())
+
+        calls = [c[0][0] for c in backend._call_task_errbacks.call_args_list]
+        member, group_member, chord_member, task = group_callback.tasks
+        assert [request.id for request in calls] == [
+            member.body.id,
+            group_member.body.id,
+            chord_member.body.body.id,
+            task.id,
+        ]
+        assert [request.errbacks for request in calls] == [[eb], [signature("chord.eb"), own, eb], [eb], [eb]]
+
+    def test_handle_group_chord_error_chord_without_body_in_group(self):
+        b, backend, group_callback, frozen_group, exc = self._setup_group_chord_error_test(
+            task_ids=["task-id-1", "task-id-2"],
+        )
+        group_callback.tasks = [
+            chord([signature("header")]),
+            signature("task", task_id="task-id-2", link_error=["own-eb"]),
+        ]
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        errbacks = {c[0][0].id: c[0][0].errbacks for c in backend._call_task_errbacks.call_args_list}
+        assert errbacks == {"task-id-1": [], "task-id-2": ["own-eb"]}
+
     def test_handle_group_chord_error_cleanup_exception_handling(self):
         """Test _handle_group_chord_error handles cleanup exceptions gracefully."""
         b = self.b
@@ -1302,6 +1457,9 @@ class test_BaseBackend_dict:
         # Mock group callback
         group_callback = Mock(spec=group)
         group_callback.options = {"link_error": []}
+        group_callback.tasks = [
+            signature("test.task", options={"task_id": task_id}) for task_id in ("task-id-1", "task-id-2")
+        ]
 
         # Mock frozen group with multiple results
         mock_result1 = Mock()
@@ -1860,6 +2018,16 @@ class test_DisabledBackend:
     def test_is_disabled(self):
         with pytest.raises(NotImplementedError):
             DisabledBackend(self.app).get_state("foo")
+
+    def test_mark_as_failure_with_a_plain_chain(self):
+        request = Context(chain=[signature("after", options={"task_id": "after-id"})], errbacks=[])
+
+        DisabledBackend(self.app).mark_as_failure("fail-id", ValueError("boom"), request=request)
+
+    async def test_amark_as_failure_with_a_plain_chain(self):
+        request = Context(chain=[signature("after", options={"task_id": "after-id"})], errbacks=[])
+
+        await DisabledBackend(self.app).amark_as_failure("fail-id", ValueError("boom"), request=request)
 
     @pytest.mark.celery(result_backend="disabled")
     def test_state_and_exists_report_no_backend(self):

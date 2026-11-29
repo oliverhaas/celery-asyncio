@@ -77,6 +77,117 @@ def _is_empty_chain(task):
     return isinstance(task, _chain) and not task.tasks
 
 
+def _merge_chain_step(steps, other, clone_other=True):
+    """Add *other* to the list *steps* by the rules of `_chain.__or__`.
+
+    Returns *steps*, a result that is not a chain, or NotImplemented.
+    """
+    if _is_empty_group(other):
+        return steps
+    if isinstance(other, group):
+        other = maybe_unroll_group(other)
+        if not isinstance(other, group):
+            return _merge_chain_step(steps, other, clone_other)
+        if not steps:
+            return other
+        if isinstance(steps[-1], chord):
+            steps[-1].body = steps[-1].body | other
+            return steps
+        steps.append(other.clone() if clone_other else other)
+        return steps
+    if isinstance(other, _chain):
+        inner = other.unchain_tasks()
+        remaining = iter(inner)
+        for position, task in enumerate(remaining):
+            result = _merge_chain_step(steps, task, clone_other or position != len(inner) - 1)
+            if result is NotImplemented:
+                return result
+            if result is not steps:
+                return reduce(operator.or_, remaining, result)
+        return steps
+    if isinstance(other, Signature):
+        if steps and isinstance(steps[-1], group):
+            # No chord-after-chord collapse as in `_chain.__or__`: a group is never appended after a chord.
+            steps[-1] = chord(steps[-1], other.clone() if clone_other else other)
+            return steps
+        if steps and isinstance(steps[-1], chord) and not isinstance(other, chord):
+            steps[-1].body = steps[-1].body | other
+            return steps
+        steps.append(other.clone() if clone_other else other)
+        return steps
+    return NotImplemented
+
+
+def _fold_chain(tasks):
+    """Return ``reduce(operator.or_, tasks, _chain())``, cloning each task once instead of on every step."""
+    tasks = list(tasks)
+    steps = []
+    remaining = iter(tasks)
+    for position, task in enumerate(remaining):
+        # `|` never clones its right-hand side, so the last task stays the caller's object.
+        result = _merge_chain_step(steps, task, position != len(tasks) - 1)
+        if result is NotImplemented:
+            return reduce(operator.or_, tasks, _chain())
+        if result is not steps:
+            # An empty chain followed by a group yields the group, which composes through its own `|`.
+            return reduce(operator.or_, remaining, result)
+    # unchain_tasks() gives every task of an inner chain the same errback object; clone to separate them.
+    return _chain([step.clone() for step in steps[:-1]] + steps[-1:])
+
+
+_HEADER_DELAY_OPTIONS = ("countdown", "eta")
+
+
+def _is_chain_led_by_task(body):
+    """Return True if the body is a chain whose first step is not a group.
+
+    A group followed by chain steps runs them once per member, so such a
+    chain must stay a single chord body.
+    """
+    return isinstance(body, _chain) and bool(body.tasks) and not isinstance(body.tasks[0], group)
+
+
+# Options of a chain that _chain.run consumes itself instead of passing them on to its first task.
+_CHAIN_RUN_OPTIONS = frozenset(
+    {"chord", "group_id", "group_index", "link", "link_error", "parent_id", "root_id", "task_id"}
+)
+
+
+def _first_task_options(chain_):
+    """Return the options a chain passes on to its first task when run."""
+    return {k: v for k, v in chain_.options.items() if k not in _CHAIN_RUN_OPTIONS}
+
+
+def _clear_chord_option(sig):
+    """Remove the chord callback from the terminal tasks of a signature."""
+    sig.options.pop("chord", None)
+    if isinstance(sig, group):
+        for task in sig.tasks:
+            _clear_chord_option(task)
+    elif isinstance(sig, _chain) and sig.tasks:
+        _clear_chord_option(sig.tasks[-1])
+    elif isinstance(sig, _chord) and sig.body is not None:
+        _clear_chord_option(sig.body)
+
+
+def _strip_chord_header_links(sig):
+    """Remove redundant header callbacks from an execution copy.
+
+    A pending chord already carries its body in kwargs. Freezing also puts
+    that body on every header task, multiplying JSON message sizes for
+    nested chords. run() restores these callbacks when the header is sent.
+    Keep public freeze() unchanged and only strip copies being dispatched.
+    """
+    if isinstance(sig, _chord):
+        _clear_chord_option(sig.tasks)
+        _strip_chord_header_links(sig.tasks)
+        if sig.body is not None:
+            _strip_chord_header_links(sig.body)
+    elif isinstance(sig, (group, _chain)):
+        for task in sig.tasks:
+            _strip_chord_header_links(task)
+
+
 def task_name_from(task):
     return getattr(task, "name", task)
 
@@ -366,7 +477,7 @@ class Signature(dict):
             super().__init__(
                 task=task_name,
                 args=tuple(args or ()),
-                kwargs=kwargs or {},
+                kwargs=dict(kwargs) if kwargs else {},
                 options=dict(options or {}, **ex),
                 subtask_type=subtask_type,
                 immutable=immutable,
@@ -847,6 +958,9 @@ class Signature(dict):
         if isinstance(other, _chain):
             # task | chain -> chain
             return _chain(seq_concat_seq((self,), other.unchain_tasks()), app=self._app)
+        if _is_empty_group(other):
+            # task | empty group -> task: a task after it would otherwise make it a chord's empty header.
+            return self
         if isinstance(other, group):
             # unroll group with one member
             other = maybe_unroll_group(other)
@@ -1108,12 +1222,38 @@ class _chain(Signature):
         # Clone chain's tasks assigning signatures from link_error
         # to each task and adding the chain's links to the last task.
         tasks = [t.clone() for t in self.tasks]
+        if not tasks:
+            # An empty chain never runs, so its callbacks never fire.
+            return tasks
         for sig in maybe_list(self.options.get("link")) or []:
             tasks[-1].link(sig)
         for sig in maybe_list(self.options.get("link_error")) or []:
             for task in tasks:
                 task.link_error(sig)
         return tasks
+
+    def _unroll_chords(self, app=None):
+        """Split nested chord bodies before freezing.
+
+        This mutates the chain in place; call it only on an execution copy.
+        """
+        app = app or self.app
+        if self._use_link or (self._use_link is None and app.conf.task_protocol == 1):
+            # A failed header needs the whole body to reach the final result
+            # when callbacks, rather than the chain message field, link tasks.
+            return
+        pending = deque(self.tasks)
+        tasks = []
+        while pending:
+            task = pending.popleft()
+            if isinstance(task, _chain):
+                task = task.clone()
+                task._unroll_chords(app)
+            if isinstance(task, _chord) and _is_chain_led_by_task(task.body):
+                pending.extendleft(reversed(task._unroll_body()))
+            else:
+                tasks.append(task)
+        self.tasks = tasks
 
     def _prepare_apply_async(self, args=None, kwargs=None, **options):
         """Prepare arguments for apply_async without performing I/O.
@@ -1402,6 +1542,9 @@ class _chain(Signature):
 
         # The walk below hands the partial args to the step it pops last, so
         # that step has to be a task and not an empty group or a nested chain.
+        # When only empty chains follow the empty groups, they are spliced
+        # away, so the last stripped group is put back to give a result.
+        stripped_group = None
         while steps:
             head = steps[0]
             if not isinstance(head, abstract.CallableSignature):
@@ -1415,9 +1558,11 @@ class _chain(Signature):
             if isinstance(head, group):
                 head = steps[0] = maybe_unroll_group(head)
                 if len(steps) > 1 and _is_empty_group(head):
-                    steps.popleft()
+                    stripped_group = steps.popleft()
                     continue
             break
+        if stripped_group is not None and not steps:
+            steps.append(stripped_group)
 
         # optimization: now the pop func is a local variable
         steps_pop = steps.pop
@@ -1453,6 +1598,12 @@ class _chain(Signature):
                 if _is_empty_group(task) and (steps or prev_task):
                     continue
 
+            if clone and isinstance(task, chord) and _is_chain_led_by_task(task.body):
+                # Freezing (clone=False) assigns ids to the tasks in place and
+                # keeps the chain as written.
+                steps_extend(task._unroll_body())
+                continue
+
             # first task gets partial args from chain
             if clone:
                 if is_first_task:
@@ -1473,7 +1624,7 @@ class _chain(Signature):
                 # for chords we freeze by pretending it's a normal
                 # signature instead of a group.
                 tasks.pop()
-                results.pop()
+                body_res = results.pop()
                 try:
                     task = chord(
                         task,
@@ -1495,12 +1646,20 @@ class _chain(Signature):
                     )
                 # prev_task has to be reset after the pop above, so that a
                 # chord is not linked to its own body under use_link /
-                # task_protocol 1. prev_res must NOT be: it is deliberately a
-                # GroupResult when the previous step was a group, and
-                # overwriting it collapses the fan-out that as_tuple() then
-                # serializes, so a chain of consecutive groups round-trips as a
-                # single result (upstream a094d2a89, issue #8903).
+                # task_protocol 1.
                 prev_task = tasks[-1] if tasks else None
+                # The rest of the chain is linked to the body's result,
+                # directly or through the GroupResult of a following chord.
+                # Link that node to the chord's result below instead: linked
+                # to both, the body's id is in the result tree twice (#9608),
+                # which chord.freeze() rejects (#8890). A GroupResult stays
+                # prev_res, so as_tuple() keeps its fan-out (#8903).
+                node = results[-1] if results else None
+                while node is not None and node.parent is not body_res:
+                    node = node.parent
+                if node is not None:
+                    node.parent = None
+                    prev_res = node
 
             if is_last_task:
                 # chain(task_id=id) means task id is set for the last task
@@ -1553,6 +1712,9 @@ class _chain(Signature):
         # id=None as a chord body makes get_key_for_task(None) raise in the
         # error handler (upstream 72e9240aa, issue #4834).
         self.id = results[0].id if results else last_task_id
+        if clone:
+            for task in tasks:
+                _strip_chord_header_links(task)
         return tasks, results
 
     def apply(self, args=None, kwargs=None, **options):
@@ -1560,13 +1722,17 @@ class _chain(Signature):
         kwargs = kwargs or {}
         last, (fargs, fkwargs) = None, (args, kwargs)
         tasks = list(self.tasks)
+        task_options, link, last_index = self._eager_link_options(tasks, options)
         for index, task in enumerate(tasks):
             # An empty group is a no-op, unless nothing else in the chain runs.
             if _is_empty_group(task) and (index < len(tasks) - 1 or last is not None):
                 continue
+            clone = task.clone()
+            if link and index == last_index:
+                _extend_eager_link(clone, link)
             # apply() takes the args because clone() folds them into the
             # kwargs, where a nested chain or chord keeps only its tasks.
-            res = task.clone().apply((last.get(),) if last else fargs, fkwargs, **dict(self.options, **options))
+            res = clone.apply((last.get(),) if last else fargs, fkwargs, **task_options)
             res.parent, last, (fargs, fkwargs) = last, res, (None, None)
             # Ignore and Reject both mean "this task produced no result". A
             # non-eager chain stops there because the next step is only sent
@@ -1577,6 +1743,20 @@ class _chain(Signature):
                 break
         return last
 
+    def _eager_link_options(self, tasks, options):
+        """Split the chain's link off the options that apply() gives every task.
+
+        As in run(), the link fires once, on the last task that runs: the last
+        non-empty one. link_error stays on every task, as on a worker.
+        """
+        task_options = dict(self.options, **options)
+        link = task_options.pop("link", None)
+        last_index = max(
+            (index for index, task in enumerate(tasks) if not _is_empty_group(task)),
+            default=len(tasks) - 1,
+        )
+        return task_options, link, last_index
+
     async def aapply(self, args=None, kwargs=None, **options):
         """Async version of :meth:`apply`.
 
@@ -1586,12 +1766,14 @@ class _chain(Signature):
         kwargs = kwargs or {}
         last, (fargs, fkwargs) = None, (args, kwargs)
         tasks = list(self.tasks)
+        task_options, link, last_index = self._eager_link_options(tasks, options)
         for index, task in enumerate(tasks):
             if _is_empty_group(task) and (index < len(tasks) - 1 or last is not None):
                 continue
-            res = await task.clone().aapply(
-                (await last.aget(),) if last else fargs, fkwargs, **dict(self.options, **options)
-            )
+            clone = task.clone()
+            if link and index == last_index:
+                _extend_eager_link(clone, link)
+            res = await clone.aapply((await last.aget(),) if last else fargs, fkwargs, **task_options)
             res.parent, last, (fargs, fkwargs) = last, res, (None, None)
             # See the note in apply(): an ignored or rejected step ends the
             # chain here just as it does on a worker (upstream 1d563dafb).
@@ -1604,8 +1786,10 @@ class _chain(Signature):
         app = self._app
         if app is None:
             try:
-                app = self.tasks[0]._app
-            except LookupError:
+                app = self.tasks[0].app
+            except LookupError, AttributeError:
+                # An empty chain, or a nested chain or group whose first task
+                # is still a dict and cannot resolve an app until it is frozen.
                 pass
         return app or current_app
 
@@ -1669,7 +1853,7 @@ class chain(_chain):
         if not kwargs and tasks:
             if len(tasks) != 1 or is_list(tasks[0]):
                 tasks = tasks[0] if len(tasks) == 1 else tasks
-                new_instance = reduce(operator.or_, tasks, _chain())
+                new_instance = _fold_chain(tasks)
                 if cls != chain and isinstance(new_instance, _chain) and not isinstance(new_instance, cls):
                     return super().__new__(cls, new_instance.tasks, **kwargs)
                 return new_instance
@@ -1691,15 +1875,18 @@ class _basemap(Signature):
         """Prepare arguments for apply_async without performing I/O."""
         args = args or ()
         kwargs = kwargs or {}
+        # Options stored on the signature (.set(), .link(), freeze()) are
+        # merged with the call's, as in Signature.apply_async.
+        call_options = {k: v for k, v in opts.items() if v is not None}
+        _, _, options = self._merge(options=call_options)
+        options["route_name"] = options.pop("route_name", None) or task_name_from(self.kwargs.get("task"))
         task, it = self._unpack_args(self.kwargs)
-        return task, list(it), opts
+        return task, list(it), options
 
     def apply_async(self, args=None, kwargs=None, **opts):
         # need to evaluate generators
-        task, it_list, opts = self._prepare_apply_async(args=args, kwargs=kwargs, **opts)
-        return self.type.apply_async(
-            (), {"task": task, "it": it_list}, route_name=task_name_from(self.kwargs.get("task")), **opts
-        )
+        task, it_list, options = self._prepare_apply_async(args=args, kwargs=kwargs, **opts)
+        return self.type.apply_async((), {"task": task, "it": it_list}, **options)
 
     async def aapply_async(self, args=None, kwargs=None, **opts):
         """Async version of :meth:`apply_async`.
@@ -1709,10 +1896,8 @@ class _basemap(Signature):
 
         Arguments and return value are the same as :meth:`apply_async`.
         """
-        task, it_list, opts = self._prepare_apply_async(args=args, kwargs=kwargs, **opts)
-        return await self.type.aapply_async(
-            (), {"task": task, "it": it_list}, route_name=task_name_from(self.kwargs.get("task")), **opts
-        )
+        task, it_list, options = self._prepare_apply_async(args=args, kwargs=kwargs, **opts)
+        return await self.type.aapply_async((), {"task": task, "it": it_list}, **options)
 
 
 @Signature.register_type()
@@ -1789,11 +1974,22 @@ class chunks(Signature):
         return cls(task, it, n, app=app)()
 
 
+# Options that belong to the group itself, not to the tasks in it.
+_GROUP_ONLY_OPTIONS = frozenset({"task_id", "group_id", "group_index", "chord"})
+
+
 def _maybe_group(tasks, app):
     if isinstance(tasks, dict):
         tasks = signature(tasks, app=app)
 
-    if isinstance(tasks, (group, _chain)):
+    if isinstance(tasks, group):
+        # The group itself is dropped here, so give its execution options
+        # (countdown, queue, ...) to its tasks, as group.apply_async() would.
+        options = {k: v for k, v in tasks.options.items() if k not in _GROUP_ONLY_OPTIONS}
+        tasks = tasks.tasks
+        if options:
+            tasks = _give_options(tasks, options, app)
+    elif isinstance(tasks, _chain):
         tasks = tasks.tasks
     elif isinstance(tasks, abstract.CallableSignature):
         tasks = [tasks]
@@ -1802,6 +1998,26 @@ def _maybe_group(tasks, app):
     else:
         tasks = [signature(t, app=app) for t in tasks]
     return tasks
+
+
+def _give_options(tasks, options, app):
+    """Clone ``tasks`` with ``options``, going into nested groups.
+
+    group.apply_async() unrolls nested groups into their tasks, so their
+    tasks get the options too. A chain gets them as a whole, as it does there.
+    """
+
+    def give(task):
+        task = maybe_signature(task, app=app)
+        if isinstance(task, group):
+            task = task.clone()
+            task.tasks = _give_options(task.tasks, options, app)
+            return task
+        return task.clone(**options)
+
+    if isinstance(tasks, _regen):
+        return regen(give(t) for t in tasks)
+    return [give(t) for t in tasks]
 
 
 @Signature.register_type()
@@ -2315,7 +2531,7 @@ class group(Signature):
         try:
             gid = opts["task_id"]
         except KeyError:
-            gid = opts["task_id"] = group_id or uuid()
+            gid = opts["task_id"] = uuid()
         if group_id:
             opts["group_id"] = group_id
         if chord:
@@ -2427,7 +2643,8 @@ class group(Signature):
         if app is None:
             try:
                 app = self.tasks[0].app
-            except LookupError:
+            except LookupError, AttributeError:
+                # An empty group, or a first task that is still a dict.
                 pass
         return app if app is not None else current_app
 
@@ -2635,18 +2852,34 @@ class _chord(Signature):
         args = tuple(args) + tuple(self.args) if args and not self.immutable else self.args
         body = kwargs.pop("body", None) or self.kwargs["body"]
         kwargs = dict(self.kwargs["kwargs"], **kwargs)
-        body = body.clone(**options)
+        # countdown/eta delay the header: as a run() keyword countdown is the chord_unlock retry interval.
+        header_delay = {key: options.pop(key) for key in _HEADER_DELAY_OPTIONS if options.get(key) is not None}
+        # Cloning with link= would replace the body's own callbacks: run() adds them to the body instead.
+        callbacks = {key: options.pop(key) for key in ("link", "link_error") if key in options}
+        body = body.clone(**self._body_options(options))
         app = self._get_app(body)
-        tasks = (
-            self.tasks.clone()
-            if isinstance(self.tasks, group)
-            else group(self.tasks, app=app, task_id=self.options.get("task_id", uuid()))
-        )
+        if app.conf.task_always_eager:
+            # apply() does not read the chord's options, unlike run().
+            body = self._add_body_callbacks(body, dict(self.options, **callbacks))
+        tasks = self.tasks
+        if isinstance(tasks, group):
+            tasks = tasks.clone()
+        else:
+            # Freezing replaces mutable header lists in place. Copy the list
+            # without adding another layer of lookahead to lazy generators.
+            if isinstance(tasks, MutableSequence) and not isinstance(tasks, _regen):
+                tasks = tasks[:]
+            tasks = group(tasks, app=app, task_id=self.options.get("task_id") or uuid())
 
-        merged_options = dict(self.options, **options) if options else self.options
+        merged_options = dict(self.options, **options, **callbacks)
+        # run() reads countdown/eta set with .set() from self.options.
+        for key in _HEADER_DELAY_OPTIONS:
+            merged_options.pop(key, None)
         option_task_id = merged_options.pop("task_id", None)
         if task_id is None:
             task_id = option_task_id
+        if header_delay:
+            merged_options["header_delay"] = header_delay
 
         return tasks, body, args, task_id, kwargs, merged_options, app
 
@@ -2767,6 +3000,86 @@ class _chord(Signature):
         tasks = getattr(self.tasks, "tasks", self.tasks)
         return sum(self._descend(task) for task in tasks)
 
+    @staticmethod
+    def _body_options(options):
+        """Options passed on to the body: the header task that fires the body is its parent."""
+        return {k: v for k, v in options.items() if k != "parent_id"}
+
+    @staticmethod
+    def _add_body_callbacks(body, options):
+        """Move ``link`` and ``link_error`` from ``options`` to the body.
+
+        ``link`` is linked to the body as :meth:`link` does. ``link_error``
+        is linked to each task of a group body, as :meth:`link_error` does,
+        so the tasks keep their own errbacks. If the group has its own
+        ``link_error``, which replaces theirs when it runs, it is added
+        there instead, with the group's own errbacks. Any other body gets
+        it in its own ``link_error`` option, where the chord's error
+        handling reads it when the header fails. Unlike :meth:`link_error`
+        with ``task_allow_error_cb_on_chord_header`` enabled, it is not
+        added to the header tasks, nor to the header of a chord that is a
+        task of a group body. Neither may reach the header: a group refuses
+        them.
+
+        Returns the body to use: a copy when there are callbacks to link.
+        """
+        callbacks = maybe_list(options.pop("link", None)) or []
+        errbacks = maybe_list(options.pop("link_error", None)) or []
+        if callbacks or errbacks:
+            # Linking changes the signatures in a group or chord, which clone() shares with the caller's.
+            body = _clone_with_members(body)
+        for callback in callbacks:
+            callback = _clone_with_members(maybe_signature(callback, app=body._app))
+            if isinstance(body, group) and not body.tasks:
+                body.append_to_list_option("link", callback)
+            else:
+                body.link(callback)
+        for errback in errbacks:
+            if isinstance(body, group):
+                _link_error_to_body_tasks(body, maybe_signature(errback, app=body._app))
+            else:
+                body.append_to_list_option("link_error", errback)
+        return body
+
+    def _prepare_run(self, header, body, app, task_id=None, header_delay=None, **options):
+        """Freeze the body and the header for :meth:`run` without performing I/O.
+
+        Returns:
+            tuple: (body, bodyres, group_id, header_result_args, header_options)
+        """
+        group_id = header.options.get("task_id") or uuid()
+        root_id = body.options.get("root_id")
+        options = dict(self.options, **options)
+        header_delay = dict(header_delay or {})
+        for key in _HEADER_DELAY_OPTIONS:
+            if key not in header_delay and options.get(key) is not None:
+                header_delay[key] = options[key]
+            options.pop(key, None)
+        if options:
+            options.pop("task_id", None)
+            body = self._add_body_callbacks(body, options)
+            body.options.update(self._body_options(options))
+
+        # Freezing a nested chain first would embed its whole remaining tail
+        # in every inner chord header, before prepare_steps can split it.
+        # apply_async has already cloned the body; public freeze stays in place.
+        if isinstance(body, _chain):
+            body._unroll_chords(app)
+        body_task_id = task_id or uuid()
+        bodyres = body.freeze(body_task_id, group_id=group_id, root_id=root_id)
+        _strip_chord_header_links(body)
+
+        # Chains should not be passed to the header tasks. See #3771
+        options.pop("chain", None)
+        # Neither should chords, for deeply nested chords to work
+        options.pop("chord", None)
+
+        header.options["task_id"] = group_id
+        # Reattach the callback that _strip_chord_header_links removed before publishing the header.
+        header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)
+        # With both countdown and eta set, the task layer prefers countdown, as for a single task.
+        return body, bodyres, group_id, header_result_args, {**options, **header_delay}
+
     def run(
         self,
         header,
@@ -2778,6 +3091,7 @@ class _chord(Signature):
         max_retries=None,
         task_id=None,
         kwargs=None,
+        header_delay=None,
         **options,
     ):
         """Execute the chord.
@@ -2792,33 +3106,21 @@ class _chord(Signature):
             partial_args (tuple): Arguments to pass to the header.
             app (Celery): The Celery app instance.
             interval (float): The interval between retries.
-            countdown (int): The countdown between retries.
+            countdown (int): The countdown between chord_unlock retries.
             max_retries (int): The maximum number of retries.
             task_id (str): The task id to use for the body.
             kwargs (dict): Keyword arguments to pass to the header.
+            header_delay (dict): ``countdown``/``eta`` from apply_async, applied
+                to the header rather than to the chord_unlock retries.
             options (dict): Options to pass to the header.
 
         Returns:
             AsyncResult: The result of the body (with the result of the header in the parent of the body).
         """
         app = app or self._get_app(body)
-        group_id = header.options.get("task_id") or uuid()
-        root_id = body.options.get("root_id")
-        options = dict(self.options, **options) if options else self.options
-        if options:
-            options.pop("task_id", None)
-            body.options.update(options)
-
-        body_task_id = task_id or uuid()
-        bodyres = body.freeze(body_task_id, group_id=group_id, root_id=root_id)
-
-        # Chains should not be passed to the header tasks. See #3771
-        options.pop("chain", None)
-        # Neither should chords, for deeply nested chords to work
-        options.pop("chord", None)
-        options.pop("task_id", None)
-
-        header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)
+        body, bodyres, group_id, header_result_args, header_options = self._prepare_run(
+            header, body, app, task_id=task_id, header_delay=header_delay, **options
+        )
 
         if header.tasks:
             app.backend.apply_chord(
@@ -2828,7 +3130,7 @@ class _chord(Signature):
                 countdown=countdown,
                 max_retries=max_retries,
             )
-            header_result = header.apply_async(partial_args, kwargs, task_id=group_id, **options)
+            header_result = header.apply_async(partial_args, kwargs, task_id=group_id, **header_options)
         # The execution of a chord body is normally triggered by its header's
         # tasks completing. If the header is empty this will never happen, so
         # we execute the body manually here.
@@ -2850,6 +3152,7 @@ class _chord(Signature):
         max_retries=None,
         task_id=None,
         kwargs=None,
+        header_delay=None,
         **options,
     ):
         """Async version of :meth:`run`.
@@ -2857,23 +3160,9 @@ class _chord(Signature):
         Execute the chord asynchronously.
         """
         app = app or self._get_app(body)
-        group_id = header.options.get("task_id") or uuid()
-        root_id = body.options.get("root_id")
-        options = dict(self.options, **options) if options else self.options
-        if options:
-            options.pop("task_id", None)
-            body.options.update(options)
-
-        body_task_id = task_id or uuid()
-        bodyres = body.freeze(body_task_id, group_id=group_id, root_id=root_id)
-
-        # Chains should not be passed to the header tasks. See #3771
-        options.pop("chain", None)
-        # Neither should chords, for deeply nested chords to work
-        options.pop("chord", None)
-        options.pop("task_id", None)
-
-        header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)
+        body, bodyres, group_id, header_result_args, header_options = self._prepare_run(
+            header, body, app, task_id=task_id, header_delay=header_delay, **options
+        )
 
         if header.tasks:
             # backend.apply_chord is I/O
@@ -2884,13 +3173,26 @@ class _chord(Signature):
                 countdown=countdown,
                 max_retries=max_retries,
             )
-            header_result = await header.aapply_async(partial_args, kwargs, task_id=group_id, **options)
+            header_result = await header.aapply_async(partial_args, kwargs, task_id=group_id, **header_options)
         else:
             await body.adelay([])
             header_result = self.app.GroupResult(*header_result_args)
 
         bodyres.parent = header_result
         return bodyres
+
+    def _unroll_body(self):
+        """Return this chord followed by the tail of its task-led chain body.
+
+        chord(header, chain(a, b, c)) -> chord(header, a), b, c
+
+        Every header task carries a copy of the body, so a body holding the
+        rest of the chain would be copied once per header task, at every chord.
+        """
+        task = self.clone()
+        body_tasks = task.body.unchain_tasks()
+        task.body = body_tasks[0].clone(**_first_task_options(task.body))
+        return [task, *body_tasks[1:]]
 
     def clone(self, *args, **kwargs):
         signature = super().clone(*args, **kwargs)
@@ -2980,10 +3282,29 @@ class _chord(Signature):
             except AttributeError:
                 tasks = self.tasks
             if tasks:
-                app = tasks[0]._app
+                app = self._app_of(tasks[0])
             if app is None and body is not None:
-                app = body._app
+                app = self._app_of(body)
         return app if app is not None else current_app
+
+    @staticmethod
+    def _app_of(task):
+        """Return the app of a task, None if it would fall back to current_app.
+
+        A chain, group or chord built from task signatures has no app of its
+        own but resolves one through its tasks.
+        """
+        app = task._app
+        if app is None:
+            try:
+                app = task.app
+            except AttributeError:
+                # A nested chain or group whose first task is still a dict
+                # cannot resolve an app until it is frozen.
+                return None
+            if app is current_app:
+                app = None
+        return app
 
     tasks = getitem_property("kwargs.header", "Tasks in chord header.")
     body = getitem_property("kwargs.body", "Body task of chord.")
@@ -3009,6 +3330,55 @@ def signature(varies, *args, **kwargs):
             return varies.clone()
         return Signature.from_dict(varies, app=app)
     return Signature(varies, *args, **kwargs)
+
+
+def _extend_eager_link(sig, link):
+    """Add a chain's link to ``sig``, a clone of the chain's last task, for apply()."""
+    if isinstance(sig, _chord):
+        # chord.apply() only applies the body and never reads the chord's own
+        # link. chord.link() would append to the first task of a group body,
+        # which the cloned group shares with the caller's canvas.
+        sig.body.extend_list_option("link", link)
+    else:
+        sig.extend_list_option("link", link)
+
+
+def _clone_with_members(sig):
+    """Clone ``sig`` and the signatures in it that ``link()`` changes.
+
+    ``clone()`` keeps the tasks of a group, so linking a callback to the
+    clone would change the original group as well. ``link()`` goes on to
+    the tasks of a group and to the body of a chord.
+    """
+    sig = maybe_signature(sig, clone=True)
+    if isinstance(sig, group):
+        sig.tasks = [_clone_with_members(task) for task in sig.tasks]
+    elif isinstance(sig, _chord):
+        sig.body = _clone_with_members(sig.body)
+    return sig
+
+
+def _link_error_to_body_tasks(sig, errback, runs_as_group=True):
+    """Link ``errback`` to each task of ``sig``, the group body of a chord.
+
+    It goes on to the tasks of a group, as ``group.link_error()`` does, and
+    to the body of a chord but not to its header. A group that runs as one
+    and has its own ``link_error``, even an empty one, gets it there
+    instead, with its own errbacks: when the group runs, that option
+    replaces the errbacks of its tasks and is passed on to a chord in it,
+    which would otherwise call it twice. A group in a group is flattened,
+    dropping its options, first.
+    """
+    if isinstance(sig, group):
+        if runs_as_group and sig.options.get("link_error") is not None:
+            sig.append_to_list_option("link_error", errback.clone())
+        else:
+            for task in sig.tasks:
+                _link_error_to_body_tasks(task, errback, runs_as_group=False)
+    elif isinstance(sig, _chord):
+        _link_error_to_body_tasks(sig.body, errback)
+    else:
+        sig.link_error(errback.clone())
 
 
 def maybe_signature(d, app=None, clone=False):

@@ -423,6 +423,38 @@ upstream commit it came from.
   called with the request, the exception and the traceback, raised `TypeError`
   and never ran. The arguments the signature holds now count, so it gets the
   task id (upstream 90d86db45)
+- `apply_async(countdown=...)` on a chord sent the header tasks at once and only
+  changed the interval at which `chord_unlock` retries. A countdown set with
+  `.set()` did delay the header, but changed that interval too. A `countdown` or
+  `eta` given either way now delays the header tasks only (upstream 550861801)
+- In a chain of chords, a header that failed failed its own chord's body but
+  left the chords after it `PENDING`, so `get()` on the chain waited forever.
+  The failure now reaches the rest of the chain, also when the failed chord's
+  body is a group or a chord, and an errback that raises passes its own
+  exception on (upstream bc584a2a5, 30535856f)
+- A chain of tasks and groups, where each group becomes a chord, sent messages
+  that grew about five times with every group, because each header task carried
+  the rest of the chain in its `chord` option: 9 MB for the first message of a
+  chain with six groups. A chord whose body is such a chain grew the same way,
+  690 KB for five groups. A chord now carries only the first task of its body,
+  and that task carries the rest of the chain once (upstream 508c11292,
+  6cb6ff929, e870e8078)
+- Sending one chord twice gave its header tasks the same ids both times,
+  because freezing wrote the ids into the caller's signatures. Each send now
+  gets new ids (upstream e870e8078)
+- `chord.apply_async(link=...)` raised `TypeError: Cannot add link to group`,
+  and `link_error=` raised a `TypeError` as well. A chain that ended in a chord
+  and had a callback linked with `link()` failed on the worker at the chord
+  step, so the header was never sent and the callback never ran. Both options
+  now go to the body, as `chord.link()` and `chord.link_error()` do (upstream
+  50470192b)
+- When a header task failed and the body was a group, only the errbacks linked
+  to the group ran, not those linked to the group's tasks. Each task now calls
+  its own errbacks and the group's, each errback once (upstream 50470192b)
+- Options set on a group with `.set()`, such as `countdown` or `queue`, were
+  dropped when the group became a chord header, through `chord(group, body)` or
+  `group | task`, so the header tasks ran at once on the default queue. The
+  header tasks now get them, as from `group.apply_async()` (upstream 11d5d873f)
 
 #### Canvas
 
@@ -462,6 +494,39 @@ upstream commit it came from.
   was removed, so `proj.tasks.mul(2.5)` showed as `projtasksmul(25)`. Only a
   whole module prefix at the start of a name is removed now, and nothing when
   the first task name has no module (upstream 0120a9ec1)
+- `add.s(3, 4) | group() | mul.s(2)` returned `[]` instead of 14, eagerly and
+  on a worker, because the empty group became a chord header with `mul` as the
+  body. Piping a task into an empty group now leaves the task as it was
+  (upstream 3546e947c)
+- In eager mode, a callback given to a chain with `apply_async(link=...)` or
+  `.set(link=...)` ran once for every task of the chain, and when the chain
+  ended in a chord it got a header task's result. It now runs once, with the
+  chain's result (upstream 83f1c5cb2)
+- A chain with a group followed by a task, sent with a `task_id`, returned a
+  result whose `as_tuple()` held the same results more than once, and freezing
+  a chord whose body was such a chain raised `RuntimeError: Recursive result
+  parents`. Each result now appears once (upstream 155a8f720)
+- Outside the main thread, `chain(chord(...), add.s(1)).apply_async()` raised
+  `NotImplementedError: Starting chords requires a result backend`, and so did a
+  chord whose header and body were chains. Only the first task was asked for
+  its app, and a nested chain or chord has none of its own, so the thread's
+  default app was used. The app is now found through nested canvases. A chain,
+  chord or group whose first task was a plain dict raised `AttributeError` for
+  its app, and now gets the default app (upstream 63db2f7e2, 775652a6e)
+- `task.map()` and `task.starmap()` sent with `apply_async()` dropped their own
+  options: the `task_id` from `freeze()`, and `queue`, `countdown` or `link`
+  set on the signature, so the frozen result never got the outcome. Those
+  options are now sent, and options passed to `apply_async()` still win
+  (upstream c27f751da)
+- `chain(group(), chain())` raised `IndexError` on `freeze()`, and
+  `apply_async()` returned `None`. Both now return an empty group result
+  (upstream 0dc4cff6e)
+- An empty chain with a `link` or `link_error` raised `IndexError` when piped
+  into or after another signature. It now adds nothing, like an empty chain
+  without callbacks (upstream ebfd0de41)
+- A signature kept the caller's `kwargs` dict, so changing that dict afterwards
+  changed the signature's keyword arguments, and the other way round. The
+  signature now copies the dict (upstream a239c1637)
 
 #### App and configuration
 
@@ -880,6 +945,10 @@ upstream commit it came from.
   installed through the `celery.commands` entry point (upstream be75e2cf1)
 - `Consumer.perform_pending_operations` and the consumer's pending operations
   list are gone. Nothing added to the list, so the shutdown ran an empty one
+- `chain(*tasks)` cloned every task already collected for each task it added,
+  so building a chain took time quadratic in its length: 620 ms for 800 tasks.
+  It now clones each task about once, 3.5 ms for 800 tasks, and builds the same
+  chain (upstream e39d0313e)
 
 ## v6.0.0a6
 

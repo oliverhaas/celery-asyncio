@@ -1,11 +1,15 @@
 import json
 import math
+import operator
 from collections.abc import Iterable
-from unittest.mock import ANY, MagicMock, Mock, call, patch, sentinel
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import reduce
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch, sentinel
 
 import pytest
 
-from celery import states
+from celery import _state, states
 from celery._state import _task_stack
 from celery.canvas import (
     Signature,
@@ -22,8 +26,9 @@ from celery.canvas import (
     xmap,
     xstarmap,
 )
-from celery.exceptions import Ignore, Reject
+from celery.exceptions import CPendingDeprecationWarning, Ignore, Reject
 from celery.result import AsyncResult, EagerResult, GroupResult, result_from_tuple
+from celery.utils.functional import _regen
 
 SIG = Signature(
     {"task": "TASK", "args": ("A1",), "kwargs": {"K1": "V1"}, "options": {"task_id": "TASK_ID"}, "subtask_type": ""},
@@ -52,6 +57,42 @@ def _group_result_sizes_in_as_tuple(tuple_repr):
 
     walk(tuple_repr)
     return sizes
+
+
+def _ids_in_as_tuple(tuple_repr):
+    """Return the id of every node in an as_tuple() tree."""
+    ids = []
+
+    def walk(tup):
+        if tup is None:
+            return
+        (res, nodes) = tup
+        (node_id, parent) = res
+        ids.append(node_id)
+        for child in nodes or ():
+            walk(child)
+        walk(parent)
+
+    walk(tuple_repr)
+    return ids
+
+
+@contextmanager
+def current_app_in_this_thread(app, default):
+    """Make ``app`` the current app of this thread only, and ``default`` the default app.
+
+    The unit tests replace the thread-local current app with a trap that is
+    the same in every thread, so it is swapped for a real one here.
+    """
+    prev_tls, prev_default_app = _state._tls, _state.default_app
+    _state._tls = _state._TLS()
+    try:
+        app.set_current()
+        default.set_default()
+        yield
+    finally:
+        _state._tls = prev_tls
+        _state.set_default_app(prev_default_app)
 
 
 def _group_result_sizes_on_spine(result):
@@ -175,6 +216,13 @@ class test_Signature(CanvasCase):
         assert SIG.kwargs == {"K1": "V1"}
         assert SIG.options == {"task_id": "TASK_ID"}
         assert SIG.subtask_type == ""
+
+    def test_init_preserves_kwargs_when_caller_mutates_dict(self):
+        kwargs = {"y": 1}
+        sig = self.add.signature(args=(10,), kwargs=kwargs)
+        kwargs["y"] = 2
+
+        assert sig() == 11
 
     def test_call(self):
         x = Signature("foo", (1, 2), {"arg1": 33}, app=self.app)
@@ -432,6 +480,76 @@ class test_xmap_xstarmap(CanvasCase):
             assert type.from_dict(dict(s)) == s
             assert repr(s)
 
+    def _signature_with_options(self, attr):
+        args = [(i, i) for i in range(3)]
+        s = getattr(self.add, attr)(args)
+        s.type = Mock()
+        callback = self.add.s(1)
+        s.set(queue="q1", countdown=3)
+        s.link(callback)
+        s.freeze()
+        expected = {
+            "route_name": self.add.name,
+            "queue": "q1",
+            "countdown": 3,
+            "link": [callback],
+            "task_id": s.options["task_id"],
+        }
+        return s, args, expected
+
+    @pytest.mark.parametrize("attr", ["map", "starmap"])
+    def test_apply_async_uses_signature_options(self, attr):
+        s, args, expected = self._signature_with_options(attr)
+
+        s.apply_async()
+        call_args, call_kwargs = s.type.apply_async.call_args
+        assert call_args == ((), {"task": self.add.s(), "it": args})
+        assert call_kwargs.items() >= expected.items()
+
+    @pytest.mark.parametrize("attr", ["map", "starmap"])
+    async def test_aapply_async_uses_signature_options(self, attr):
+        s, args, expected = self._signature_with_options(attr)
+        s.type = AsyncMock()
+
+        await s.aapply_async()
+        call_args, call_kwargs = s.type.aapply_async.call_args
+        assert call_args == ((), {"task": self.add.s(), "it": args})
+        assert call_kwargs.items() >= expected.items()
+
+    @pytest.mark.parametrize("attr", ["map", "starmap"])
+    def test_apply_async_call_options_override_signature_options(self, attr):
+        s = getattr(self.add, attr)([(i, i) for i in range(3)])
+        s.type = Mock()
+        s.set(queue="q1", countdown=3)
+
+        s.apply_async(queue="q2", countdown=None)
+        _, call_kwargs = s.type.apply_async.call_args
+        assert call_kwargs["queue"] == "q2"
+        assert call_kwargs["countdown"] == 3
+
+    @pytest.mark.parametrize("attr", ["map", "starmap"])
+    @pytest.mark.parametrize("set_on_signature", [True, False], ids=["signature_option", "call_option"])
+    def test_apply_async_with_route_name(self, attr, set_on_signature):
+        s = getattr(self.add, attr)([(1, 1)])
+        s.type = Mock()
+        if set_on_signature:
+            s.set(route_name="custom.route")
+            s.apply_async()
+        else:
+            s.apply_async(route_name="custom.route")
+        _, call_kwargs = s.type.apply_async.call_args
+        assert call_kwargs["route_name"] == "custom.route"
+        assert s.options.get("route_name") == ("custom.route" if set_on_signature else None)
+
+    @pytest.mark.parametrize("attr", ["map", "starmap"])
+    def test_apply_async_keeps_a_frozen_group_id(self, attr):
+        s = getattr(self.add, attr)([(1, 1)])
+        s.type = Mock()
+        s.freeze(group_id="g1")
+
+        s.apply_async(group_id="g2")
+        assert s.type.apply_async.call_args[1]["group_id"] == "g1"
+
 
 class test_chunks(CanvasCase):
     def test_chunks_preserves_state(self):
@@ -465,6 +583,87 @@ class test_chain(CanvasCase):
     def test_chain_of_chain_with_a_single_task(self):
         s = self.add.s(1, 1)
         assert chain([chain(s)]).tasks == list(chain(s).tasks)
+
+    def test_chain_clones_each_task_once(self):
+        n = 40
+        sigs = [self.add.si(i, i) for i in range(n)]
+        calls = []
+        original_clone = Signature.clone
+
+        def counting_clone(sig, *args, **kwargs):
+            calls.append(sig)
+            return original_clone(sig, *args, **kwargs)
+
+        with patch.object(Signature, "clone", counting_clone):
+            built = chain(*sigs)
+
+        assert len(built.tasks) == n
+        assert len(calls) <= 2 * n
+
+    def test_chain_construction_matches_the_or_operator(self):
+        add = self.add
+
+        def linked_chain():
+            built = _chain(add.si(1), add.si(2))
+            built.link(add.si(97))
+            built.link_error(add.si(96))
+            return built
+
+        shapes = (
+            lambda: [_chain(group(add.si(1), add.si(2)), add.s(10)), add.s(20)],
+            lambda: [signature(json.loads(json.dumps(_chain(group(add.si(1), add.si(2)), add.s(10))))), add.s(20)],
+            lambda: [group([group([add.si(1), add.si(2)])]), add.s(3)],
+            lambda: [chord([add.si(1)], add.si(2)), group([add.si(3), add.si(4)])],
+            lambda: [chord([add.si(1)], add.si(2)), add.si(3), chord([add.si(4)], add.si(5))],
+            lambda: [group([add.si(1)]), chord([add.si(2)], add.si(3)), group([add.si(4)])],
+            lambda: [linked_chain(), add.s(5)],
+            lambda: [add.si(1), linked_chain(), group([add.si(2), add.si(3)])],
+            lambda: [group([]), _chain(group(add.si(1)), add.s(2)), add.s(3)],
+            lambda: [add.si(1), _chain(), group([]), add.si(2)],
+        )
+        for build in shapes:
+            expected = reduce(operator.or_, build(), _chain())
+            assert json.dumps(chain(*build()), sort_keys=True, default=str) == json.dumps(
+                expected, sort_keys=True, default=str
+            )
+
+    def test_chain_does_not_clone_the_final_task(self):
+        first, second, last = self.add.si(1), self.add.si(2), self.add.si(3)
+        built = chain(first, second, last)
+        last.link(self.add.si(4))
+
+        assert built.tasks[-1] is last
+        assert built.tasks[-1].options["link"]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_chain_with_an_unsupported_operand(self, nested):
+        unsupported = Mock()
+        unsupported.clone.return_value = unsupported
+        first = _chain(unsupported, self.add.si(1)) if nested else self.add.si(1)
+        with pytest.raises(TypeError):
+            chain(first, object() if not nested else self.add.si(2))
+
+    def test_chain_does_not_share_errbacks_between_steps(self):
+        add = self.add
+        inner = _chain([add.s(5), chord([add.s(4), add.s(5)], add.s(9)), add.s(8)])
+        inner.link_error(add.si(99))
+        built = chain(chord([add.s(0), add.s(1)], add.s(4)), inner)
+
+        def errback_ids(sig, found):
+            found.extend(id(errback) for errback in (sig.options or {}).get("link_error") or [])
+            if isinstance(sig, chord):
+                header = sig.tasks
+                for task in header if isinstance(header, (list, tuple)) else [header]:
+                    errback_ids(task, found)
+                errback_ids(sig.body, found)
+            elif isinstance(sig, (_chain, group)):
+                for task in sig.tasks:
+                    errback_ids(task, found)
+            return found
+
+        found = errback_ids(built, [])
+        assert found
+        assert len(found) == len(set(found))
 
     @pytest.mark.parametrize("chain_type", [_chain, chain_subclass])
     def test_clone_preserves_state(self, chain_type):
@@ -516,6 +715,48 @@ class test_chain(CanvasCase):
 
         assert chain().app is current_app
 
+    def test_app_when_first_task_is_chord(self):
+        c = chain(
+            chord(group(self.add.s(1, 1), self.add.s(2, 2)), self.xsum.s()),
+            self.add.s(1),
+        )
+        assert isinstance(c, _chain)
+        assert c.tasks[0]._app is None
+        assert c.app is self.app
+
+    def test_apply_async_in_another_thread_when_first_task_is_chord(self):
+        def apply():
+            return chain(
+                chord(group(self.add.s(1, 1), self.add.s(2, 2)), self.xsum.s()),
+                self.add.s(1),
+            ).apply_async()
+
+        with (
+            self.Celery(backend="disabled") as default_app,
+            current_app_in_this_thread(self.app, default=default_app),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            result = executor.submit(apply).result()
+        assert isinstance(result.parent.parent, GroupResult)
+
+    @pytest.mark.usefixtures("depends_on_current_app")
+    @pytest.mark.parametrize(
+        "first",
+        [
+            lambda add: group([dict(add.s(1, 1)), dict(add.s(2, 2))]),
+            lambda add: chain(dict(add.s(1, 1)), add.s(1), task_id="x"),
+        ],
+        ids=["group", "chain"],
+    )
+    def test_app_when_first_task_canvas_has_dict(self, first):
+        from celery._state import current_app
+
+        c = chain(first(self.add), self.add.s(1), task_id="y")
+        assert isinstance(c, _chain)
+        assert isinstance(c.tasks[0].tasks[0], dict)
+        assert c.app is current_app
+        assert isinstance(c.apply_async(), AsyncResult)
+
     def test_handles_dicts(self):
         c = chain(
             self.add.s(5, 5),
@@ -554,6 +795,22 @@ class test_chain(CanvasCase):
 
         assert isinstance(result, GroupResult)
         assert len(result.results) == 2
+
+    def test_piped_chain_skips_empty_group_between_tasks(self):
+        c = self.add.s(3, 4) | group(app=self.app) | self.mul.s(2)
+
+        prepared, _ = c.prepare_steps((), {}, c.tasks)
+        assert [task.task for task in prepared] == [self.mul.name, self.add.name]
+        assert c.apply().get() == 14
+
+    def test_piped_chord_skips_empty_group_before_task(self):
+        c = (
+            chord([self.add.s(1, 1), self.add.s(2, 2)], self.xsum.s(), app=self.app)
+            | group(app=self.app)
+            | self.mul.s(2)
+        )
+
+        assert c.apply().get() == 12
 
     def test_generator_backed_empty_group_is_not_skipped_when_chained(self):
         # Asking whether a generator-backed group is empty would consume it,
@@ -634,12 +891,9 @@ class test_chain(CanvasCase):
         assert tasks[-1].args[0] == 5
         assert isinstance(tasks[-2], chord)
         assert len(tasks[-2].tasks) == 5
-
-        body = tasks[-2].body
-        assert len(body.tasks) == 3
-        assert body.tasks[0].args[0] == 10
-        assert body.tasks[1].args[0] == 20
-        assert body.tasks[2].args[0] == 30
+        assert tasks[-2].body.args[0] == 10
+        assert tasks[-3].args[0] == 20
+        assert tasks[-4].args[0] == 30
 
         c2 = self.add.s(2, 2) | group(self.add.s(i, i) for i in range(10))
         c2._use_link = True
@@ -748,6 +1002,180 @@ class test_chain(CanvasCase):
         sizes = [len(json.dumps(task.__json__())) for task in c.tasks]
         assert max(sizes) == min(sizes), f"Chord sizes not constant across chain: {sizes}"
 
+    def test_chain_of_implicit_chords_serialized_size_linear(self):
+        def first_message_size(n_groups):
+            steps = [self.add.s(0, 0)]
+            for i in range(n_groups):
+                steps.append(group([self.add.s(i, j) for j in range(2)], app=self.app))
+                steps.append(self.add.s(i, i))
+            c = chain(*steps)
+            tasks, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+            return len(json.dumps([task.__json__() for task in tasks]))
+
+        sizes = [first_message_size(n) for n in range(2, 6)]
+        assert sizes[-1] < 3 * sizes[0], f"First message grows geometrically with the number of groups: {sizes}"
+
+    @pytest.mark.parametrize("serialized", [False, True])
+    @pytest.mark.parametrize("frozen", [False, True])
+    @pytest.mark.parametrize("as_chord_body", [False, True])
+    def test_chain_of_groups_message_size_linear(self, serialized, frozen, as_chord_body):
+        sizes = []
+        for n_groups in (3, 6):
+            workflow = chain(group(self.add.si(i, j) for j in range(3)) for i in range(n_groups))
+            if as_chord_body:
+                workflow = chord([self.add.si(0, 0), self.add.si(1, 1)], workflow)
+            if frozen:
+                workflow.freeze()
+            if serialized:
+                workflow = signature(json.loads(json.dumps(workflow)), app=self.app)
+
+            with patch.object(self.app, "_send_task_message") as send:
+                workflow.apply_async()
+
+            messages = [c.args[2].body for c in send.call_args_list if c.args[1] == self.add.name]
+            assert len(messages) == (2 if as_chord_body else 3)
+            sizes.append(len(json.dumps(messages[0])))
+
+        assert sizes[-1] < 3 * sizes[0], f"Doubling the number of groups multiplies the message size: {sizes}"
+
+    @pytest.mark.parametrize("serialized", [False, True])
+    @pytest.mark.parametrize("wrapped", ["direct", "chain", "header"])
+    def test_dispatch_preserves_frozen_nested_chord(self, serialized, wrapped):
+        workflow = chord(
+            [self.add.si(1, 2), self.add.si(3, 4)],
+            chord([self.add.si(5, 6), self.add.si(7, 8)], self.add.s(9)),
+            app=self.app,
+        )
+        if wrapped == "chain":
+            workflow = chain(self.add.si(0, 0), workflow)
+        elif wrapped == "header":
+            workflow = chord([workflow, self.add.si(0, 0)], self.add.s(10))
+        workflow.freeze()
+        if serialized:
+            workflow = signature(json.loads(json.dumps(workflow)), app=self.app)
+        before = json.dumps(workflow)
+
+        with patch.object(self.app, "_send_task_message"):
+            workflow.apply_async()
+
+        assert json.dumps(workflow) == before
+
+    def test_split_chord_body_keeps_the_chain_options_on_its_first_task(self):
+        body = chain(self.add.s(10), self.add.s(100)).set(queue="q2", priority=7)
+        c = chain(self.add.s(0, 0), chord([self.add.s(3, 3), self.add.s(4, 4)], body, app=self.app))
+
+        tasks, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        first, second = tasks[1].body, tasks[0]
+        assert first.args == (10,)
+        assert (first.options["queue"], first.options["priority"]) == ("q2", 7)
+        assert second.args == (100,)
+        assert "queue" not in second.options
+
+    def test_split_chord_body_keeps_link_error(self):
+        err = signature("errback", app=self.app)
+        body = chain(self.add.s(10), self.add.s(100))
+        c = chain(self.add.s(0, 0), chord([self.add.s(3, 3)], body, app=self.app))
+        c.tasks[1].link_error(err)
+
+        tasks, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        assert tasks[1].body.options["link_error"] == [err]
+        assert tasks[0].options["link_error"] == [err]
+
+    def test_preparing_a_chain_twice_leaves_it_as_written(self):
+        g = group(self.add.s(1), self.add.s(2), app=self.app)
+        c = chain(self.add.s(0, 0), g, self.add.s(10), self.add.s(100))
+
+        def shape(sigs):
+            return [type(sig).__name__ for sig in sigs]
+
+        written = shape(c.tasks) + shape(c.tasks[1].body.tasks)
+
+        first, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+        second, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        assert shape(c.tasks) + shape(c.tasks[1].body.tasks) == written
+        assert shape(first) == shape(second) == ["Signature", "_chord", "Signature"]
+
+    def test_chain_body_chord_as_first_step(self):
+        body = chain(self.add.s(10), self.add.s(100))
+        c = chain(chord([self.add.s(3, 3)], body, app=self.app), self.add.s(1000))
+
+        tasks, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        assert [type(sig).__name__ for sig in tasks] == ["Signature", "Signature", "_chord"]
+        assert tasks[-1].body.args == (10,)
+        assert [sig.args for sig in tasks[:2]] == [(1000,), (100,)]
+
+    def test_chain_body_chord_as_last_step(self):
+        body = chain(self.add.s(10), self.add.s(100))
+        c = chain(self.add.s(0, 0), chord([self.add.s(3, 3)], body, app=self.app))
+
+        tasks, results = c.prepare_steps((), {}, c.tasks, app=self.app, last_task_id="fixed")
+
+        assert [type(sig).__name__ for sig in tasks] == ["Signature", "_chord", "Signature"]
+        assert tasks[1].body.args == (10,)
+        assert tasks[0].args == (100,)
+        assert tasks[0].options["task_id"] == results[0].id == "fixed"
+
+    def test_last_task_id_lands_on_the_task_after_an_implicit_chord(self):
+        g = group(self.add.s(1), self.add.s(2), app=self.app)
+        c = chain(self.add.s(0, 0), g, self.add.s(10), self.add.s(100))
+
+        tasks, results = c.prepare_steps((), {}, c.tasks, app=self.app, last_task_id="fixed")
+
+        assert tasks[0].args == (100,)
+        assert tasks[0].options["task_id"] == results[0].id == "fixed"
+
+    def test_frozen_chain_of_implicit_chords_keeps_its_result_id(self):
+        c = chain(
+            self.add.s(1, 1),
+            group(self.add.s(1), self.add.s(2), app=self.app),
+            self.add.s(10),
+            self.add.s(100),
+        )
+        frozen = c.freeze()
+
+        tasks, results = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        assert tasks[0].args[0] == 100
+        assert results[0].id == frozen.id
+
+    def test_chord_body_chain_led_by_group_stays_whole(self):
+        body = chain([group(self.add.s(1, 1), self.add.s(2, 2), app=self.app), self.add.s(10)], app=self.app)
+        c = chain(self.add.s(0, 0), chord([self.add.s(3, 3)], body, app=self.app))
+
+        tasks, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        assert isinstance(tasks[0], chord)
+        assert isinstance(tasks[0].body, _chain)
+        assert len(tasks) == 2
+
+    @pytest.mark.parametrize("body", ["task", "group"])
+    def test_chord_header_failure_fails_the_chain_of_chords(self, body):
+        bodies = {"task": self.add.s(10), "group": group(self.add.s(10), self.add.s(20), app=self.app)}
+        c = chain(
+            chord([self.add.s(1, 1), self.add.s(2, 2)], bodies[body], app=self.app),
+            chord([self.add.s(3, 3)], self.add.s(100), app=self.app),
+        )
+        tasks, results = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        remaining = list(tasks)
+        first_chord = remaining.pop()
+        with (
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+            patch("celery.canvas.group.apply_async"),
+        ):
+            first_chord.apply_async((), chain=remaining)
+        callback = apply_chord.call_args[0][1]
+        try:
+            raise RuntimeError("header failed")
+        except RuntimeError as exc:
+            self.app.backend.chord_error_from_stack(callback=callback, exc=exc)
+
+        assert self.app.AsyncResult(results[0].id).state == states.FAILURE
+
     def test_chord_or_task_still_nests(self):
         # A plain task appended to the last chord's body stays flat, so that
         # case keeps the old behaviour.
@@ -829,6 +1257,56 @@ class test_chain(CanvasCase):
         finally:
             _state.task_join_will_block = fixture_task_join_will_block
             result.task_join_will_block = fixture_task_join_will_block
+
+    def _recorder(self):
+        fired = []
+
+        @self.app.task(shared=False)
+        def record(value, tag=None):
+            fired.append((tag, value))
+
+        return record, fired
+
+    @pytest.mark.parametrize("set_on_chain", [False, True], ids=["apply_async_option", "chain_option"])
+    def test_chain_link_fires_once_in_eager(self, set_on_chain):
+        self.app.conf.task_always_eager = True
+        record, fired = self._recorder()
+        c = self.add.s(4, 4) | self.add.s(8)
+        if set_on_chain:
+            res = c.set(link=record.s()).apply_async()
+        else:
+            res = c.apply_async(link=record.s())
+        assert res.get() == 16
+        assert fired == [(None, 16)]
+
+    def test_chain_link_fires_once_on_trailing_chord_in_eager(self):
+        self.app.conf.task_always_eager = True
+        record, fired = self._recorder()
+        c = self.add.s(1, 1) | chord([self.add.s(10), self.add.s(20)], self.xsum.s())
+        res = c.apply_async(link=record.s())
+        assert res.get() == 34
+        assert fired == [(None, 34)]
+
+    def test_chain_link_does_not_leak_into_canvas(self):
+        self.app.conf.task_always_eager = True
+        record, fired = self._recorder()
+        c = self.add.s(1, 1) | chord([self.add.s(10), self.add.s(20)], group(self.xsum.s(), self.xsum.s()))
+        c.apply_async(link=record.s(tag="L"))
+        assert fired == [("L", 34), ("L", 34)]
+        c.apply_async()
+        assert fired == [("L", 34), ("L", 34)]
+        c.apply_async(link=record.s(tag="M"))
+        assert fired == [("L", 34), ("L", 34), ("M", 34), ("M", 34)]
+
+    @pytest.mark.parametrize("trailing_chord", [False, True], ids=["task", "chord"])
+    async def test_chain_link_fires_once_in_aapply(self, trailing_chord):
+        self.app.conf.task_always_eager = True
+        record, fired = self._recorder()
+        last = chord([self.add.s(10), self.add.s(20)], self.xsum.s()) if trailing_chord else self.add.s(8)
+        c = self.add.s(1, 1) | last
+        res = await c.aapply(link=record.s())
+        assert await res.aget() == (34 if trailing_chord else 10)
+        assert fired == [(None, 34 if trailing_chord else 10)]
 
     def test_apply(self):
         x = chain(self.add.s(4, 4), self.add.s(8), self.add.s(10))
@@ -934,6 +1412,34 @@ class test_chain(CanvasCase):
 
         assert send_task.call_args.args[1] == (1, 10)
 
+    @pytest.mark.parametrize(
+        "trailing",
+        [
+            lambda app: [chain(app=app)],
+            lambda app: [chain(chain(app=app), app=app)],
+            lambda app: [chain(app=app), chain(app=app)],
+            lambda app: [group(app=app), chain(app=app)],
+        ],
+        ids=["empty_chain", "nested_empty_chain", "two_empty_chains", "empty_group_then_empty_chain"],
+    )
+    def test_freeze_empty_group_followed_by_empty_chain(self, trailing):
+        c = chain(group(app=self.app), *trailing(self.app), app=self.app)
+        res = c.freeze()
+        assert isinstance(res, GroupResult)
+        assert res.get(timeout=1) == []
+
+    def test_apply_async_empty_group_followed_by_empty_chain(self):
+        c = chain(group(app=self.app), chain(app=self.app), app=self.app)
+        res = c.apply_async()
+        assert isinstance(res, GroupResult)
+        assert res.get(timeout=1) == []
+
+    async def test_aapply_async_empty_group_followed_by_empty_chain(self):
+        c = chain(group(app=self.app), chain(app=self.app), app=self.app)
+        res = await c.aapply_async()
+        assert isinstance(res, GroupResult)
+        assert not res.results
+
     def test_single_expresion(self):
         x = chain(self.add.s(1, 2)).apply()
         assert x.get() == 3
@@ -942,6 +1448,24 @@ class test_chain(CanvasCase):
     def test_empty_chain_returns_none(self):
         assert chain(app=self.app)() is None
         assert chain(app=self.app).apply_async() is None
+
+    @pytest.mark.parametrize(
+        "compose",
+        [
+            lambda first, empty: first | empty,
+            lambda first, empty: chain(first, first) | empty,
+            lambda first, empty: empty | first,
+        ],
+        ids=["task_or_empty", "chain_or_empty", "empty_or_task"],
+    )
+    def test_compose_empty_chain_with_callback(self, compose):
+        empty = chain(app=self.app)
+        empty.link(self.add.s(100))
+        empty.link_error(self.add.s(200))
+        c = compose(self.add.si(2, 2), empty)
+        assert c.apply().get() == 4
+        assert all(not t.options.get("link") for t in c.tasks)
+        assert all(not t.options.get("link_error") for t in c.tasks)
 
     def test_call_no_tasks(self):
         x = chain()
@@ -1073,12 +1597,50 @@ class test_chain(CanvasCase):
         assert signature(flat_chain.tasks[1].options["link"][0]) == signature("link_b")
         assert signature(flat_chain.tasks[1].options["link_error"][0]) == signature("link_ab")
 
-    def test_group_in_center_of_chain(self):
+    @pytest.mark.parametrize("options", [{}, {"task_id": "last-task-id"}])
+    def test_group_in_center_of_chain(self, options):
         t1 = chain(
-            self.add.si(1, 1), group(self.add.si(1, 1), self.add.si(1, 1)), self.add.si(1, 1) | self.add.si(1, 1)
+            self.add.si(1, 1),
+            group(self.add.si(1, 1), self.add.si(1, 1)),
+            self.add.si(1, 1) | self.add.si(1, 1),
+            **options,
         )
         t2 = chord([self.add.si(1, 1), self.add.si(1, 1)], t1)
         t2.freeze()  # should not raise
+
+    @pytest.mark.parametrize("task_protocol", [2, 1])
+    @pytest.mark.parametrize("method", ["apply_async", "freeze"])
+    @pytest.mark.parametrize("task_id", [None, "last-task-id"])
+    def test_groups_in_chain_as_tuple_holds_each_task_once(self, task_id, method, task_protocol):
+        self.app.conf.task_protocol = task_protocol
+        n = 3
+        options = {"task_id": task_id} if task_id else {}
+        canvas = chain(
+            self.add.si(0, 0),
+            group([chain(self.add.si(i, 0), self.add.si(0, i)) for i in range(n)]),
+            group([chain(self.add.si(i, 1), self.add.si(1, i)) for i in range(n)]),
+            self.add.si(2, 0),
+            self.add.s(3),
+            **options,
+        )
+        ids = _ids_in_as_tuple(getattr(canvas, method)().as_tuple())
+
+        assert len(ids) == len(set(ids)) == 1 + 2 * (2 * n + 1) + 2, ids
+
+    @pytest.mark.parametrize("task_protocol", [2, 1])
+    def test_group_before_chord_in_chain_as_tuple_holds_each_task_once(self, task_protocol):
+        self.app.conf.task_protocol = task_protocol
+        canvas = chain(
+            self.add.si(0, 0),
+            group(self.add.si(1, 1), self.add.si(1, 2)),
+            self.add.si(2, 2),
+            chord([self.add.si(3, 3), self.add.si(3, 4)], self.add.si(4, 4)),
+            self.add.si(5, 5),
+            task_id="last-task-id",
+        )
+        ids = _ids_in_as_tuple(canvas.apply_async().as_tuple())
+
+        assert len(ids) == len(set(ids)) == 10, ids
 
     @pytest.mark.parametrize("task_protocol", [2, 1])
     def test_consecutive_groups_in_chain_preserve_group_results_in_as_tuple(self, task_protocol):
@@ -1165,6 +1727,38 @@ class test_group(CanvasCase):
 
     def test_maybe_group_sig(self):
         assert _maybe_group(self.add.s(2, 2), self.app) == [self.add.s(2, 2)]
+
+    def test_maybe_group_gives_group_options_to_tasks(self):
+        s1, s2 = self.add.s(2, 2), self.add.s(4, 4).set(queue="own")
+        g = group(s1, s2, app=self.app).set(countdown=15, queue="q", task_id="gid", group_id="outer")
+        tasks = _maybe_group(g, self.app)
+        assert [t.options for t in tasks] == [{"countdown": 15, "queue": "q"}, {"countdown": 15, "queue": "q"}]
+        assert s1.options == {}
+        assert s2.options == {"queue": "own"}
+
+    def test_maybe_group_gives_group_options_to_lazy_tasks(self):
+        g = group((self.add.s(i, i) for i in range(3)), app=self.app)
+        g.set(countdown=15)
+        tasks = _maybe_group(g, self.app)
+        assert isinstance(tasks, _regen)
+        assert [t.options.get("countdown") for t in tasks] == [15, 15, 15]
+
+    def test_maybe_group_gives_group_options_to_nested_group_tasks(self):
+        inner = group(self.add.s(1, 1), self.add.s(2, 2).set(queue="own"))
+        g = group(inner, self.add.s(3, 3), app=self.app).set(queue="q")
+        tasks = _maybe_group(g, self.app)
+        assert isinstance(tasks[0], group)
+        assert [t.options for t in tasks[0].tasks] == [{"queue": "q"}, {"queue": "q"}]
+        assert tasks[1].options == {"queue": "q"}
+        assert [t.options for t in inner.tasks] == [{}, {"queue": "own"}]
+
+    @pytest.mark.usefixtures("depends_on_current_app")
+    def test_app_when_first_task_is_a_dict(self):
+        from celery._state import current_app
+
+        g = group([dict(self.add.s(1, 1)), dict(self.add.s(2, 2))])
+        assert isinstance(g.tasks[0], dict)
+        assert g.app is current_app
 
     def test_apply(self):
         x = group([self.add.s(4, 4), self.add.s(8, 8)])
@@ -1297,6 +1891,17 @@ class test_group(CanvasCase):
                 self.add.pop_request()
         finally:
             _task_stack.pop()
+
+    @pytest.mark.parametrize("task_protocol", [2, 1])
+    def test_group_ending_a_chain_in_a_group_gets_its_own_id(self, task_protocol):
+        self.app.conf.task_protocol = task_protocol
+        res = group(
+            self.add.si(1, 1),
+            chain(self.add.si(2, 2), group(self.add.si(3, 3), self.add.si(4, 4))),
+        ).apply_async()
+        inner = res.results[1]
+        assert isinstance(inner, GroupResult)
+        assert inner.id != res.id
 
     @pytest.mark.parametrize("group_type", [group, group_subclass])
     def test_from_dict(self, group_type):
@@ -1684,6 +2289,92 @@ class test_chord(CanvasCase):
     def test_app_when_header_is_empty(self):
         x = chord([], self.add.s(4, 4))
         assert x.app is self.add.app
+
+    def _sent_header_options(self, canvas, *keys):
+        sent = []
+
+        def capture(sig, *args, **kwargs):
+            opts = {**sig.options, **kwargs}
+            sent.append((sig.args, *(opts.get(key) for key in keys)))
+            return Mock(id=sig.id)
+
+        with (
+            patch.object(self.app.backend, "apply_chord"),
+            patch("celery.canvas.Signature.apply_async", autospec=True, side_effect=capture),
+        ):
+            canvas.apply_async()
+        return sorted(sent)
+
+    @pytest.mark.parametrize(
+        "make_canvas",
+        [chord, lambda header, body: header | body],
+        ids=["chord", "group | task"],
+    )
+    def test_header_group_options_reach_header_tasks(self, make_canvas):
+        header = group(self.add.s(1, 2), self.add.s(3, 4), app=self.app)
+        canvas = make_canvas(header.set(countdown=15, queue="q"), self.mul.s(2))
+        sent = self._sent_header_options(canvas, "countdown", "queue")
+        assert [options for _, *options in sent] == [[15, "q"], [15, "q"]]
+
+    @pytest.mark.parametrize(
+        "make_header",
+        [
+            lambda s: group(s(1), s(2)),
+            lambda s: group([group(s(1), s(2))]),
+            lambda s: group([group([group(s(1)), s(2)])]),
+            lambda s: group([group(s(1)), chain(s(2), s(3))]),
+        ],
+        ids=["flat", "nested group", "deeply nested", "group and chain"],
+    )
+    def test_header_group_options_match_group_apply_async(self, make_header):
+        def header():
+            return make_header(lambda i: self.add.s(i, i).set(queue="own")).set(countdown=15, queue="q")
+
+        expected = self._sent_header_options(header(), "countdown", "queue")
+        assert all(sent[1:] == (15, "q") for sent in expected)
+        assert self._sent_header_options(chord(header(), self.mul.s(2)), "countdown", "queue") == expected
+
+    def test_app_when_header_has_no_app(self):
+        x = chord([signature("h1")], self.add.s(4, 4))
+        assert x.app is self.app
+
+    @pytest.mark.parametrize("header", [chain, group, chord])
+    @pytest.mark.parametrize("body", [None, chain, group, chord])
+    def test_app_when_header_and_body_are_canvases(self, header, body):
+        header = header(self.add.s(1, 1), self.add.s(2, 2))
+        body = body(self.xsum.s(), self.add.s(1)) if body else None
+        x = chord([header], body)
+        assert x.tasks[0]._app is None
+        assert body is None or x.body._app is None
+        assert x.app is self.app
+
+    @pytest.mark.parametrize("body", [chain, group, chord])
+    def test_app_when_header_has_no_app_and_body_is_canvas(self, body):
+        x = chord([signature("h1")], body(self.xsum.s(), self.add.s(1)))
+        assert x.body._app is None
+        assert x.app is self.app
+
+    def test_app_when_header_canvas_has_dict(self):
+        x = chord(
+            [group([chain(dict(self.add.s(1, 1)), self.add.s(1), task_id="x")])],
+            self.xsum.s(),
+        )
+        assert x.app is self.app
+
+    def test_apply_async_in_another_thread_when_header_and_body_are_chains(self):
+        def apply():
+            return chord(
+                [chain(self.add.s(1, 1), self.add.s(1))],
+                chain(self.xsum.s(), self.add.s(1)),
+            ).apply_async()
+
+        with (
+            self.Celery(backend="disabled") as default_app,
+            current_app_in_this_thread(self.app, default=default_app),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            result = executor.submit(apply).result()
+        assert isinstance(result.parent, GroupResult)
 
     def test_freeze_empty_group_body_returns_result(self):
         # An empty group body is falsy but still present, so freeze() has to
@@ -2119,6 +2810,32 @@ class test_chord(CanvasCase):
             assert header_task.options["link_error"] == [err.clone(immutable=True)]
         assert c.body.options["link_error"] == [err]
 
+    def test_apply_async_twice_sends_new_header_ids(self):
+        workflow = chord([self.add.s(1, 1), self.add.s(2, 2)], self.xsum.s(), app=self.app)
+
+        with patch.object(self.app, "_send_task_message"):
+            first = workflow.apply_async()
+            second = workflow.apply_async()
+
+        assert not {r.id for r in first.parent.results} & {r.id for r in second.parent.results}
+
+    def test_group_body_does_not_take_the_header_id(self):
+        res = chord(
+            group(self.add.si(1, 1), self.add.si(2, 2)),
+            group(self.add.si(3, 3), self.add.si(4, 4)),
+        ).apply_async()
+        assert isinstance(res, GroupResult)
+        assert res.id != res.parent.id
+
+    def test_chord_run_does_not_pass_parent_id_to_body(self):
+        header = group([self.add.s(1, 1), self.add.s(2, 2)])
+        body = self.add.s(10)
+
+        chord(header, body).run(header, body, (), parent_id="caller-id", root_id="root-id")
+
+        assert "parent_id" not in body.options
+        assert body.options["root_id"] == "root-id"
+
     def test_chord_run_ensures_body_has_valid_task_id(self):
         """Test that chord.run() ensures body always gets a valid task ID.
 
@@ -2212,6 +2929,370 @@ class test_chord(CanvasCase):
         assert result.id != group_id
         assert body.id is not None
         assert body.id != group_id
+
+    @pytest.mark.parametrize(("task_protocol", "use_link"), [(1, None), (2, True)])
+    def test_link_based_body_keeps_final_result_on_inner_chord(self, task_protocol, use_link):
+        self.app.conf.task_protocol = task_protocol
+        inner_body = chain(self.add.s(10), self.add.s(100))
+        body = _chain(
+            self.add.si(0, 0),
+            chord([self.add.s(1), self.add.s(2)], inner_body, app=self.app),
+            app=self.app,
+            use_link=use_link,
+        )
+        workflow = chord([self.add.si(1, 1)], body, app=self.app)
+
+        with patch.object(self.app, "_send_task_message") as send:
+            result = workflow.apply_async()
+
+        payload = send.call_args.args[2].body
+        published_body = (payload if task_protocol == 1 else payload[2])["chord"]
+        assert published_body.tasks[1].body.id == result.id
+
+    @pytest.mark.parametrize("serialized", [False, True])
+    @pytest.mark.parametrize("nested_chain", [False, True])
+    def test_chain_of_implicit_chords_body_message_size_linear(self, serialized, nested_chain):
+        sizes = []
+        for n_groups in range(2, 6):
+            steps = [self.add.s(0, 0)]
+            for i in range(n_groups):
+                steps.append(group(self.add.si(i, j) for j in range(2)))
+                steps.append(self.add.si(i, i))
+            body = chain(*steps)
+            if nested_chain:
+                body = _chain(body, self.add.si(1, 1), app=self.app)
+            written_body = json.dumps(body)
+            workflow = chord([self.add.si(1, 1), self.add.si(2, 2)], body, app=self.app)
+            if serialized:
+                workflow = signature(json.loads(json.dumps(workflow)), app=self.app)
+            with patch.object(self.app, "_send_task_message") as send:
+                workflow.apply_async()
+
+            assert send.call_count == 2
+            assert json.dumps(body) == written_body
+            sizes.append(len(json.dumps(send.call_args_list[0].args[2].body)))
+
+        assert sizes[-1] < 3 * sizes[0], f"Chord header messages grow geometrically with body groups: {sizes}"
+
+    def test_nested_chord_body_keeps_options_and_links(self):
+        callback = self.mul.s(3)
+        errback = self.div.s(2)
+        inner_body = chain(self.add.s(10), self.add.s(100)).set(queue="q2", priority=7)
+        inner_body.link(callback)
+        inner_body.link_error(errback)
+        body = _chain(
+            self.add.si(0, 0),
+            chord([self.add.s(1), self.add.s(2)], inner_body, app=self.app),
+            app=self.app,
+        )
+        workflow = chord([self.add.si(1, 1)], body, app=self.app)
+        written = json.dumps(body)
+
+        with patch.object(self.app, "_send_task_message") as send:
+            workflow.apply_async()
+
+        published_body = send.call_args.args[2].body[2]["chord"]
+        first, last = published_body.tasks[1].body, published_body.tasks[2]
+        assert (first.options["queue"], first.options["priority"]) == ("q2", 7)
+        assert "queue" not in last.options
+        assert first.options["link_error"] == last.options["link_error"] == [errback]
+        assert last.options["link"] == [callback]
+        assert json.dumps(body) == written
+
+    def _group_or_task(self):
+        canvas = group(self.add.si(1, 2), self.add.si(3, 4), app=self.app) | self.add.si(5, 6) | self.add.si(7, 8)
+        assert isinstance(canvas, chord)
+        return canvas
+
+    @pytest.mark.parametrize(
+        ("apply_options", "set_options"),
+        [({"countdown": 10}, {}), ({"eta": sentinel.eta}, {}), ({}, {"countdown": 10})],
+        ids=["countdown", "eta", "set_countdown"],
+    )
+    def test_apply_async_delay_reaches_the_header(self, apply_options, set_options):
+        canvas = self._group_or_task().set(**set_options)
+        with (
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+            patch("celery.canvas.Signature.apply_async") as apply_async,
+        ):
+            canvas.apply_async(**apply_options)
+
+        delay = apply_options or set_options
+        assert apply_async.call_count == 2
+        for header_call in apply_async.call_args_list:
+            assert header_call.kwargs.items() >= delay.items()
+        assert apply_chord.call_args.kwargs["countdown"] == 1
+        body = apply_chord.call_args.args[1]
+        assert not body.options.keys() & {"countdown", "eta"}
+
+    async def test_aapply_async_delay_reaches_the_header(self):
+        canvas = self._group_or_task()
+        with (
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+            patch("celery.canvas.Signature.aapply_async") as aapply_async,
+        ):
+            await canvas.aapply_async(countdown=10)
+
+        assert aapply_async.call_count == 2
+        for header_call in aapply_async.call_args_list:
+            assert header_call.kwargs["countdown"] == 10
+        assert apply_chord.call_args.kwargs["countdown"] == 1
+
+    @pytest.mark.parametrize("allow_header_errbacks", [False, True])
+    @pytest.mark.parametrize("key", ["link", "link_error"])
+    def test_link_option_goes_to_body_not_header(self, key, allow_header_errbacks):
+        self.app.conf.task_allow_error_cb_on_chord_header = allow_header_errbacks
+        callback = self.div.s(2)
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.mul.s(4))
+        with (
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+            patch("celery.canvas.Signature.apply_async") as header_apply,
+        ):
+            x.apply_async(**{key: callback})
+        body = apply_chord.call_args[0][1]
+        assert body.options[key] == [callback]
+        assert header_apply.call_count == 2
+        for header_call in header_apply.call_args_list:
+            assert key not in header_call.kwargs
+
+    @pytest.mark.parametrize("eager", [False, True])
+    async def test_aapply_async_link_option_goes_to_body_not_header(self, eager):
+        self.app.conf.task_always_eager = eager
+        own_callback = self.div.s(2)
+        callback = self.add.s(1)
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.mul.s(4).set(link=[own_callback]))
+        with (
+            patch.object(chord, "aapply") as aapply,
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+            patch("celery.canvas.Signature.aapply_async") as header_apply,
+        ):
+            await x.aapply_async(link=callback)
+        body = aapply.call_args.kwargs["body"] if eager else apply_chord.call_args[0][1]
+        assert body.options["link"] == [own_callback, callback]
+        for header_call in header_apply.call_args_list:
+            assert "link" not in header_call.kwargs
+
+    def _body_to_run(self, x, eager, **options):
+        if eager:
+            self.app.conf.task_always_eager = True
+            with patch.object(chord, "apply") as apply:
+                x.apply_async(**options)
+            return apply.call_args.kwargs["body"]
+        with (
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+            patch("celery.canvas.Signature.apply_async"),
+        ):
+            x.apply_async(**options)
+        return apply_chord.call_args[0][1]
+
+    @pytest.mark.parametrize("eager", [False, True])
+    @pytest.mark.parametrize("key", ["link", "link_error"])
+    def test_link_option_keeps_body_callbacks(self, key, eager):
+        own_callback = self.div.s(2)
+        callback = self.add.s(1)
+        body = self.mul.s(4)
+        body.extend_list_option(key, own_callback)
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=body)
+        body = self._body_to_run(x, eager, **{key: callback})
+        assert body.options[key] == [own_callback, callback]
+        assert x.body.options[key] == [own_callback]
+
+    @pytest.mark.parametrize("eager", [False, True])
+    def test_link_option_none_keeps_body_callbacks(self, eager):
+        body = self.mul.s(4)
+        body.link(self.div.s(2))
+        body.link_error(self.add.s(1))
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=body)
+        body = self._body_to_run(x, eager, link=None, link_error=None)
+        assert body.options["link"] == [self.div.s(2)]
+        assert body.options["link_error"] == [self.add.s(1)]
+
+    @pytest.mark.parametrize("eager", [False, True])
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [({}, "div"), ({"link": "add"}, "add")],
+        ids=["set_on_chord", "replaced_by_option"],
+    )
+    def test_link_set_on_chord_goes_to_body(self, options, expected, eager):
+        sigs = {"div": self.div.s(2), "add": self.add.s(1)}
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.mul.s(4))
+        x.set(link=[sigs["div"]])
+        body = self._body_to_run(x, eager, **{key: sigs[name] for key, name in options.items()})
+        assert body.options["link"] == [sigs[expected]]
+
+    @pytest.mark.parametrize("eager", [False, True])
+    def test_link_option_on_group_body_is_like_chord_link(self, eager):
+        def make_chord():
+            return chord([self.add.s(2, 2)], body=group(self.xsum.s(), self.xsum.s(), app=self.app))
+
+        expected = make_chord()
+        expected.link(self.div.si(2))
+        x = make_chord()
+        body = self._body_to_run(x, eager, link=self.div.si(2))
+        assert [task.options.get("link") for task in body.tasks] == [
+            task.options.get("link") for task in expected.body.tasks
+        ]
+        assert not body.options.get("link")
+        assert not any(task.options.get("link") for task in x.body.tasks)
+
+    @pytest.mark.parametrize("eager", [False, True])
+    def test_link_error_option_on_group_body_is_like_chord_link_error(self, eager):
+        def make_chord():
+            failing = self.xsum.s()
+            failing.link_error(self.mul.si(4))
+            return chord([self.add.s(2, 2)], body=group(failing, self.xsum.s(), app=self.app))
+
+        expected = make_chord()
+        expected.link_error(self.div.si(2))
+        x = make_chord()
+        body = self._body_to_run(x, eager, link_error=self.div.si(2))
+        assert [task.options.get("link_error") for task in body.tasks] == [
+            [self.mul.si(4), self.div.si(2)],
+            [self.div.si(2)],
+        ]
+        assert [task.options.get("link_error") for task in body.tasks] == [
+            task.options.get("link_error") for task in expected.body.tasks
+        ]
+        assert not body.options.get("link_error")
+        assert [task.options.get("link_error") for task in x.body.tasks] == [[self.mul.si(4)], None]
+
+    @pytest.mark.parametrize("eager", [False, True])
+    def test_link_error_option_stays_on_chord_body(self, eager):
+        x = chord([self.add.s(2, 2)], body=chord([self.xsum.s(), self.xsum.s()], body=self.xsum.s()))
+        body = self._body_to_run(x, eager, link_error=self.div.si(2))
+        assert body.options["link_error"] == [self.div.si(2)]
+        assert not x.body.options.get("link_error")
+
+    @pytest.mark.parametrize("eager", [False, True])
+    @pytest.mark.parametrize("own_is_empty", [False, True])
+    def test_link_error_option_on_group_body_with_own_link_error(self, own_is_empty, eager):
+        own = [] if own_is_empty else self.mul.si(4)
+        x = chord(
+            [self.add.s(2, 2)],
+            body=group(
+                self.xsum.s(),
+                chord([self.xsum.s()], body=group(self.xsum.s(), self.xsum.s(), app=self.app)),
+                app=self.app,
+            ).set(link_error=own),
+        )
+        body = self._body_to_run(x, eager, link_error=self.div.si(2))
+        assert body.options["link_error"] == ([self.div.si(2)] if own_is_empty else [self.mul.si(4), self.div.si(2)])
+        task, member = body.tasks
+        assert not task.options.get("link_error")
+        assert [t.options.get("link_error") for t in member.body.tasks] == [None, None]
+        assert x.body.options["link_error"] == own
+
+    def test_link_error_option_on_group_in_group_body_goes_to_its_tasks(self):
+        x = chord(
+            [self.add.s(2, 2)],
+            body=group(
+                group(self.xsum.s(), self.xsum.s(), app=self.app).set(link_error=[self.mul.si(4)]),
+                self.xsum.s(),
+                app=self.app,
+            ),
+        )
+        body = self._body_to_run(x, False, link_error=self.div.si(2))
+        assert [task.options.get("link_error") for task in body.tasks] == [
+            [self.div.si(2)],
+            [self.div.si(2)],
+            [self.div.si(2)],
+        ]
+
+    @pytest.mark.parametrize("allow_header_errbacks", [False, True])
+    def test_link_error_option_on_chord_in_group_body_goes_to_its_body(self, allow_header_errbacks, recwarn):
+        self.app.conf.task_allow_error_cb_on_chord_header = allow_header_errbacks
+        x = chord(
+            [self.add.s(2, 2)],
+            body=group(
+                chord([self.xsum.s(), self.xsum.s()], body=self.xsum.s()),
+                chord([self.xsum.s()], body=chord([self.xsum.s(), self.xsum.s()], body=self.xsum.s())),
+                self.xsum.s(),
+                app=self.app,
+            ),
+        )
+        body = self._body_to_run(x, False, link_error=self.div.si(2))
+
+        def header_errbacks(c):
+            return [task.options.get("link_error") for task in c.tasks.tasks]
+
+        inner, outer, task = body.tasks
+        assert inner.body.options["link_error"] == [self.div.si(2)]
+        assert header_errbacks(inner) == [None, None]
+        assert not inner.options.get("link_error")
+        assert outer.body.body.options["link_error"] == [self.div.si(2)]
+        assert header_errbacks(outer) == [None]
+        assert header_errbacks(outer.body) == [None, None]
+        assert not outer.options.get("link_error")
+        assert not outer.body.options.get("link_error")
+        assert task.options["link_error"] == [self.div.si(2)]
+        assert not x.body.tasks[0].body.options.get("link_error")
+        assert not x.body.tasks[1].body.body.options.get("link_error")
+        assert not [w for w in recwarn if issubclass(w.category, CPendingDeprecationWarning)]
+
+    def test_link_option_on_empty_group_body(self):
+        x = chord([self.add.s(2, 2)], body=group([], app=self.app))
+        body = self._body_to_run(x, False, link=self.div.si(2))
+        assert body.options["link"] == [self.div.si(2)]
+
+    def test_link_option_does_not_change_callback_group(self):
+        callback = group(self.div.s(2), self.mul.s(4), app=self.app)
+        x = chord([self.add.s(2, 2)], body=group(self.xsum.s(), self.xsum.s(), app=self.app))
+        self._body_to_run(x, False, link=callback)
+        assert not any(task.immutable for task in callback.tasks)
+
+    @pytest.mark.parametrize("eager", [False, True])
+    @pytest.mark.parametrize(
+        "make_inner_body",
+        [
+            lambda self: self.xsum.s(),
+            lambda self: group(self.xsum.s(), self.xsum.s(), app=self.app),
+        ],
+        ids=["task", "group"],
+    )
+    def test_link_option_on_chord_body_goes_to_its_body(self, make_inner_body, eager):
+        def make_chord():
+            inner = chord([self.xsum.s(), self.xsum.s()], body=make_inner_body(self))
+            return chord([self.add.s(2, 2)], body=inner)
+
+        def links(inner_body):
+            tasks = inner_body.tasks if isinstance(inner_body, group) else [inner_body]
+            return [task.options.get("link") for task in tasks]
+
+        expected = make_chord()
+        expected.link(self.div.si(2))
+        x = make_chord()
+        body = self._body_to_run(x, eager, link=self.div.si(2))
+        assert links(body.body) == links(expected.body.body)
+        assert not any(links(x.body.body))
+
+    @pytest.mark.parametrize("eager", [False, True])
+    def test_link_option_is_not_kept_for_next_call(self, eager):
+        x = chord([self.add.s(2, 2)], body=group(self.xsum.s(), self.xsum.s(), app=self.app))
+        self._body_to_run(x, eager, link=self.div.si(2))
+        body = self._body_to_run(x, eager, link=self.mul.si(4))
+        assert body.tasks[0].options["link"] == [self.mul.si(4)]
+
+    def test_chain_link_to_chord_step_keeps_body_callbacks(self):
+        own_callback = self.div.s(2)
+        chain_callback = self.add.s(1)
+        body = self.xsum.s()
+        body.link(own_callback)
+        c = chain(self.add.s(1, 1), chord([self.add.s(10), self.add.s(20)], body))
+        with patch("celery.canvas.Signature.apply_async") as first_apply:
+            c.apply_async(link=chain_callback)
+        next_step = first_apply.call_args.kwargs["chain"][-1]
+        next_step = Signature.from_dict(json.loads(json.dumps(next_step)), app=self.app)
+        assert isinstance(next_step, chord)
+        with (
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+            patch("celery.canvas.Signature.apply_async") as header_apply,
+        ):
+            next_step.apply_async((2,))
+        body = apply_chord.call_args[0][1]
+        assert [cb["task"] for cb in body.options["link"]] == [own_callback.task, chain_callback.task]
+        assert header_apply.call_count == 2
+        for header_call in header_apply.call_args_list:
+            assert "link" not in header_call.kwargs
 
 
 class test_maybe_signature(CanvasCase):

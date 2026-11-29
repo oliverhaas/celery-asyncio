@@ -162,6 +162,26 @@ def _create_fake_task_request(task_id, errbacks=None, task_name="unknown", **ext
     return Context({"id": task_id, "errbacks": errbacks or [], "delivery_info": {}, "task": task_name, **extra})
 
 
+def _result_errbacks(sig, app):
+    """Return the id of the result of ``sig`` and the errbacks linked to it.
+
+    A chord's result is that of its body, which the chord's own errbacks
+    are linked to when it runs. For a group, the errbacks of its tasks are
+    collected along with its own; for a chain, only its own. The ids are
+    those given by freezing.
+    """
+    sig = maybe_signature(sig, app=app)
+    errbacks = []
+    while isinstance(sig, chord) and sig.body is not None:
+        errbacks.extend(maybe_list(sig.options.get("link_error")) or [])
+        sig = maybe_signature(sig.body, app=app)
+    errbacks.extend(maybe_list(sig.options.get("link_error")) or [])
+    if isinstance(sig, group):
+        for task in sig.tasks:
+            errbacks.extend(_result_errbacks(task, app)[1])
+    return sig.options.get("task_id"), errbacks
+
+
 class _nulldict(dict):
     def ignore(self, *a, **kw):
         pass
@@ -276,55 +296,7 @@ class Backend:
             # It might also have chained tasks which need to be propagated to,
             # this is most likely to be exclusive with being a direct part of a
             # chord but we'll handle both cases separately.
-            #
-            # The `chain_data` try block here is a bit tortured since we might
-            # have non-iterable objects here in tests and it's easier this way.
-            try:
-                chain_data = iter(request.chain)
-            except AttributeError, TypeError:
-                chain_data = ()
-            chain_elems = deque(chain_data)
-            while chain_elems:
-                chain_elem = chain_elems.popleft()
-                # Reconstruct a `Context` object for the chained task which has
-                # enough information to for backends to work with
-                chain_elem_ctx = Context(chain_elem)
-                chain_elem_ctx.update(chain_elem_ctx.options)
-                chain_elem_ctx.id = chain_elem_ctx.options.get("task_id")
-                chain_elem_ctx.group = chain_elem_ctx.options.get("group_id")
-                # If the state should be propagated, we'll do so for all
-                # elements of the chain. This is only truly important so
-                # that the last chain element which controls completion of
-                # the chain itself is marked as completed to avoid stalls.
-                #
-                # Some chained elements may be complex signatures and have no
-                # task ID of their own, so we skip them hoping that not
-                # descending through them is OK. If the last chain element is
-                # complex, we assume it must have been uplifted to a chord by
-                # the canvas code and therefore the condition below will ensure
-                # that we mark something as being complete as avoid stalling.
-                if store_result and state in states.PROPAGATE_STATES and chain_elem_ctx.id is not None:
-                    self.store_result(
-                        chain_elem_ctx.id,
-                        exc,
-                        state,
-                        traceback=traceback,
-                        request=chain_elem_ctx,
-                    )
-                # If the chain element is a member of a chord, we also need
-                # to call `on_chord_part_return()` as well to avoid stalls.
-                if "chord" in chain_elem_ctx.options:
-                    self.on_chord_part_return(chain_elem_ctx, state, exc)
-                # A chord step completes only when its body does, so the result
-                # that later steps and any enclosing chord wait on is the body,
-                # not the chord's own id. Descend into it so the failure
-                # reaches that result, otherwise the body stays PENDING and the
-                # outer chord's unlock retries forever (upstream 1432d9b6c,
-                # issue #9674).
-                if getattr(chain_elem_ctx, "subtask_type", None) == "chord":
-                    chord_body = (chain_elem_ctx.kwargs or {}).get("body")
-                    if chord_body is not None:
-                        chain_elems.append(chord_body)
+            self._fail_chain(getattr(request, "chain", None), exc, traceback, store_result=store_result, state=state)
             # And finally we'll fire any errbacks
             if call_errbacks and request.errbacks:
                 self._call_task_errbacks(request, exc, traceback)
@@ -388,6 +360,63 @@ class Backend:
             else:
                 g.apply_async((task_id,), parent_id=task_id, root_id=root_id)
 
+    def _fail_chain(self, chain, exc, traceback=None, store_result=True, state=states.FAILURE):
+        """Propagate a failure to the tasks chained after a failed one."""
+        # A request's chain may be None or a non-iterable placeholder.
+        try:
+            chain_data = iter(chain)
+        except TypeError:
+            chain_data = ()
+        chain_elems = deque(chain_data)
+        while chain_elems:
+            chain_elem = chain_elems.popleft()
+            # Reconstruct a `Context` object for the chained task which has
+            # enough information for backends to work with
+            chain_elem_ctx = Context(chain_elem)
+            chain_elem_ctx.update(chain_elem_ctx.options)
+            chain_elem_ctx.id = chain_elem_ctx.options.get("task_id")
+            chain_elem_ctx.group = chain_elem_ctx.options.get("group_id")
+            # Only chord members read their state, so a plain chain needs no result backend.
+            already_failed = (
+                "chord" in chain_elem_ctx.options
+                and chain_elem_ctx.id is not None
+                and self.get_state(chain_elem_ctx.id) in states.PROPAGATE_STATES
+            )
+            # If the state should be propagated, we'll do so for all
+            # elements of the chain. This is only truly important so
+            # that the last chain element which controls completion of
+            # the chain itself is marked as completed to avoid stalls.
+            #
+            # Some chained elements may be complex signatures and have no
+            # task ID of their own, so we skip them hoping that not
+            # descending through them is OK. If the last chain element is
+            # complex, we assume it must have been uplifted to a chord by
+            # the canvas code and therefore the condition below will ensure
+            # that we mark something as being complete as avoid stalling.
+            if store_result and state in states.PROPAGATE_STATES and chain_elem_ctx.id is not None:
+                self.store_result(
+                    chain_elem_ctx.id,
+                    exc,
+                    state,
+                    traceback=traceback,
+                    request=chain_elem_ctx,
+                )
+            # If the chain element is a member of a chord, we also need
+            # to call `on_chord_part_return()` as well to avoid stalls.
+            # An element that already failed has returned its part.
+            if "chord" in chain_elem_ctx.options and not already_failed:
+                self.on_chord_part_return(chain_elem_ctx, state, exc)
+            # A chord step completes only when its body does, so the result
+            # that later steps and any enclosing chord wait on is the body,
+            # not the chord's own id. Descend into it so the failure
+            # reaches that result, otherwise the body stays PENDING and the
+            # outer chord's unlock retries forever (upstream 1432d9b6c,
+            # issue #9674).
+            if getattr(chain_elem_ctx, "subtask_type", None) == "chord":
+                chord_body = (chain_elem_ctx.kwargs or {}).get("body")
+                if chord_body is not None:
+                    chain_elems.append(chord_body)
+
     def states_not_to_overwrite(self, state):
         """Stored states that a write of `state` has to leave alone.
 
@@ -419,6 +448,8 @@ class Backend:
 
     def chord_error_from_stack(self, callback, exc=None):
         app = self.app
+        if exc is None:
+            exc = sys.exc_info()[1]
 
         # Extract original exception from ChordError wrapper so that
         # errbacks and fail_from_current_stack store the real exception,
@@ -436,12 +467,16 @@ class Backend:
 
         # Handle group callbacks specially to prevent hanging body tasks
         if isinstance(callback, group):
-            return self._handle_group_chord_error(group_callback=callback, backend=backend, exc=original_exc)
+            exception_info = self._handle_group_chord_error(group_callback=callback, backend=backend, exc=original_exc)
+            backend._fail_chain(callback.options.get("chain"), original_exc)
+            return exception_info
 
         # Same for a callback that is itself a chord, for a different reason
         # (see _handle_chord_chord_error).
         if isinstance(callback, chord):
-            return self._handle_chord_chord_error(chord_callback=callback, backend=backend, exc=original_exc)
+            exception_info = self._handle_chord_chord_error(chord_callback=callback, backend=backend, exc=original_exc)
+            backend._fail_chain(callback.options.get("chain"), original_exc)
+            return exception_info
 
         # The failure has to be stored somewhere, and a callback that was never
         # frozen has no id -- fail_from_current_stack would then reach
@@ -464,9 +499,12 @@ class Backend:
         try:
             self._call_task_errbacks(fake_request, original_exc, None)
         except Exception as eb_exc:
-            return backend.fail_from_current_stack(callback_id, exc=eb_exc)
+            original_exc = eb_exc
+            exception_info = backend.fail_from_current_stack(callback_id, exc=original_exc)
         else:
-            return backend.fail_from_current_stack(callback_id, exc=original_exc)
+            exception_info = backend.fail_from_current_stack(callback_id, exc=original_exc)
+        backend._fail_chain(callback.options.get("chain"), original_exc)
+        return exception_info
 
     def _handle_chord_chord_error(self, chord_callback, backend, exc=None):
         """Handle chord errors when the callback is itself a chord.
@@ -508,13 +546,21 @@ class Backend:
             frozen_group = group_callback.freeze()
 
             if isinstance(frozen_group, GroupResult):
+                # Each task calls its own errbacks (chord.link_error() links them there) and the group's, each once.
+                group_errbacks = maybe_list(group_callback.options.get("link_error")) or []
+                task_errbacks = dict(_result_errbacks(task, self.app) for task in group_callback.tasks)
+
                 # Handle each task in the group individually
                 for result in frozen_group.results:
                     try:
+                        errbacks = []
+                        for errback in (*task_errbacks.get(result.id, ()), *group_errbacks):
+                            if errback not in errbacks:
+                                errbacks.append(errback)
                         # Create fake request for error callbacks
                         fake_request = _create_fake_task_request(
                             task_id=result.id,
-                            errbacks=maybe_list(group_callback.options.get("link_error")) or [],
+                            errbacks=errbacks,
                             task_name=getattr(result, "task", "unknown"),
                         )
 
@@ -1070,6 +1116,12 @@ class Backend:
                 chain_elem_ctx.update(chain_elem_ctx.options)
                 chain_elem_ctx.id = chain_elem_ctx.options.get("task_id")
                 chain_elem_ctx.group = chain_elem_ctx.options.get("group_id")
+                already_failed = (
+                    "chord" in chain_elem_ctx.options
+                    and chain_elem_ctx.id is not None
+                    and await sync_to_async(self.get_state, thread_sensitive=False)(chain_elem_ctx.id)
+                    in states.PROPAGATE_STATES
+                )
                 if store_result and state in states.PROPAGATE_STATES and chain_elem_ctx.id is not None:
                     await self.astore_result(
                         chain_elem_ctx.id,
@@ -1078,7 +1130,8 @@ class Backend:
                         traceback=traceback,
                         request=chain_elem_ctx,
                     )
-                if "chord" in chain_elem_ctx.options:
+                # An element that already failed has returned its part -- see _fail_chain().
+                if "chord" in chain_elem_ctx.options and not already_failed:
                     await self.aon_chord_part_return(chain_elem_ctx, state, exc)
                 # Descend into a chord step's body -- see mark_as_failure().
                 if getattr(chain_elem_ctx, "subtask_type", None) == "chord":
