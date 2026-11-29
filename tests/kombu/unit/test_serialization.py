@@ -85,6 +85,16 @@ def restore_disabled_content_types():
     disabled.update(saved)
 
 
+@pytest.fixture
+def insecure_serializers(restore_disabled_content_types):
+    """Enable pickle, yaml and msgpack, which kombu disables by default.
+
+    Other tests in the same process may have disabled them again, so a test
+    that loads one of them cannot rely on the order tests run in.
+    """
+    enable_insecure_serializers(["pickle", "yaml", "msgpack"])
+
+
 class test_Serialization:
     def test_disable(self):
         disabled = registry._disabled_content_types
@@ -208,13 +218,13 @@ class test_Serialization:
         )
         assert a == b
 
-    def test_msgpack_loads(self):
+    def test_msgpack_loads(self, insecure_serializers):
         pytest.importorskip("msgpack")
         register_msgpack()
         res = loads(msgpack_data, content_type="application/x-msgpack", content_encoding="binary")
         assert res == msgpack_py_data
 
-    def test_msgpack_dumps(self):
+    def test_msgpack_dumps(self, insecure_serializers):
         pytest.importorskip("msgpack")
         register_msgpack()
         a = loads(
@@ -229,12 +239,12 @@ class test_Serialization:
         )
         assert a == b
 
-    def test_yaml_loads(self):
+    def test_yaml_loads(self, insecure_serializers):
         pytest.importorskip("yaml")
         register_yaml()
         assert loads(yaml_data, content_type="application/x-yaml", content_encoding="utf-8") == py_data
 
-    def test_yaml_dumps(self):
+    def test_yaml_dumps(self, insecure_serializers):
         pytest.importorskip("yaml")
         register_yaml()
         a = loads(
@@ -249,10 +259,10 @@ class test_Serialization:
         )
         assert a == b
 
-    def test_pickle_loads(self):
+    def test_pickle_loads(self, insecure_serializers):
         assert loads(pickle_data, content_type="application/x-python-serialize", content_encoding="binary") == py_data
 
-    def test_pickle_dumps(self):
+    def test_pickle_dumps(self, insecure_serializers):
         a = (pickle.loads(pickle_data),)
         b = (pickle.loads(dumps(py_data, serializer="pickle")[-1]),)
         assert a == b
