@@ -1613,6 +1613,7 @@ class test_TraceInfo(TraceCase):
             self.add_cast.request,
             store_errors=self.add_cast.store_errors_even_if_ignored,
             call_errbacks=True,
+            report_outcome=None,
         )
 
     def test_handle_error_state_for_eager_task(self):
@@ -1625,6 +1626,7 @@ class test_TraceInfo(TraceCase):
             self.add.request,
             store_errors=False,
             call_errbacks=True,
+            report_outcome=None,
         )
 
     def test_handle_error_for_eager_saved_to_backend(self):
@@ -1639,6 +1641,7 @@ class test_TraceInfo(TraceCase):
             self.add.request,
             store_errors=True,
             call_errbacks=True,
+            report_outcome=None,
         )
 
     @patch("celery.app.trace.ExceptionInfo")
@@ -1670,6 +1673,7 @@ class test_TraceInfo_async(TraceCase):
             self.add_cast.request,
             store_errors=self.add_cast.store_errors_even_if_ignored,
             call_errbacks=True,
+            report_outcome=None,
         )
 
     async def test_ahandle_error_state_for_eager_task(self):
@@ -1682,6 +1686,7 @@ class test_TraceInfo_async(TraceCase):
             self.add.request,
             store_errors=False,
             call_errbacks=True,
+            report_outcome=None,
         )
 
     async def test_ahandle_error_for_eager_saved_to_backend(self):
@@ -1695,6 +1700,7 @@ class test_TraceInfo_async(TraceCase):
             self.add.request,
             store_errors=True,
             call_errbacks=True,
+            report_outcome=None,
         )
 
     async def test_ahandle_error_state_dispatches_a_retry(self):

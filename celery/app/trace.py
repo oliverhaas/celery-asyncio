@@ -175,10 +175,10 @@ sync_body_window: ContextVar[Any] = ContextVar(
     default=None,
 )
 
-#: Set by the pool: called with the result's repr and the runtime once the task's success is
-#: stored. A task that exits the worker after that is reported with them.
-task_succeeded: ContextVar[Callable[[tuple[str, float]], None] | None] = ContextVar(
-    "task_succeeded",
+#: Set by the pool to receive the stored outcome: ``(0, result repr, runtime)`` or
+#: ``(1, ExceptionInfo, None)``. A task that exits the worker afterwards keeps it.
+task_outcome: ContextVar[Callable[[tuple[int, Any, float | None]], None] | None] = ContextVar(
+    "task_outcome",
     default=None,
 )
 
@@ -244,7 +244,13 @@ class TraceInfo:
         return {
             RETRY: self.handle_retry,
             FAILURE: self.handle_failure,
-        }[self.state](task, req, store_errors=store_errors, call_errbacks=call_errbacks)
+        }[self.state](
+            task,
+            req,
+            store_errors=store_errors,
+            call_errbacks=call_errbacks,
+            report_outcome=None if eager else task_outcome.get(),
+        )
 
     def handle_reject(self, task, req, **kwargs):
         self._log_error(task, req, ExceptionInfo())
@@ -252,7 +258,7 @@ class TraceInfo:
     def handle_ignore(self, task, req, **kwargs):
         self._log_error(task, req, ExceptionInfo())
 
-    def handle_retry(self, task, req, store_errors=True, **kwargs):
+    def handle_retry(self, task, req, store_errors=True, report_outcome=None, **kwargs):
         """Handle retry exception."""
         # the exception raised is the Retry semi-predicate,
         # and it's exc' attribute is the original exception raised (if any).
@@ -268,6 +274,8 @@ class TraceInfo:
                     einfo.traceback,
                     request=req,
                 )
+            if report_outcome is not None:
+                report_outcome((1, einfo, None))
             task.on_retry(reason.exc, req.id, req.args, req.kwargs, einfo)
             signals.task_retry.send(sender=task, request=req, reason=reason, einfo=einfo)
             info(
@@ -287,7 +295,7 @@ class TraceInfo:
             if tb is not None:
                 del tb
 
-    def handle_failure(self, task, req, store_errors=True, call_errbacks=True):
+    def handle_failure(self, task, req, store_errors=True, call_errbacks=True, report_outcome=None):
         """Handle exception."""
         orig_exc = self.retval
         tb_ref = None
@@ -313,6 +321,9 @@ class TraceInfo:
                 store_result=store_errors,
                 call_errbacks=call_errbacks,
             )
+            # Stored and its errbacks run: a task that exits from here on has failed, not been lost.
+            if report_outcome is not None:
+                report_outcome((1, einfo, None))
 
             task.on_failure(exc, req.id, req.args, req.kwargs, einfo)
             signals.task_failure.send(
@@ -348,9 +359,15 @@ class TraceInfo:
         return await {
             RETRY: self.ahandle_retry,
             FAILURE: self.ahandle_failure,
-        }[self.state](task, req, store_errors=store_errors, call_errbacks=call_errbacks)
+        }[self.state](
+            task,
+            req,
+            store_errors=store_errors,
+            call_errbacks=call_errbacks,
+            report_outcome=None if eager else task_outcome.get(),
+        )
 
-    async def ahandle_retry(self, task, req, store_errors=True, **kwargs):
+    async def ahandle_retry(self, task, req, store_errors=True, report_outcome=None, **kwargs):
         """Async version of handle_retry."""
         type_, _, tb = sys.exc_info()
         einfo = None
@@ -364,6 +381,8 @@ class TraceInfo:
                     einfo.traceback,
                     request=req,
                 )
+            if report_outcome is not None:
+                report_outcome((1, einfo, None))
             task.on_retry(reason.exc, req.id, req.args, req.kwargs, einfo)
             signals.task_retry.send(sender=task, request=req, reason=reason, einfo=einfo)
             info(
@@ -380,7 +399,7 @@ class TraceInfo:
             if tb is not None:
                 del tb
 
-    async def ahandle_failure(self, task, req, store_errors=True, call_errbacks=True):
+    async def ahandle_failure(self, task, req, store_errors=True, call_errbacks=True, report_outcome=None):
         """Async version of handle_failure."""
         orig_exc = self.retval
         tb_ref = None
@@ -400,6 +419,9 @@ class TraceInfo:
                 store_result=store_errors,
                 call_errbacks=call_errbacks,
             )
+            # Stored and its errbacks run: a task that exits from here on has failed, not been lost.
+            if report_outcome is not None:
+                report_outcome((1, einfo, None))
 
             task.on_failure(exc, req.id, req.args, req.kwargs, einfo)
             signals.task_failure.send(
@@ -749,7 +771,7 @@ def build_tracer(
                 # -*- TRACE -*-
                 # An eager call inherits the context of the task that made it.
                 body_window = None if eager else sync_body_window.get()
-                succeeded = None if eager else task_succeeded.get()
+                outcome = None if eager else task_outcome.get()
                 try:
                     # Stores the task makes itself, such as update_state(), fail fast, and its
                     # publishes keep their own retry policy.
@@ -832,8 +854,8 @@ def build_tracer(
                     else:
                         Rstr = saferepr(R, resultrepr_maxsize)
                         T = monotonic() - time_start
-                        if succeeded is not None:
-                            succeeded((Rstr, T))
+                        if outcome is not None:
+                            outcome((0, Rstr, T))
                         if task_on_success:
                             try:
                                 task_on_success(retval, uuid, args, kwargs)
@@ -1180,7 +1202,7 @@ def build_async_tracer(
                 # -*- TRACE -*-
                 # An eager call inherits the context of the task that made it.
                 body_done = None if eager else async_body_done.get()
-                succeeded = None if eager else task_succeeded.get()
+                outcome = None if eager else task_outcome.get()
                 try:
                     # Stores the task makes itself, such as update_state(), fail fast, and its
                     # publishes keep their own retry policy.
@@ -1261,8 +1283,8 @@ def build_async_tracer(
                     else:
                         Rstr = saferepr(R, resultrepr_maxsize)
                         T = monotonic() - time_start
-                        if succeeded is not None:
-                            succeeded((Rstr, T))
+                        if outcome is not None:
+                            outcome((0, Rstr, T))
                         if task_on_success:
                             try:
                                 task_on_success(retval, uuid, args, kwargs)

@@ -330,7 +330,10 @@ upstream commit it came from.
   process cleanup, was reported as a `WorkerLostError` failure. Its errbacks
   ran, its chord part was counted again, and with `task_reject_on_worker_lost`
   it was requeued and ran twice. It is now reported as succeeded, with a
-  warning, and a shutdown it asked for still happens (upstream e3cc7cc53)
+  warning, and a shutdown it asked for still happens. The same holds for one
+  that raised after its failure or retry was stored, from `on_failure`,
+  `on_retry` or their signals: it is reported with that outcome instead of a
+  second time as a `WorkerLostError` (upstream e3cc7cc53)
 - A link, the next step of a chain or a chord body whose retry policy set no
   limit on retries was published forever while the broker refused it, holding
   the worker. The worker now gives such a publish three retries, or the

@@ -22,6 +22,7 @@ from celery.concurrency.aio import (
 )
 from celery.concurrency.base import BasePool, apply_target
 from celery.exceptions import (
+    Retry,
     SoftTimeLimitExceeded,
     Terminated,
     WorkerLostError,
@@ -1139,6 +1140,32 @@ class test_async_task_exits(AioPoolCase):
         finally:
             worker_state.should_stop = None
 
+    @pytest.mark.parametrize(
+        ("handler", "error", "state"),
+        [("on_failure", KeyError("boom"), states.FAILURE), ("on_retry", Retry(), states.RETRY)],
+    )
+    def test_a_task_exiting_after_its_failure_is_stored_is_reported_with_it(self, handler, error, state):
+        def exit_from_handler(self, *args):
+            raise WorkerShutdown(3)
+
+        @self.app.task(name="aio.exits_after_failure", shared=False, **{handler: exit_from_handler})
+        async def exits_after_failure():
+            raise error
+
+        pool = self.start_pool()
+        rec = Recorder()
+        try:
+            task_id = self.apply(pool, "aio.exits_after_failure", rec)
+            assert rec.done.wait(10)
+            assert rec.failures == []
+            failed, einfo, _ = rec.result
+            assert failed
+            assert type(einfo.exception) is type(error)
+            assert self.meta(task_id)["status"] == state
+            assert worker_state.should_stop == 3
+        finally:
+            worker_state.should_stop = None
+
 
 class test_sync_task_exits(AioPoolCase):
     @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt])
@@ -1172,6 +1199,32 @@ class test_sync_task_exits(AioPoolCase):
             assert rec.result[:2] == (0, "'done'")
             assert self.meta(task_id)["status"] == states.SUCCESS
             assert worker_state.should_stop == expected_stop
+        finally:
+            worker_state.should_stop = None
+
+    @pytest.mark.parametrize(
+        ("handler", "error", "state"),
+        [("on_failure", KeyError("boom"), states.FAILURE), ("on_retry", Retry(), states.RETRY)],
+    )
+    def test_a_task_exiting_after_its_failure_is_stored_is_reported_with_it(self, handler, error, state):
+        def exit_from_handler(self, *args):
+            raise WorkerShutdown(3)
+
+        @self.app.task(name="sync.exits_after_failure", shared=False, **{handler: exit_from_handler})
+        def exits_after_failure():
+            raise error
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        try:
+            task_id = self.apply(pool, "sync.exits_after_failure", rec)
+            assert rec.done.wait(10)
+            assert rec.failures == []
+            failed, einfo, _ = rec.result
+            assert failed
+            assert type(einfo.exception) is type(error)
+            assert self.meta(task_id)["status"] == state
+            assert worker_state.should_stop == 3
         finally:
             worker_state.should_stop = None
 
