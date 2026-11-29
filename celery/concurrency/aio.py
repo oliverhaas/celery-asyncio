@@ -18,7 +18,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
 from threading import Lock
@@ -692,7 +692,7 @@ class TaskPool(BasePool):
         from kombu.serialization import loads as loads_message
         from kombu.serialization import prepare_accept_content
 
-        from celery.app.trace import build_async_tracer
+        from celery.app.trace import build_async_tracer, task_succeeded
 
         # Unpack args: (task_name, uuid, request, body, content_type, content_encoding)
         task_name, uuid, request, body, content_type, content_encoding = args[:6]
@@ -700,6 +700,9 @@ class TaskPool(BasePool):
         if accept_callback:
             accept_callback(os.getpid(), time.monotonic())
 
+        # The tracer's task copies this task's context, and reports its success into it.
+        success: list[tuple[str, float]] = []
+        task_succeeded.set(success.append)
         try:
             app = self.app
             embed = None
@@ -766,22 +769,39 @@ class TaskPool(BasePool):
             # here leaves the task looking like it completed and stalls shutdown.
             raise
         except _TaskExited as exited:
-            self._handle_task_exit(uuid, error_callback, exited.exc)
+            self._handle_task_exit(uuid, error_callback, exited.exc, callback, success)
         except (SystemExit, KeyboardInterrupt) as exc:
-            self._handle_task_exit(uuid, error_callback, exc)
+            self._handle_task_exit(uuid, error_callback, exc, callback, ())
         except Exception:
             from celery.exceptions import ExceptionInfo
 
             self._report_failure(uuid, error_callback, ExceptionInfo())
 
-    def _handle_task_exit(self, uuid: str | None, error_callback: Callable | None, exc: BaseException) -> None:
+    def _handle_task_exit(
+        self,
+        uuid: str | None,
+        error_callback: Callable | None,
+        exc: BaseException,
+        callback: Callable | None,
+        success: Sequence[tuple[str, float]],
+    ) -> None:
         """Report a task that tried to exit the worker.
 
         Upstream reports a task that takes its worker down as WorkerLostError,
         and a shutdown request is handed to the thread that can carry it out.
+        A task that exits after its success is stored, from a success handler
+        or the process cleanup, is reported as succeeded: a failure would run
+        its errbacks, count its chord part again, and requeue it.
         """
         self._request_worker_exit(exc)
-        self._report_failure(uuid, error_callback, _worker_lost(exc))
+        if not success or callback is None:
+            self._report_failure(uuid, error_callback, _worker_lost(exc))
+            return
+        logger.warning("Task %s raised %r after it succeeded", uuid, exc, exc_info=exc)
+        try:
+            callback((0, *success[0]))
+        except Exception:
+            logger.exception("Failed to report the success of task %s", uuid)
 
     @staticmethod
     def _request_worker_exit(exc: BaseException) -> None:
@@ -1009,13 +1029,15 @@ class TaskPool(BasePool):
         error_callback: Callable | None,
         job: SyncJob,
     ) -> Any:
-        from celery.app.trace import sync_body_window
+        from celery.app.trace import sync_body_window, task_succeeded
         from celery.exceptions import ExceptionInfo
 
         self.app.set_current()
         uuid = args[1] if len(args) > 1 else None
         # The executor runs every task on a thread in the same context.
         token = sync_body_window.set(job)
+        success: list[tuple[str, float]] = []
+        success_token = task_succeeded.set(success.append)
         try:
             target = job.start(target, self._on_sync_hard_limit)
             return apply_target(
@@ -1025,7 +1047,7 @@ class TaskPool(BasePool):
                 callback,
                 accept_callback,
                 error_callback=error_callback,
-                propagate=(_SyncInterrupt,),
+                propagate=(_SyncInterrupt, SystemExit, KeyboardInterrupt),
             )
         except _TaskTerminated:
             self._report_terminated(uuid, error_callback)
@@ -1034,9 +1056,8 @@ class TaskPool(BasePool):
             # Already reported by the hard limit.
             return None
         except (SystemExit, KeyboardInterrupt) as exc:
-            # apply_target re-raises the two the worker acts on. Nothing reads
-            # the future they would end up in, so they are handed on here.
-            self._handle_task_exit(uuid, error_callback, exc)
+            # Nothing reads the future they would end up in, so they are handed on here.
+            self._handle_task_exit(uuid, error_callback, exc, callback, success)
             return None
         except Exception:
             # Nothing reads the future, so an exception that escapes the
@@ -1044,6 +1065,7 @@ class TaskPool(BasePool):
             self._report_failure(uuid, error_callback, ExceptionInfo())
             return None
         finally:
+            task_succeeded.reset(success_token)
             sync_body_window.reset(token)
             job.finish()
 

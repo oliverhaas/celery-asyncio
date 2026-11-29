@@ -101,6 +101,17 @@ class test_Context:
         ctx = Context(request)
         assert ctx.headers == {"custom-header": "custom-value"}
 
+    def test_as_execution_options_ignores_undeclared_stamps(self):
+        ctx = Context(stamped_headers=["team"], stamps={"team": "payments", "extra": "unexpected"})
+        options = ctx.as_execution_options()
+        assert options["stamped_headers"] == ["team"]
+        assert options["team"] == "payments"
+        assert "extra" not in options
+
+    def test_as_execution_options_undeclared_stamp_cannot_override_retries(self):
+        ctx = Context(retries=2, stamped_headers=["team"], stamps={"team": "payments", "retries": 99})
+        assert ctx.as_execution_options()["retries"] == 2
+
     def test_dont_override_headers(self):
         # Should not override headers if defined in the request
         request = {

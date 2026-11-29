@@ -34,6 +34,7 @@ __all__ = (
     # Task semi-predicates
     "TaskPredicate",
     "Ignore",
+    "Replaced",
     "Reject",
     "Retry",
     # Task related errors.
@@ -162,6 +163,10 @@ class Retry(TaskPredicate):
 
 class Ignore(TaskPredicate):
     """A task can raise this to ignore doing state updates."""
+
+
+class Replaced(Ignore):
+    """The task was replaced by another one that keeps its id."""
 
 
 class Reject(TaskPredicate):

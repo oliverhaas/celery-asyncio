@@ -17,7 +17,7 @@ from celery.app.trace import build_async_tracer, build_tracer
 from celery.canvas import StampingVisitor, signature
 from celery.contrib.testing.mocks import ContextMock
 from celery.contrib.testing.worker import start_worker
-from celery.exceptions import CDeprecationWarning, Ignore, ImproperlyConfigured, Retry
+from celery.exceptions import CDeprecationWarning, Ignore, ImproperlyConfigured, Replaced, Retry
 from celery.result import AsyncResult, EagerResult
 from celery.signals import after_task_publish
 from celery.utils.serialization import UnpickleableExceptionWrapper
@@ -412,6 +412,136 @@ class test_task_retries(TasksCase):
         self.retry_task_noargs.iterations = 0
         self.retry_task_noargs.apply(propagate=True).get()
         assert self.retry_task_noargs.iterations == 4
+
+    def test_retry_with_args_after_initial_kwargs(self):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, bar, label=None):
+            if not self_.request.retries:
+                raise self_.retry(args=(foo + 1, bar + 1), countdown=0)
+            return foo, bar, label
+
+        result = task.apply(kwargs={"foo": 1, "bar": 2, "label": "kept"}, propagate=True)
+        assert result.get() == (2, 3, "kept")
+
+    async def test_aretry_with_args_after_initial_kwargs(self):
+        @self.app.task(bind=True, shared=False)
+        async def task(self_, foo, bar, label=None):
+            if not self_.request.retries:
+                raise await self_.aretry(args=(foo + 1, bar + 1), countdown=0)
+            return foo, bar, label
+
+        result = await task.aapply(kwargs={"foo": 1, "bar": 2, "label": "kept"}, propagate=True)
+        assert result.get() == (2, 3, "kept")
+
+    def test_retry_with_kwargs_after_initial_args(self):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, bar):
+            if not self_.request.retries:
+                raise self_.retry(kwargs={"foo": foo + 1}, countdown=0)
+            return foo, bar
+
+        result = task.apply(args=(1, 2), propagate=True)
+        assert result.get() == (2, 2)
+
+    def test_retry_with_kwargs_overriding_last_positional(self):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, bar):
+            if not self_.request.retries:
+                raise self_.retry(kwargs={"bar": bar + 1}, countdown=0)
+            return foo, bar
+
+        result = task.apply(args=(1, 2), propagate=True)
+        assert result.get() == (1, 3)
+
+    def test_retry_preserves_non_conflicting_request_kwargs(self):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, bar=None):
+            if not self_.request.retries:
+                raise self_.retry(args=(foo + 1,), countdown=0)
+            return foo, bar
+
+        result = task.apply(args=(1,), kwargs={"bar": 2}, propagate=True)
+        assert result.get() == (2, 2)
+
+    def test_retry_keeps_explicit_args_and_kwargs(self):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, bar=None):
+            if not self_.request.retries:
+                raise self_.retry(args=(foo + 1,), kwargs={"bar": 3}, countdown=0)
+            return foo, bar
+
+        result = task.apply(kwargs={"foo": 1, "bar": 2}, propagate=True)
+        assert result.get() == (2, 3)
+
+    @pytest.mark.parametrize(
+        ("retry_kwargs", "expected"),
+        [({"foo": 10}, (10, 2, (3, 4))), ({"bar": 20}, (1, 20, (3, 4))), ({"foo": 10, "bar": 20}, (10, 20, (3, 4)))],
+    )
+    def test_retry_with_kwargs_overriding_parameters_before_varargs(self, retry_kwargs, expected):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, bar, *rest):
+            if not self_.request.retries:
+                raise self_.retry(kwargs=retry_kwargs, countdown=0)
+            return foo, bar, rest
+
+        original_kwargs = retry_kwargs.copy()
+        result = task.apply(args=(1, 2, 3, 4), propagate=True)
+        assert result.get() == expected
+        assert retry_kwargs == original_kwargs
+
+    def test_retry_keeps_positional_only_name_in_extra_kwargs(self):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, /, bar, **extra):
+            if not self_.request.retries:
+                raise self_.retry(kwargs={"foo": 10, "bar": 20}, countdown=0)
+            return foo, bar, extra
+
+        result = task.apply(args=(1, 2), propagate=True)
+        assert result.get() == (1, 20, {"foo": 10})
+
+    def test_retry_with_keyword_only_argument(self):
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, *, label=None):
+            if not self_.request.retries:
+                raise self_.retry(kwargs={"label": "new"}, countdown=0)
+            return foo, label
+
+        result = task.apply(args=(1,), kwargs={"label": "old"}, propagate=True)
+        assert result.get() == (1, "new")
+
+    def test_retry_with_unbindable_request_args(self):
+        task = self.retry_task_mockapply
+        task.push_request(args=(1, 2, 3, 4), kwargs={}, called_directly=False, is_eager=True)
+        try:
+            with pytest.raises(Retry) as exc_info:
+                task.retry(kwargs={"unknown": 5}, countdown=0)
+            assert exc_info.value.sig.args == (1, 2, 3, 4)
+            assert exc_info.value.sig.kwargs == {"unknown": 5}
+        finally:
+            task.pop_request()
+
+    @pytest.mark.parametrize("error_type", [TypeError, ValueError])
+    def test_retry_with_uninspectable_signature(self, error_type):
+        task = self.retry_task_mockapply
+        task.push_request(args=(1, 2), kwargs={}, called_directly=False, is_eager=True)
+        try:
+            with patch("celery.app.task.inspect.signature", side_effect=error_type), pytest.raises(Retry) as exc_info:
+                task.retry(kwargs={"arg1": 3}, countdown=0)
+            assert exc_info.value.sig.args == (1, 2)
+            assert exc_info.value.sig.kwargs == {"arg1": 3}
+        finally:
+            task.pop_request()
+
+    @pytest.mark.parametrize("override", [True, False])
+    def test_signature_from_request__keeps_ignore_result(self, override):
+        self.retry_task.push_request(ignore_result=override)
+        sig = self.retry_task.signature_from_request()
+        assert sig.options["ignore_result"] is override
+
+    def test_signature_from_request__ignore_result_default(self):
+        self.retry_task.push_request()
+        sig = self.retry_task.signature_from_request()
+        assert sig.options["ignore_result"] is self.retry_task.ignore_result
 
     def test_signature_from_request__passes_headers(self):
         self.retry_task.push_request()
@@ -1103,7 +1233,7 @@ class test_tasks(TasksCase):
         sig1 = MagicMock(name="sig1")
         sig1.options = {}
         self.mytask.request.id = sentinel.request_id
-        with pytest.raises(Ignore):
+        with pytest.raises(Replaced):
             self.mytask.replace(sig1)
         sig1.freeze.assert_called_once_with(self.mytask.request.id)
         sig1.set.assert_called_once_with(replaced_task_nesting=1, chord=ANY, group_id=ANY, group_index=ANY, root_id=ANY)
@@ -1158,6 +1288,17 @@ class test_tasks(TasksCase):
         self.mytask.request.chain = c
         with pytest.raises(Ignore):
             self.mytask.replace(c)
+
+    def test_replace_chain_links_callback_once(self):
+        c = chain([self.mytask.si(), self.mytask.si()], app=self.app)
+        callback = self.mytask.si()
+        self.mytask.request.id = "id"
+        self.mytask.request.callbacks = [callback]
+        with patch.object(self.app, "send_task") as send_task, pytest.raises(Ignore):
+            self.mytask.replace(c)
+        # The first task is sent with the rest of the chain, which links the callback to its last task once
+        (last_task,) = send_task.call_args.kwargs["chain"]
+        assert last_task.options["link"] == [callback]
 
     @pytest.mark.usefixtures("restore_logging")
     @pytest.mark.parametrize("sequence", [list, tuple])
@@ -1477,6 +1618,39 @@ class test_apply_task(TasksCase):
         with pytest.raises(KeyError):
             f.get()
 
+    @pytest.mark.parametrize(
+        ("ignore_result", "options", "expected_state"),
+        [
+            (True, {}, "PENDING"),
+            (False, {}, "SUCCESS"),
+            (True, {"ignore_result": False}, "SUCCESS"),
+            (False, {"ignore_result": True}, "PENDING"),
+        ],
+    )
+    def test_apply_respects_ignore_result(self, ignore_result, options, expected_state):
+        self.app.conf.task_store_eager_result = True
+
+        @self.app.task(shared=False, ignore_result=ignore_result)
+        def task():
+            pass
+
+        result = task.apply(**options)
+        assert self.app.AsyncResult(result.id).state == expected_state
+
+    @pytest.mark.parametrize(
+        ("ignore_result", "options", "expected_state"),
+        [(True, {}, "PENDING"), (True, {"ignore_result": False}, "SUCCESS")],
+    )
+    async def test_aapply_respects_ignore_result(self, ignore_result, options, expected_state):
+        self.app.conf.task_store_eager_result = True
+
+        @self.app.task(shared=False, ignore_result=ignore_result)
+        async def task():
+            pass
+
+        result = await task.aapply(**options)
+        assert self.app.AsyncResult(result.id).state == expected_state
+
     def test_apply_eager_populates_request_task(self):
         task_to_apply = self.task_check_request_context
         with patch.object(
@@ -1711,13 +1885,14 @@ class test_apply_async(TasksCase):
             expected_kwargs["ignore_result"] = True
             send_task.assert_called_once_with(*expected_args, **expected_kwargs)
 
-    def test_apply_async_without_options_leaves_send_task_storing_the_result(self):
+    def test_apply_async_without_options_leaves_send_task_to_the_task_default(self):
         task = self.task_with_ignored_result
 
         task.apply_async()
         result = self.app.send_task(task.name)
 
-        assert result.ignored is False
+        assert "ignore_result" not in task._get_exec_options()
+        assert result.ignored is None
 
 
 @contextmanager
@@ -1894,6 +2069,7 @@ class test_async_task_body(TasksCase):
             ret = await self.trace(replacing)
 
         assert ret.info.state == states.IGNORED
+        assert isinstance(ret.info.retval, Replaced)
         assert [h["task"] for h in published] == [self.mytask.name]
 
     async def test_async_body_add_to_chord_publishes_the_signature(self):

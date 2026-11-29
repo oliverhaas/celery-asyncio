@@ -218,9 +218,8 @@ def pydantic_wrapper(
 
     if context is None:
         context = {}
-    if dump_kwargs is None:
-        dump_kwargs = {}
-    dump_kwargs.setdefault("mode", "json")
+    # A copy: the caller's dict may be shared by several tasks.
+    dump_kwargs = {"mode": "json", **(dump_kwargs or {})}
 
     # If a file uses `from __future__ import annotations`, all annotations will
     # be strings. `typing.get_type_hints()` can turn these back into real
@@ -1057,7 +1056,7 @@ class Celery:
         soft_time_limit = _resolve_exec_option(soft_time_limit, options, "soft_time_limit")
         expires = _resolve_exec_option(expires, options, "expires")
 
-        ignore_result = options.pop("ignore_result", False)
+        ignore_result = options.pop("ignore_result", None)
         options = router.route(options, route_name or name, args, kwargs, task_type)
 
         if expires is not None:

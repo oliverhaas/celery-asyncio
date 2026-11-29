@@ -3,11 +3,15 @@ from unittest.mock import ANY, AsyncMock, Mock, PropertyMock, patch
 from uuid import uuid4
 
 import pytest
+from kombu.exceptions import ConnectionError as KombuConnectionError
 from kombu.exceptions import EncodeError
+from kombu.messaging import Producer
 
 from celery import Task, group, signals, states, uuid
+from celery.app.amqp import _CALLBACK_PUBLISH_MAX_RETRIES
 from celery.app.task import Context
 from celery.app.trace import (
+    _STORE_RETRY_LIMIT_MARGIN,
     TraceInfo,
     async_body_done,
     build_async_tracer,
@@ -33,6 +37,22 @@ from celery.backends.cache import CacheBackend
 from celery.exceptions import BackendGetMetaError, ExceptionInfo, Ignore, InvalidTaskError, Reject, Retry
 from celery.states import PENDING
 from celery.worker.state import successful_requests
+
+
+def refused_publishes(attempts, refusals):
+    """Patch the broker publish to refuse the first ``refusals`` tries, counting them all."""
+    publish = Producer._publish
+
+    async def refuse(producer, *args, **kwargs):
+        attempts.append(1)
+        if len(attempts) <= refusals:
+            raise KombuConnectionError("refused")
+        await publish(producer, *args, **kwargs)
+
+    return patch.object(Producer, "_publish", refuse)
+
+
+UNBOUNDED_RETRY_POLICY = {"max_retries": None, "interval_start": 0, "interval_step": 0, "interval_max": 0}
 
 
 def trace(app, task, args=(), kwargs=None, propagate=False, eager=True, request=None, task_id="id-1", **opts):
@@ -155,6 +175,127 @@ class test_trace(TraceCase):
 
         self.trace(add_with_after_return, (2, 2), {})
         add_with_after_return.after_return.assert_called()
+
+    @pytest.mark.parametrize("hook", ["on_success", "after_return"])
+    def test_a_raising_success_hook_keeps_the_success(self, hook):
+        @self.app.task(shared=False, **{hook: Mock(side_effect=KeyError("hook"))})
+        def add(x, y):
+            return x + y
+
+        add.backend.mark_as_done = Mock()
+        add.backend.mark_as_failure = Mock()
+        on_task_success = Mock()
+        signals.task_success.connect(on_task_success)
+        try:
+            with patch("celery.app.trace.logger") as logger:
+                retval, info = self.trace(add, (2, 2), {}, eager=False)
+        finally:
+            signals.task_success.disconnect(on_task_success)
+
+        assert (retval, info) == (4, None)
+        add.backend.mark_as_failure.assert_not_called()
+        on_task_success.assert_called_once()
+        logger.exception.assert_called_once()
+
+    @pytest.mark.parametrize("hook", ["on_success", "after_return"])
+    @pytest.mark.parametrize(("eager", "exc"), [(True, KeyError("hook")), (False, Reject("hook", requeue=True))])
+    def test_a_success_hook_error_still_propagates(self, hook, eager, exc):
+        @self.app.task(shared=False, **{hook: Mock(side_effect=exc)})
+        def add(x, y):
+            return x + y
+
+        add.backend.mark_as_done = Mock()
+
+        with pytest.raises(type(exc)):
+            self.trace(add, (2, 2), {}, eager=eager)
+
+    @pytest.mark.parametrize("always_retry", [False, True])
+    def test_an_unreachable_backend_requeues_an_acks_late_task_before_it_starts(self, always_retry):
+        body = Mock()
+
+        @self.app.task(shared=False, acks_late=True, track_started=True)
+        def started():
+            body()
+
+        started.backend.always_retry = always_retry
+        started.backend.max_retries = 0
+        started.backend.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        started.backend._store_result = Mock(side_effect=ConnectionError("backend down"))
+
+        with patch("celery.app.trace._STORE_RETRY_TIMEOUT", 0), pytest.raises(Reject) as excinfo:
+            self.trace(started, (), {}, eager=False)
+
+        assert excinfo.value.requeue is True
+        body.assert_not_called()
+
+    def test_the_store_wait_stops_before_the_soft_time_limit(self):
+        @self.app.task(shared=False, acks_late=True, track_started=True, soft_time_limit=_STORE_RETRY_LIMIT_MARGIN)
+        def started():
+            pass
+
+        started.backend.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        started.backend._store_result = Mock(side_effect=ConnectionError("backend down"))
+
+        with pytest.raises(Reject):
+            self.trace(started, (), {}, eager=False)
+
+        assert started.backend._store_result.call_count == 1
+
+    def test_the_task_states_wait_out_an_outage_but_the_body_stores_do_not(self):
+        tries = []
+
+        def store(task_id, result, state, *args, **kwargs):
+            tries.append(state)
+            if tries.count(state) == 1:
+                raise ConnectionError("backend down")
+
+        @self.app.task(shared=False, bind=True)
+        def progress(task_self):
+            with pytest.raises(ConnectionError):
+                task_self.update_state(state="PROGRESS")
+            return 1
+
+        progress.backend.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        progress.backend._store_result = Mock(side_effect=store)
+
+        retval, info = self.trace(progress, (), {}, eager=False)
+
+        assert (retval, info) == (1, None)
+        assert tries == ["PROGRESS", states.SUCCESS, states.SUCCESS]
+
+    def test_a_callback_the_broker_keeps_refusing_fails_the_task_after_bounded_retries(self):
+        @self.app.task(shared=False)
+        def link(value):
+            return value
+
+        @self.app.task(shared=False, after_return=Mock())
+        def add(x, y):
+            return x + y
+
+        attempts = []
+        request = {"id": "id-1", "callbacks": [link.s().set(retry_policy=UNBOUNDED_RETRY_POLICY)]}
+        with refused_publishes(attempts, refusals=10):
+            _, info = self.trace(add, (2, 2), {}, eager=False, request=request)
+
+        assert info.state == states.FAILURE
+        assert len(attempts) == _CALLBACK_PUBLISH_MAX_RETRIES + 1
+        assert add.after_return.call_args.args[0] == states.FAILURE
+
+    def test_a_publish_from_the_task_body_keeps_its_retry_policy(self):
+        @self.app.task(shared=False)
+        def link(value):
+            return value
+
+        @self.app.task(shared=False)
+        def send():
+            link.apply_async((1,), retry_policy=UNBOUNDED_RETRY_POLICY)
+
+        attempts = []
+        with refused_publishes(attempts, refusals=10):
+            _, info = self.trace(send, (), {}, eager=False, request={"id": "id-1"})
+
+        assert info is None
+        assert len(attempts) == 11
 
     def test_with_prerun_receivers(self):
         on_prerun = Mock()
@@ -1009,6 +1150,114 @@ class test_async_trace(TraceCase):
 
         await self.atrace(add_with_after_return, (2, 2), {})
         add_with_after_return.after_return.assert_called()
+
+    @pytest.mark.parametrize("hook", ["on_success", "after_return"])
+    async def test_a_raising_success_hook_keeps_the_success(self, hook):
+        @self.app.task(shared=False, **{hook: Mock(side_effect=KeyError("hook"))})
+        def add(x, y):
+            return x + y
+
+        add.backend.amark_as_done = AsyncMock()
+        add.backend.amark_as_failure = AsyncMock()
+        on_task_success = Mock()
+        signals.task_success.connect(on_task_success)
+        try:
+            with patch("celery.app.trace.logger") as logger:
+                retval, info = await self.atrace(add, (2, 2), {}, eager=False)
+        finally:
+            signals.task_success.disconnect(on_task_success)
+
+        assert (retval, info) == (4, None)
+        add.backend.amark_as_failure.assert_not_called()
+        on_task_success.assert_called_once()
+        logger.exception.assert_called_once()
+
+    @pytest.mark.parametrize("hook", ["on_success", "after_return"])
+    @pytest.mark.parametrize(("eager", "exc"), [(True, KeyError("hook")), (False, Reject("hook", requeue=True))])
+    async def test_a_success_hook_error_still_propagates(self, hook, eager, exc):
+        @self.app.task(shared=False, **{hook: Mock(side_effect=exc)})
+        def add(x, y):
+            return x + y
+
+        add.backend.amark_as_done = AsyncMock()
+
+        with pytest.raises(type(exc)):
+            await self.atrace(add, (2, 2), {}, eager=eager)
+
+    @pytest.mark.parametrize("always_retry", [False, True])
+    async def test_an_unreachable_backend_requeues_an_acks_late_task_before_it_starts(self, always_retry):
+        body = Mock()
+
+        @self.app.task(shared=False, acks_late=True, track_started=True)
+        def started():
+            body()
+
+        started.backend.always_retry = always_retry
+        started.backend.max_retries = 0
+        started.backend.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        started.backend._astore_result = AsyncMock(side_effect=ConnectionError("backend down"))
+
+        with patch("celery.app.trace._STORE_RETRY_TIMEOUT", 0), pytest.raises(Reject) as excinfo:
+            await self.atrace(started, (), {}, eager=False)
+
+        assert excinfo.value.requeue is True
+        body.assert_not_called()
+
+    async def test_the_task_states_wait_out_an_outage_but_the_body_stores_do_not(self):
+        tries = []
+
+        async def store(task_id, result, state, *args, **kwargs):
+            tries.append(state)
+            if tries.count(state) == 1:
+                raise ConnectionError("backend down")
+
+        @self.app.task(shared=False, bind=True)
+        async def progress(task_self):
+            with pytest.raises(ConnectionError):
+                await task_self.backend.astore_result(task_self.request.id, None, "PROGRESS", request=task_self.request)
+            return 1
+
+        progress.backend.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        progress.backend._astore_result = store
+
+        retval, info = await self.atrace(progress, (), {}, eager=False)
+
+        assert (retval, info) == (1, None)
+        assert tries == ["PROGRESS", states.SUCCESS, states.SUCCESS]
+
+    async def test_a_callback_the_broker_keeps_refusing_fails_the_task_after_bounded_retries(self):
+        @self.app.task(shared=False)
+        def link(value):
+            return value
+
+        @self.app.task(shared=False, after_return=Mock())
+        def add(x, y):
+            return x + y
+
+        attempts = []
+        request = {"id": "id-1", "callbacks": [link.s().set(retry_policy=UNBOUNDED_RETRY_POLICY)]}
+        with refused_publishes(attempts, refusals=10):
+            _, info = await self.atrace(add, (2, 2), {}, eager=False, request=request)
+
+        assert info.state == states.FAILURE
+        assert len(attempts) == _CALLBACK_PUBLISH_MAX_RETRIES + 1
+        assert add.after_return.call_args.args[0] == states.FAILURE
+
+    async def test_a_publish_from_the_task_body_keeps_its_retry_policy(self):
+        @self.app.task(shared=False)
+        def link(value):
+            return value
+
+        @self.app.task(shared=False)
+        async def send():
+            await link.aapply_async((1,), retry_policy=UNBOUNDED_RETRY_POLICY)
+
+        attempts = []
+        with refused_publishes(attempts, refusals=10):
+            _, info = await self.atrace(send, (), {}, eager=False, request={"id": "id-1"})
+
+        assert info is None
+        assert len(attempts) == 11
 
     async def test_kwargs_that_are_not_a_mapping(self):
         with pytest.raises(InvalidTaskError):

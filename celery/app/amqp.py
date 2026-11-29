@@ -5,6 +5,7 @@
 import numbers
 from collections import namedtuple
 from collections.abc import Mapping
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
@@ -15,6 +16,7 @@ from kombu.utils.functional import maybe_list
 from kombu.utils.objects import cached_property
 
 from celery import signals
+from celery.utils.log import get_logger
 from celery.utils.nodenames import anon_nodename
 from celery.utils.saferepr import saferepr
 from celery.utils.text import indent as textindent
@@ -23,6 +25,16 @@ from celery.utils.time import add_seconds_to_datetime, maybe_make_aware
 from . import routes as _routes
 
 __all__ = ("AMQP", "Queues", "task_message")
+
+logger = get_logger(__name__)
+
+#: Set by the worker while it handles a task outside the task body, where it publishes the
+#: task's links, the next chain step and a chord body: a publish retried forever there holds the
+#: worker, not a caller.
+_callback_publish_retry: ContextVar[bool] = ContextVar("callback_publish_retry", default=False)
+
+#: The retries such a publish gets when its retry policy sets no limit.
+_CALLBACK_PUBLISH_MAX_RETRIES = 3
 
 
 def _eta_timestamp(eta):
@@ -40,6 +52,21 @@ def _eta_timestamp(eta):
     if eta.tzinfo is None:
         eta = eta.replace(tzinfo=UTC)
     return eta.timestamp()
+
+
+def _warn_unbounded_once(name, max_retries, errback):
+    """Return a publish errback that warns, on the first refused try, that a limit replaced none."""
+    warned = False
+
+    def warn(exc, interval):
+        nonlocal warned
+        if not warned:
+            warned = True
+            logger.warning("Unbounded max_retries for worker callback %r; using %s retries instead.", name, max_retries)
+        if errback is not None:
+            errback(exc, interval)
+
+    return warn
 
 
 #: earliest date supported by time.mktime.
@@ -520,8 +547,11 @@ class AMQP:
             self._verify_seconds(expires, "expires")
             now = now or self.app.now()
             expires = add_seconds_to_datetime(now, expires)
-        eta = eta and eta.isoformat()
-        expires = expires and expires.isoformat()
+        # A retried task passes eta and expires already ISO 8601-formatted.
+        if not isinstance(eta, str):
+            eta = eta and eta.isoformat()
+        if not isinstance(expires, str):
+            expires = expires and expires.isoformat()
 
         return task_message(
             headers={},
@@ -611,6 +641,12 @@ class AMQP:
             # A copy either way: a before_task_publish receiver may change the
             # policy of this publish, and must not change the configured one.
             _rp = dict(default_policy, **retry_policy) if retry_policy else dict(default_policy)
+            if retry and _rp.get("max_retries") is None and _callback_publish_retry.get():
+                default_max_retries = default_policy.get("max_retries")
+                _rp["max_retries"] = (
+                    _CALLBACK_PUBLISH_MAX_RETRIES if default_max_retries is None else default_max_retries
+                )
+                _rp["errback"] = _warn_unbounded_once(name, _rp["max_retries"], _rp.get("errback"))
             headers2, properties, body, sent_event = message
             if headers:
                 headers2.update(headers)

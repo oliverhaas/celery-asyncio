@@ -1118,6 +1118,63 @@ class test_async_task_exits(AioPoolCase):
             worker_state.should_stop = None
             worker_state.should_terminate = None
 
+    @pytest.mark.parametrize(("exc", "expected_stop"), [(SystemExit(), None), (WorkerShutdown(3), 3)])
+    def test_a_task_exiting_after_it_succeeded_is_reported_as_succeeded(self, exc, expected_stop):
+        def exit_on_success(self, retval, task_id, args, kwargs):
+            raise exc
+
+        @self.app.task(name="aio.exits_after_success", shared=False, on_success=exit_on_success)
+        async def exits_after_success():
+            return "done"
+
+        pool = self.start_pool()
+        rec = Recorder()
+        try:
+            task_id = self.apply(pool, "aio.exits_after_success", rec)
+            assert rec.done.wait(10)
+            assert rec.failures == []
+            assert rec.result[:2] == (0, "'done'")
+            assert self.meta(task_id)["status"] == states.SUCCESS
+            assert worker_state.should_stop == expected_stop
+        finally:
+            worker_state.should_stop = None
+
+
+class test_sync_task_exits(AioPoolCase):
+    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt])
+    def test_a_task_exiting_is_reported_as_worker_lost(self, exc_type):
+        @self.app.task(name="sync.exiting", shared=False)
+        def exiting():
+            raise exc_type("from the task")
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        self.apply(pool, "sync.exiting", rec)
+        assert rec.done.wait(10)
+        assert isinstance(rec.failure, WorkerLostError)
+        assert rec.results == []
+
+    @pytest.mark.parametrize(("exc", "expected_stop"), [(SystemExit(), None), (WorkerShutdown(3), 3)])
+    def test_a_task_exiting_after_it_succeeded_is_reported_as_succeeded(self, exc, expected_stop):
+        def exit_on_success(self, retval, task_id, args, kwargs):
+            raise exc
+
+        @self.app.task(name="sync.exits_after_success", shared=False, on_success=exit_on_success)
+        def exits_after_success():
+            return "done"
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        try:
+            task_id = self.apply(pool, "sync.exits_after_success", rec)
+            assert rec.done.wait(10)
+            assert rec.failures == []
+            assert rec.result[:2] == (0, "'done'")
+            assert self.meta(task_id)["status"] == states.SUCCESS
+            assert worker_state.should_stop == expected_stop
+        finally:
+            worker_state.should_stop = None
+
 
 class test_sync_task_time_limits(AioPoolCase):
     def test_a_soft_limit_is_raised_inside_the_task(self):

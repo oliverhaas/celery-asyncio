@@ -27,8 +27,11 @@ from kombu.utils.encoding import safe_repr, safe_str
 
 from celery import current_app, group, signals, states
 from celery._state import _task_stack
+from celery.app.amqp import _callback_publish_retry
 from celery.app.task import Context
 from celery.app.task import Task as BaseTask
+from celery.app.task import get_actual_ignore_result
+from celery.backends.base import _store_retry
 from celery.exceptions import (
     BackendGetMetaError,
     ExceptionInfo,
@@ -172,6 +175,21 @@ sync_body_window: ContextVar[Any] = ContextVar(
     default=None,
 )
 
+#: Set by the pool: called with the result's repr and the runtime once the task's success is
+#: stored. A task that exits the worker after that is reported with them.
+task_succeeded: ContextVar[Callable[[tuple[str, float]], None] | None] = ContextVar(
+    "task_succeeded",
+    default=None,
+)
+
+#: How long a task's state stores keep retrying while the result backend is unreachable, so a
+#: short outage loses neither the task nor its result. An acks_late task that still cannot store
+#: STARTED is then requeued.
+_STORE_RETRY_TIMEOUT = 20.0
+
+#: How long before the task's time limit that wait stops, so the task is requeued, not interrupted.
+_STORE_RETRY_LIMIT_MARGIN = 1.0
+
 
 def info(fmt, context):
     """Log 'fmt % context' with severity 'INFO'.
@@ -204,26 +222,6 @@ def get_task_name(request, default):
     # request.shadow could be None or an empty string.
     # If so, we should use default.
     return getattr(request, "shadow", None) or default
-
-
-def get_actual_ignore_result(task, req):
-    """Return the effective ``ignore_result``, with the request overriding the task.
-
-    A per-send ``ignore_result`` is the caller's decision about this one
-    invocation, so it beats the task definition's default.
-    """
-    if req is None:
-        return task.ignore_result
-
-    actual = getattr(req, "ignore_result", None)
-
-    # Context sets `ignore_result = False` at class level, so getattr() alone
-    # cannot tell "the sender asked for False" from "the sender said nothing".
-    # Only an instance attribute counts as an explicit choice.
-    if isinstance(req, Context) and "ignore_result" not in req.__dict__:
-        actual = None
-
-    return actual if actual is not None else task.ignore_result
 
 
 class TraceInfo:
@@ -622,7 +620,7 @@ def build_tracer(
             _chsig = signature(chain[-1], app=app)
             _chsig.apply_async((retval,), chain=chain[:-1], parent_id=parent_id, root_id=root_id, priority=priority)
 
-    def trace_task(uuid, args, kwargs, request=None):
+    def _trace_task(uuid, args, kwargs, request=None):
         # R      - is the possibly prepared return value.
         # I      - is the Info object.
         # T      - runtime
@@ -729,17 +727,34 @@ def build_tracer(
                     send_prerun(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs)
                 loader_task_init(uuid, task)
                 if track_started:
-                    task.backend.store_result(
-                        uuid,
-                        {"pid": pid, "hostname": hostname},
-                        STARTED,
-                        request=task_request,
-                    )
+                    try:
+                        task.backend.store_result(
+                            uuid,
+                            {"pid": pid, "hostname": hostname},
+                            STARTED,
+                            request=task_request,
+                        )
+                    except Exception as exc:
+                        # The body has not run, and an acks_late message is still unacked: requeue it.
+                        if task.acks_late and task.backend._store_error_safe_to_retry(exc):
+                            logger.warning(
+                                "Task %s[%s] requeued: storing STARTED failed: %r",
+                                get_task_name(task_request, name),
+                                uuid,
+                                exc,
+                            )
+                            raise Reject(exc, requeue=True) from exc
+                        raise
 
                 # -*- TRACE -*-
                 # An eager call inherits the context of the task that made it.
                 body_window = None if eager else sync_body_window.get()
+                succeeded = None if eager else task_succeeded.get()
                 try:
+                    # Stores the task makes itself, such as update_state(), fail fast, and its
+                    # publishes keep their own retry policy.
+                    body_token = _store_retry.set(None)
+                    body_publish_token = _callback_publish_retry.set(False)
                     try:
                         if body_window is not None:
                             body_window.open()
@@ -757,6 +772,8 @@ def build_tracer(
                                 with concurrent.futures.ThreadPoolExecutor(1) as pool:
                                     R = retval = pool.submit(context.run, asyncio.run, retval).result()
                     finally:
+                        _callback_publish_retry.reset(body_publish_token)
+                        _store_retry.reset(body_token)
                         if body_window is not None:
                             body_window.close()
                     state = SUCCESS
@@ -783,6 +800,7 @@ def build_tracer(
                 except BaseException:
                     raise
                 else:
+                    callbacks_sent = False
                     try:
                         # callback tasks must be applied before the result is
                         # stored, so that result.children is populated.
@@ -794,21 +812,45 @@ def build_tracer(
                             root_id=root_id,
                             priority=task_priority,
                         )
+                        callbacks_sent = True
                         task.backend.mark_as_done(
                             uuid,
                             retval,
                             task_request,
                             publish_result,
                         )
-                    except EncodeError as exc:
+                    except Reject, MemoryError:
+                        raise
+                    except Exception as exc:
+                        # A callback the broker still refused after its retries fails the task, as a
+                        # result that cannot be encoded does. Other errors storing it are internal.
+                        if callbacks_sent and not isinstance(exc, EncodeError):
+                            raise
                         I, R, state, retval = on_error(task_request, exc)
                         # MEMORY LEAK FIX: Clear traceback frames to prevent memory retention (Issue #8882)
                         traceback_clear(exc)
                     else:
                         Rstr = saferepr(R, resultrepr_maxsize)
                         T = monotonic() - time_start
+                        if succeeded is not None:
+                            succeeded((Rstr, T))
                         if task_on_success:
-                            task_on_success(retval, uuid, args, kwargs)
+                            try:
+                                task_on_success(retval, uuid, args, kwargs)
+                            except Reject, MemoryError:
+                                raise
+                            except Exception as exc:
+                                # SUCCESS is stored: a FAILURE now would run the errbacks of a
+                                # task that succeeded. Eager callers still see the error.
+                                if eager:
+                                    raise
+                                logger.exception(
+                                    "Task %s[%s] on_success handler raised: %r",
+                                    get_task_name(task_request, name),
+                                    uuid,
+                                    exc,
+                                )
+                                traceback_clear(exc)
                         if success_receivers:
                             send_success(sender=task, result=retval, runtime=T)
                         if _does_info:
@@ -827,14 +869,28 @@ def build_tracer(
                 # -* POST *-
                 if state not in IGNORE_STATES:
                     if task_after_return:
-                        task_after_return(
-                            state,
-                            retval,
-                            uuid,
-                            args,
-                            kwargs,
-                            None,
-                        )
+                        try:
+                            task_after_return(
+                                state,
+                                retval,
+                                uuid,
+                                args,
+                                kwargs,
+                                None,
+                            )
+                        except Reject, MemoryError:
+                            raise
+                        except Exception as exc:
+                            # The outcome is stored already, so this must not record a second one.
+                            if eager:
+                                raise
+                            logger.exception(
+                                "Task %s[%s] after_return handler raised: %r",
+                                get_task_name(task_request, name),
+                                uuid,
+                                exc,
+                            )
+                            traceback_clear(exc)
             finally:
                 try:
                     if postrun_receivers:
@@ -868,6 +924,21 @@ def build_tracer(
             if task_request is not None:
                 I, _, _, _ = on_error(task_request, exc)
         return trace_ok_t(R, I, T, Rstr)
+
+    if eager:
+        return _trace_task
+
+    def trace_task(uuid, args, kwargs, request=None):
+        # The task's stores wait out a short backend outage, but stop before its time limit,
+        # and the publishes of its callbacks do not retry forever.
+        not_after = _store_retry_not_after(task, request)
+        token = _store_retry.set((_STORE_RETRY_TIMEOUT, not_after))
+        publish_token = _callback_publish_retry.set(True)
+        try:
+            return _trace_task(uuid, args, kwargs, request)
+        finally:
+            _callback_publish_retry.reset(publish_token)
+            _store_retry.reset(token)
 
     return trace_task
 
@@ -990,7 +1061,7 @@ def build_async_tracer(
                 (retval,), chain=chain[:-1], parent_id=parent_id, root_id=root_id, priority=priority
             )
 
-    async def trace_task_async(uuid, args, kwargs, request=None):
+    async def _trace_task_async(uuid, args, kwargs, request=None):
         """Async version of trace_task."""
         R = I = T = Rstr = retval = state = None
         task_request = None
@@ -1087,17 +1158,34 @@ def build_async_tracer(
                     send_prerun(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs)
                 loader_task_init(uuid, task)
                 if track_started:
-                    await task.backend.astore_result(
-                        uuid,
-                        {"pid": pid, "hostname": hostname},
-                        STARTED,
-                        request=task_request,
-                    )
+                    try:
+                        await task.backend.astore_result(
+                            uuid,
+                            {"pid": pid, "hostname": hostname},
+                            STARTED,
+                            request=task_request,
+                        )
+                    except Exception as exc:
+                        # The body has not run, and an acks_late message is still unacked: requeue it.
+                        if task.acks_late and task.backend._store_error_safe_to_retry(exc):
+                            logger.warning(
+                                "Task %s[%s] requeued: storing STARTED failed: %r",
+                                get_task_name(task_request, name),
+                                uuid,
+                                exc,
+                            )
+                            raise Reject(exc, requeue=True) from exc
+                        raise
 
                 # -*- TRACE -*-
                 # An eager call inherits the context of the task that made it.
                 body_done = None if eager else async_body_done.get()
+                succeeded = None if eager else task_succeeded.get()
                 try:
+                    # Stores the task makes itself, such as update_state(), fail fast, and its
+                    # publishes keep their own retry policy.
+                    body_token = _store_retry.set(None)
+                    body_publish_token = _callback_publish_retry.set(False)
                     try:
                         if task_before_start:
                             task_before_start(uuid, args, kwargs)
@@ -1111,6 +1199,8 @@ def build_async_tracer(
                             if inspect.isawaitable(retval):
                                 R = retval = await retval
                     finally:
+                        _callback_publish_retry.reset(body_publish_token)
+                        _store_retry.reset(body_token)
                         if body_done is not None:
                             body_done()
                     state = SUCCESS
@@ -1140,6 +1230,7 @@ def build_async_tracer(
                 except BaseException:
                     raise
                 else:
+                    callbacks_sent = False
                     try:
                         # callback tasks must be applied before the result is
                         # stored, so that result.children is populated.
@@ -1151,20 +1242,44 @@ def build_async_tracer(
                             root_id=root_id,
                             priority=task_priority,
                         )
+                        callbacks_sent = True
                         await task.backend.amark_as_done(
                             uuid,
                             retval,
                             task_request,
                             publish_result,
                         )
-                    except EncodeError as exc:
+                    except Reject, MemoryError:
+                        raise
+                    except Exception as exc:
+                        # A callback the broker still refused after its retries fails the task, as a
+                        # result that cannot be encoded does. Other errors storing it are internal.
+                        if callbacks_sent and not isinstance(exc, EncodeError):
+                            raise
                         I, R, state, retval = await on_error(task_request, exc)
                         traceback_clear(exc)
                     else:
                         Rstr = saferepr(R, resultrepr_maxsize)
                         T = monotonic() - time_start
+                        if succeeded is not None:
+                            succeeded((Rstr, T))
                         if task_on_success:
-                            task_on_success(retval, uuid, args, kwargs)
+                            try:
+                                task_on_success(retval, uuid, args, kwargs)
+                            except Reject, MemoryError:
+                                raise
+                            except Exception as exc:
+                                # SUCCESS is stored: a FAILURE now would run the errbacks of a
+                                # task that succeeded. Eager callers still see the error.
+                                if eager:
+                                    raise
+                                logger.exception(
+                                    "Task %s[%s] on_success handler raised: %r",
+                                    get_task_name(task_request, name),
+                                    uuid,
+                                    exc,
+                                )
+                                traceback_clear(exc)
                         if success_receivers:
                             send_success(sender=task, result=retval, runtime=T)
                         if _does_info:
@@ -1183,14 +1298,28 @@ def build_async_tracer(
                 # -* POST *-
                 if state not in IGNORE_STATES:
                     if task_after_return:
-                        task_after_return(
-                            state,
-                            retval,
-                            uuid,
-                            args,
-                            kwargs,
-                            None,
-                        )
+                        try:
+                            task_after_return(
+                                state,
+                                retval,
+                                uuid,
+                                args,
+                                kwargs,
+                                None,
+                            )
+                        except Reject, MemoryError:
+                            raise
+                        except Exception as exc:
+                            # The outcome is stored already, so this must not record a second one.
+                            if eager:
+                                raise
+                            logger.exception(
+                                "Task %s[%s] after_return handler raised: %r",
+                                get_task_name(task_request, name),
+                                uuid,
+                                exc,
+                            )
+                            traceback_clear(exc)
             finally:
                 try:
                     if postrun_receivers:
@@ -1225,7 +1354,27 @@ def build_async_tracer(
                 I, _, _, _ = await on_error(task_request, exc)
         return trace_ok_t(R, I, T, Rstr)
 
+    if eager:
+        return _trace_task_async
+
+    async def trace_task_async(uuid, args, kwargs, request=None):
+        not_after = _store_retry_not_after(task, request)
+        token = _store_retry.set((_STORE_RETRY_TIMEOUT, not_after))
+        publish_token = _callback_publish_retry.set(True)
+        try:
+            return await _trace_task_async(uuid, args, kwargs, request)
+        finally:
+            _callback_publish_retry.reset(publish_token)
+            _store_retry.reset(token)
+
     return trace_task_async
+
+
+def _store_retry_not_after(task, request):
+    """Return the :func:`time.monotonic` time the task's stores stop retrying by, or None."""
+    hard, soft = (request.get("timelimit") if request else None) or (None, None)
+    limit = soft or task.soft_time_limit or hard or task.time_limit
+    return time.monotonic() + limit - _STORE_RETRY_LIMIT_MARGIN if limit else None
 
 
 def trace_task(task, uuid, args, kwargs, request=None, **opts):

@@ -1,3 +1,4 @@
+from types import MappingProxyType
 from unittest.mock import ANY, Mock
 
 import pytest
@@ -175,6 +176,35 @@ class test_lookup_route(RouteCase):
         )
         options = step.call_args[0][3]
         assert options["priority"] == 3
+
+    def test_router_fun__returned_dict_is_not_modified(self):
+        # A router may return the same dict on every call, e.g. a value looked
+        # up in a settings mapping.
+        self.simple_queue_setup()
+        route = {"queue": "foo", "headers": {"tenant": "a"}}
+        router = Router(self.app, [lambda *args, **kwargs: route], self.app.amqp.queues)
+        first = router.route({"priority": 9, "expires": 30}, self.mytask.name)
+        assert first["priority"] == 9
+        assert route == {"queue": "foo", "headers": {"tenant": "a"}}
+        second = router.route({}, self.mytask.name)
+        assert second["queue"].name == "foo"
+        assert "priority" not in second
+        assert "expires" not in second
+
+    def test_router_class__returned_dict_is_not_modified(self):
+        self.simple_queue_setup()
+        route = {"queue": "foo"}
+        step = Mock(spec=["route_for_task"])
+        step.route_for_task.return_value = route
+        router = Router(self.app, routes.prepare([step]), self.app.amqp.queues)
+        router.route({"priority": 9}, self.mytask.name)
+        assert route == {"queue": "foo"}
+
+    def test_router_fun__may_return_a_read_only_mapping(self):
+        self.simple_queue_setup()
+        route = MappingProxyType({"queue": "foo"})
+        router = Router(self.app, [lambda *args, **kwargs: route], self.app.amqp.queues)
+        assert router.route({}, self.mytask.name)["queue"].name == "foo"
 
     def test_compat_router_classes__called_with(self):
         self.simple_queue_setup()

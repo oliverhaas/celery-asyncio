@@ -28,6 +28,7 @@ from celery.exceptions import (
     Ignore,
     InvalidTaskError,
     Reject,
+    Replaced,
     Retry,
     TaskRevokedError,
     Terminated,
@@ -370,6 +371,27 @@ class test_Request(RequestCase):
         assert einfo is not None
         req = self.get_request(self.add.s(2, 2))
         req.on_failure(einfo)
+        req.on_ack.assert_called_with(req_logger, req.connection_errors)
+
+    def test_on_failure_Ignore_sends_task_ignored_event(self):
+        try:
+            raise Ignore()
+        except Ignore:
+            einfo = ExceptionInfo(internal=True)
+        req = self.get_request(self.add.s(2, 2))
+        req.on_failure(einfo)
+        req.eventer.send.assert_called_with("task-ignored", uuid=req.id)
+        req.on_ack.assert_called_with(req_logger, req.connection_errors)
+
+    def test_on_failure_Replaced_sends_no_task_ignored_event(self):
+        # A replaced task goes on under the same id: a monitor must not see it as ignored.
+        try:
+            raise Replaced()
+        except Replaced:
+            einfo = ExceptionInfo(internal=True)
+        req = self.get_request(self.add.s(2, 2))
+        req.on_failure(einfo)
+        req.eventer.send.assert_not_called()
         req.on_ack.assert_called_with(req_logger, req.connection_errors)
 
     def test_on_failure_Reject_rejects(self):

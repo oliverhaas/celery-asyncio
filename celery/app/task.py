@@ -17,10 +17,10 @@ from celery.canvas import _chain, group, signature
 from celery.exceptions import (
     ExceptionInfo,
     ExceptionWithTraceback,
-    Ignore,
     ImproperlyConfigured,
     MaxRetriesExceededError,
     Reject,
+    Replaced,
     Retry,
 )
 from celery.local import class_property
@@ -104,6 +104,26 @@ def _reprtask(task, fmt=None, flags=None):
         flags=_strflags(flags),
         app=appstr(task._app) if task._app else None,
     )
+
+
+def get_actual_ignore_result(task, req):
+    """Return the effective ``ignore_result``, with the request overriding the task.
+
+    A per-send ``ignore_result`` is the caller's decision about this one
+    invocation, so it beats the task definition's default.
+    """
+    if req is None:
+        return task.ignore_result
+
+    actual = getattr(req, "ignore_result", None)
+
+    # Context sets `ignore_result = False` at class level, so getattr() alone
+    # cannot tell "the sender asked for False" from "the sender said nothing".
+    # Only an instance attribute counts as an explicit choice.
+    if isinstance(req, Context) and "ignore_result" not in req.__dict__:
+        actual = None
+
+    return actual if actual is not None else task.ignore_result
 
 
 class Context:
@@ -217,7 +237,8 @@ class Context:
             if self.stamps is not None and self.stamped_headers is not None:
                 execution_options["stamped_headers"] = self.stamped_headers
                 for k, v in self.stamps.items():
-                    execution_options[k] = v
+                    if k in self.stamped_headers:
+                        execution_options[k] = v
         return execution_options
 
     @property
@@ -889,7 +910,12 @@ class Task:
         request = self.request if request is None else request
         args = request.args if args is None else args
         kwargs = request.kwargs if kwargs is None else kwargs
-        options = {**request.as_execution_options(), **extra_options}
+        options = {
+            **request.as_execution_options(),
+            # The caller's per-send override, which Context's class-level default would hide.
+            "ignore_result": get_actual_ignore_result(self, request),
+            **extra_options,
+        }
         delivery_info = request.delivery_info or {}
         priority = delivery_info.get("priority")
         if priority is not None:
@@ -1027,6 +1053,43 @@ class Task:
         if not eta and countdown is None:
             countdown = self.default_retry_delay
 
+        # Explicit args or kwargs can switch how the task's parameters are
+        # passed: keep the inherited values that do not conflict with them.
+        if (args is not None and kwargs is None and request.kwargs) or (
+            kwargs is not None and args is None and request.args
+        ):
+            try:
+                run_signature = inspect.signature(self.run)
+            except TypeError, ValueError:
+                pass  # Left to the task's argument check.
+            else:
+                if args is not None:
+                    positional = [
+                        p
+                        for p in run_signature.parameters.values()
+                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    ]
+                    kwargs = dict(request.kwargs)
+                    for p in positional[: len(args)]:
+                        if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                            kwargs.pop(p.name, None)
+                else:
+                    # An explicit keyword may replace an inherited positional argument. Binding
+                    # the inherited values to names keeps *args and positional-only parameters in place.
+                    try:
+                        bound = run_signature.bind_partial(*request.args)
+                    except TypeError:
+                        pass  # Left to the task's argument check.
+                    else:
+                        kwargs = dict(kwargs)
+                        for name in list(kwargs):
+                            if (
+                                name in bound.arguments
+                                and run_signature.parameters[name].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+                            ):
+                                bound.arguments[name] = kwargs.pop(name)
+                        args, kwargs = bound.args, {**bound.kwargs, **kwargs}
+
         is_eager = request.is_eager
         S = self.signature_from_request(request, args, kwargs, countdown=countdown, eta=eta, retries=retries, **options)
 
@@ -1134,7 +1197,7 @@ class Task:
                 if self.time_limit is None and self.soft_time_limit is None
                 else [self.time_limit, self.soft_time_limit]
             ),
-            "ignore_result": options.get("ignore_result", False),
+            "ignore_result": options.get("ignore_result", self.ignore_result),
             "delivery_info": {
                 "is_eager": True,
                 "exchange": options.get("exchange"),
@@ -1379,7 +1442,7 @@ class Task:
             visitor (StampingVisitor): Visitor API object.
 
         Raises:
-            ~@Ignore: This is always raised when called in asynchronous context.
+            ~@Replaced: This is always raised when called in asynchronous context.
             It is best to always use ``return self.replace(...)`` to convey
             to the reader that the task won't continue after being replaced.
 
@@ -1417,12 +1480,13 @@ class Task:
             sig.link(callback)
         for errback in maybe_list(self.request.errbacks) or []:
             sig.link_error(errback)
-        # If the replacement signature is a chain, we need to push callbacks
+        # If the replacement signature is a chain, we need to move callbacks
         # down to the final task so they run at the right time even if we
-        # proceed to link further tasks from the original request below
+        # proceed to link further tasks from the original request below.
+        # Leaving them on the chain as well would link them twice.
         if isinstance(sig, _chain) and "link" in sig.options:
             final_task_links = sig.tasks[-1].options.setdefault("link", [])
-            final_task_links.extend(maybe_list(sig.options["link"]))
+            final_task_links.extend(maybe_list(sig.options.pop("link")))
         # We need to freeze the replacement signature with the current task's
         # ID to ensure that we don't disassociate it from the existing task IDs
         # which would break previously constructed results objects.
@@ -1598,7 +1662,7 @@ class Task:
         if self.request.is_eager:
             return sig.apply().get()
         _publish_from_any_context(sig)
-        raise Ignore("Replaced by new task")
+        raise Replaced("Replaced by new task")
 
     async def aon_replace(self, sig):
         """Async handler called when the task is replaced.
@@ -1612,7 +1676,7 @@ class Task:
         if self.request.is_eager:
             return (await sig.aapply()).get()
         await sig.aapply_async()
-        raise Ignore("Replaced by new task")
+        raise Replaced("Replaced by new task")
 
     def add_trail(self, result):
         if self.trail:

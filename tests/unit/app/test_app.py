@@ -777,6 +777,21 @@ class test_App:
             assert task({"value": 1}) == {"value": datetime(2024, 5, 14, tzinfo=timezone.utc)}
             check.assert_called_once_with(ArgModel(value=1))
 
+    def test_task_with_pydantic_leaves_the_dump_kwargs_alone(self):
+        class RetModel(BaseModel):
+            value: int
+
+        dump_kwargs = {"exclude_unset": True}
+        with self.Celery() as app:
+
+            @app.task(pydantic=True, pydantic_dump_kwargs=dump_kwargs)
+            def task() -> RetModel:
+                return RetModel(value=1)
+
+            assert task() == {"value": 1}
+
+        assert dump_kwargs == {"exclude_unset": True}
+
     async def test_task_with_pydantic_with_async_task(self):
         """An async pydantic task validates and dumps around the awaited body."""
 
@@ -1396,6 +1411,23 @@ class test_App:
             assert isinstance(thread_backend, Backend)
             assert main_backend is thread_backend
 
+    def test_send_task_without_ignore_result_leaves_it_to_the_task(self):
+        with patch.object(self.app.amqp, "asend_task_message") as send:
+            result = self.app.send_task("foo")
+        assert send.call_args.args[2].headers["ignore_result"] is None
+        assert not result.ignored
+
+    async def test_asend_task_without_ignore_result_leaves_it_to_the_task(self):
+        with patch.object(self.app.amqp, "asend_task_message") as send:
+            await self.app.asend_task("foo")
+        assert send.call_args.args[2].headers["ignore_result"] is None
+
+    def test_send_task_passes_an_explicit_ignore_result(self):
+        with patch.object(self.app.amqp, "asend_task_message") as send:
+            result = self.app.send_task("foo", ignore_result=True)
+        assert send.call_args.args[2].headers["ignore_result"] is True
+        assert result.ignored
+
     def test_send_task_expire_as_string(self):
         try:
             self.app.send_task("foo", (1, 2), expires="2023-03-16T17:21:20.663973")
@@ -1899,6 +1931,32 @@ class test_pyimplementation:
 
 
 class test_shared_task:
+    def test_applied_twice_raises(self):
+        with pytest.raises(TypeError, match="more than once"):
+
+            @shared_task
+            @shared_task
+            def foo():
+                return 42
+
+        with pytest.raises(TypeError, match="more than once"):
+
+            @shared_task(name="xproj.foo")
+            @shared_task()
+            def bar():
+                return 42
+
+    def test_can_wrap_app_task(self):
+        with self.Celery("xproj", set_as_current=True) as xproj:
+            xproj.conf.task_always_eager = True
+
+            @shared_task
+            @xproj.task
+            def mul(x, y):
+                return x * y
+
+            assert mul.delay(2, 3).get() == 6
+
     def test_registers_to_all_apps(self):
         with self.Celery("xproj", set_as_current=True) as xproj:
             xproj.finalize()

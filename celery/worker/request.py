@@ -24,6 +24,7 @@ from celery.exceptions import (
     Ignore,
     InvalidTaskError,
     Reject,
+    Replaced,
     Retry,
     TaskRevokedError,
     Terminated,
@@ -761,6 +762,9 @@ class Request:
                     )
             return self.reject(requeue=exc.requeue)
         elif isinstance(exc, Ignore):
+            # A replaced task goes on under the same id, and its replacement sends the last event.
+            if not isinstance(exc, Replaced):
+                self.send_event("task-ignored")
             return self.acknowledge()
         elif isinstance(exc, Retry):
             return self.on_retry(exc_info)

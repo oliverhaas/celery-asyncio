@@ -78,6 +78,8 @@ class Router:
         else:
             # can use defaults from configured queue, but override specific
             # things (like the routing_key): great for topic exchanges.
+            # A copy: a router may return the same dict on every call.
+            route = dict(route)
             queue = route.pop("queue", None)
 
         if queue:

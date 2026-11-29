@@ -58,6 +58,12 @@ upstream commit it came from.
   reported an error. It defaults to `result_expires`, and 0 means never. The
   group key keeps at least `result_expires`, as it can also hold a
   `GroupResult` saved with `save()` (upstream 77529b9c4)
+- A task that raised `Ignore` sent no event, so a monitor such as Flower or
+  `events.State` showed it as started for good. The worker now sends
+  `task-ignored`, which `events.State` records as `IGNORED`. `Task.replace`
+  raises the new `Replaced`, a subclass of `Ignore`, and sends no such event,
+  because the replacement keeps the task's id and sends the last one (upstream
+  bffee14b2)
 
 ### Fixed
 
@@ -307,6 +313,29 @@ upstream commit it came from.
 - A `heartbeat_sent` receiver connected after the worker started never got the
   signal: the worker checked once, at startup, whether the signal had any
   receivers. The signal is now sent with every heartbeat
+- An `acks_late` task with `task_track_started` whose `STARTED` store failed
+  because the result backend was unreachable was recorded as a failure and
+  acknowledged, so it was lost without running. The worker's stores of a
+  task's state, `STARTED`, the result and the failure, now retry errors that
+  are safe to retry for up to 20 seconds, and stop a second before the task's
+  time limit. An `acks_late` task that still cannot store `STARTED` is
+  requeued with a warning. Stores that the task body makes itself, such as
+  `update_state()`, still fail at once (upstream 5aaeb86ba)
+- A task that raised `SystemExit`, `KeyboardInterrupt`, `WorkerShutdown` or
+  `WorkerTerminate` after its success was stored, from `on_success`,
+  `after_return`, a `task_success` or `task_postrun` receiver or the backend's
+  process cleanup, was reported as a `WorkerLostError` failure. Its errbacks
+  ran, its chord part was counted again, and with `task_reject_on_worker_lost`
+  it was requeued and ran twice. It is now reported as succeeded, with a
+  warning, and a shutdown it asked for still happens (upstream e3cc7cc53)
+- A link, the next step of a chain or a chord body whose retry policy set no
+  limit on retries was published forever while the broker refused it, holding
+  the worker. The worker now gives such a publish three retries, or the
+  `max_retries` of `task_publish_retry_policy` when that sets a limit, and
+  warns once. A publish the broker still refuses fails the task through its
+  own failure handling, with `on_failure`, `after_return` and the errbacks,
+  where it was reported as an internal error. Publishes from the task body
+  keep their retry policy (upstream 9378c31ed)
 
 #### Beat and schedules
 
@@ -527,6 +556,9 @@ upstream commit it came from.
 - A signature kept the caller's `kwargs` dict, so changing that dict afterwards
   changed the signature's keyword arguments, and the other way round. The
   signature now copies the dict (upstream a239c1637)
+- A task with a link callback that replaced itself with a chain ran the
+  callback twice: the callback stayed on the chain and was copied to the
+  chain's last task too. It is now moved to the last task (upstream e301e8185)
 
 #### App and configuration
 
@@ -628,6 +660,14 @@ upstream commit it came from.
   app also handled the `import_modules` and `worker_init` signals of the other,
   so the Django checks ran twice and a worker installed the worker fixup twice.
   Each fixup now handles only its own app (upstream e29d3294e)
+- A router that returned the same dict on every call, such as a lookup in a
+  settings mapping, had that dict changed in place when a task was sent. The
+  next task routed through it got the earlier task's priority, expiration and
+  other options, and on a broker that honours the expiration such tasks
+  expired without a word. The route is now copied first (upstream 53ec273ff)
+- `@shared_task` applied twice to the same function made the app fail at
+  finalize with a confusing `NotRegistered` error. It now raises a `TypeError`
+  that says to remove the extra decorator (upstream 121eb7917)
 
 #### Tasks
 
@@ -668,6 +708,32 @@ upstream commit it came from.
   early or late. `send_task` with an aware `expires` datetime in the app's
   timezone set the AMQP message TTL an hour off the same way. The seconds are
   now elapsed time, also across a DST change (upstream c523c009b, 357e629eb)
+- An exception raised by `on_success` or `after_return` after the task's
+  `SUCCESS` was stored failed the task: its errbacks ran, `on_failure` and
+  `task_failure` saw an error, and `task_success` and `after_return` were
+  skipped. The worker now logs the exception and finishes the success path.
+  An eager call still raises it (upstream 380b4a930)
+- A task declared with `ignore_result=True` stored its results when it was sent
+  with `app.send_task()`, because the message carried an explicit
+  `ignore_result=False`. A caller's `ignore_result=False` was lost on a retry,
+  so the final result was never stored and `get()` waited forever. `apply()`
+  and `aapply()` with `task_store_eager_result` stored the result of such a
+  task. All three now follow the caller's choice, and the task's own setting
+  when the caller makes none (upstream 26251bdf0, 680b9a632, 719ca8f30)
+- `self.retry(args=...)` in a task called with keyword arguments, or
+  `self.retry(kwargs=...)` in one called with positional arguments, failed with
+  `TypeError: multiple values for argument`. The retry now drops the inherited
+  values that the new ones replace (upstream fc8019a81)
+- Keys in a message's `stamps` header that were not listed in its
+  `stamped_headers` could override `retries` or `task_id` on a retry, and the
+  `status` of an extended result. Only declared stamps are copied now
+  (upstream ef37e616e)
+- With `task_protocol=1`, a string `eta` or `expires`, such as the one any
+  retry of a task with an expiry passes on, raised `AttributeError` and the
+  retry was rejected. Strings are now sent as they are (upstream f3f6e793e)
+- A `pydantic_dump_kwargs` dict passed to the task decorator was changed in
+  place, so a dict that the caller shared with other code got `mode="json"`
+  added. The task now works on a copy
 
 #### Results
 

@@ -1,11 +1,11 @@
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from kombu import Connection, Exchange, Queue
 
 from celery import signals, uuid
-from celery.app.amqp import Queues, utf8dict
+from celery.app.amqp import _CALLBACK_PUBLISH_MAX_RETRIES, Queues, _callback_publish_retry, utf8dict
 from celery.utils.time import to_utc
 
 #: (now in America/New_York, seconds, the eta or expires that is that many
@@ -222,6 +222,16 @@ class test_AMQP_proto1:
         message = self.app.amqp.as_task_v1(uuid(), "foo", now=now, **{field: seconds})
 
         assert message.body["eta" if field == "countdown" else "expires"] == expected
+
+    def test_accepts_expires_string(self):
+        expires = "2026-11-01T06:30:00+00:00"
+        message = self.app.amqp.as_task_v1(uuid(), "foo", expires=expires)
+        assert message.body["expires"] == expires
+
+    def test_accepts_eta_string(self):
+        eta = "2026-11-01T06:30:00+00:00"
+        message = self.app.amqp.as_task_v1(uuid(), "foo", eta=eta)
+        assert message.body["eta"] == eta
 
 
 class test_AMQP_Base:
@@ -479,6 +489,50 @@ class test_AMQP(test_AMQP_Base):
 
         assert prod.publish.call_args.kwargs["retry_policy"] == {"max_retries": 7, "interval_start": 0}
         assert self.app.conf.task_publish_retry_policy == {"max_retries": 3, "interval_start": 0}
+
+    @pytest.mark.parametrize(
+        ("from_worker", "default_policy", "retry_policy", "expected"),
+        [
+            (True, {"max_retries": None}, None, _CALLBACK_PUBLISH_MAX_RETRIES),
+            (True, {"max_retries": 5}, {"max_retries": None}, 5),
+            (False, {"max_retries": None}, None, None),
+        ],
+    )
+    async def test_a_worker_callback_publish_does_not_retry_forever(
+        self, from_worker, default_policy, retry_policy, expected
+    ):
+        self.app.conf.task_publish_retry_policy = default_policy
+        prod = self.producer()
+
+        token = _callback_publish_retry.set(from_worker)
+        try:
+            await self.app.amqp.asend_task_message(
+                prod, "foo", self.simple_message_no_sent_event, retry=True, retry_policy=retry_policy
+            )
+        finally:
+            _callback_publish_retry.reset(token)
+
+        assert prod.publish.call_args.kwargs["retry_policy"]["max_retries"] == expected
+
+    async def test_a_capped_callback_publish_warns_once_and_keeps_its_errback(self):
+        self.app.conf.task_publish_retry_policy = {"max_retries": None}
+        errback = Mock(name="errback")
+        prod = self.producer()
+
+        token = _callback_publish_retry.set(True)
+        try:
+            await self.app.amqp.asend_task_message(
+                prod, "foo", self.simple_message_no_sent_event, retry=True, retry_policy={"errback": errback}
+            )
+        finally:
+            _callback_publish_retry.reset(token)
+        policy_errback = prod.publish.call_args.kwargs["retry_policy"]["errback"]
+        with patch("celery.app.amqp.logger") as logger:
+            policy_errback(ConnectionError(), 0)
+            policy_errback(ConnectionError(), 0.2)
+
+        logger.warning.assert_called_once()
+        assert errback.call_count == 2
 
     def test_routes(self):
         r1 = self.app.amqp.routes

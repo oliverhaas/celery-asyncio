@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import re
+import time
 from contextlib import contextmanager
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch, sentinel
 from uuid import UUID
@@ -22,6 +23,7 @@ from celery.backends.base import (
     _create_chord_error_with_cause,
     _create_fake_task_request,
     _nulldict,
+    _store_retry,
     compress_payload,
     decompress_payload,
 )
@@ -141,6 +143,32 @@ class test_Backend_interface:
         assert meta["args"] == args
         assert meta["kwargs"] == kwargs
         assert meta["queue"] == "celery"
+
+    def test_get_result_meta_ignores_undeclared_stamps(self):
+        self.app.conf.result_extended = True
+        backend = BaseBackend(self.app)
+        request = Context(
+            stamped_headers=["team", "trace_id"],
+            stamps={"team": "payments", "trace_id": ["trace-1", "trace-2"], "extra": "unexpected"},
+        )
+        meta = backend._get_result_meta(result=42, state=states.SUCCESS, traceback=None, request=request)
+        assert meta["stamped_headers"] == ["team", "trace_id"]
+        assert meta["team"] == "payments"
+        assert meta["trace_id"] == ["trace-1", "trace-2"]
+        assert "extra" not in meta
+
+    @pytest.mark.parametrize("stamped_headers", [[], None])
+    def test_get_result_meta_without_declared_stamps(self, stamped_headers):
+        self.app.conf.result_extended = True
+        backend = BaseBackend(self.app)
+        request = Context(
+            stamped_headers=stamped_headers,
+            stamps={"extra": "unexpected", "status": "BOGUS", "result": "wrong"},
+        )
+        meta = backend._get_result_meta(result=42, state=states.SUCCESS, traceback=None, request=request)
+        assert meta["status"] == states.SUCCESS
+        assert meta["result"] == 42
+        assert "extra" not in meta
 
     def test_get_result_meta_stamps_attribute_error(self):
         class Request:
@@ -2259,6 +2287,49 @@ class test_backend_retries:
         finally:
             self.app.conf.result_backend_always_retry = prev
             self.app.conf.result_backend_max_retries = prev_max_retries
+
+    def test_store_result_waits_out_an_outage_while_the_tracer_asks(self):
+        b = BaseBackend(app=self.app)
+        b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        b._sleep = Mock()
+        b._store_result = Mock(side_effect=[ConnectionError(), ConnectionError(), None])
+
+        token = _store_retry.set((10.0, None))
+        try:
+            assert b.store_result(sentinel.task_id, 42, states.SUCCESS) == 42
+        finally:
+            _store_retry.reset(token)
+
+        assert b._store_result.call_count == 3
+        assert b._sleep.call_count == 2
+
+    async def test_astore_result_waits_out_an_outage_while_the_tracer_asks(self):
+        b = BaseBackend(app=self.app)
+        b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        b._astore_result = AsyncMock(side_effect=[ConnectionError(), None])
+
+        token = _store_retry.set((10.0, None))
+        try:
+            assert await b.astore_result(sentinel.task_id, 42, states.SUCCESS) == 42
+        finally:
+            _store_retry.reset(token)
+
+        assert b._astore_result.await_count == 2
+
+    def test_store_result_gives_up_at_the_task_time_limit(self):
+        b = BaseBackend(app=self.app)
+        b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        b._sleep = Mock()
+        b._store_result = Mock(side_effect=ConnectionError())
+
+        token = _store_retry.set((10.0, time.monotonic()))
+        try:
+            with pytest.raises(ConnectionError):
+                b.store_result(sentinel.task_id, 42, states.SUCCESS)
+        finally:
+            _store_retry.reset(token)
+
+        b._sleep.assert_not_called()
 
     def test_result_backend_thread_safe(self):
         # Should identify the backend as thread safe

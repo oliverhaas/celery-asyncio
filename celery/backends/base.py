@@ -13,6 +13,7 @@ import sys
 import time
 import warnings
 from collections import deque
+from contextvars import ContextVar
 from datetime import timedelta
 from enum import StrEnum
 from functools import partial
@@ -64,6 +65,14 @@ EXCEPTION_ABLE_CODECS = frozenset({"pickle"})
 COMPRESSED_PAYLOAD_MAGIC = b"\x00celery-compressed\x00"
 
 logger = get_logger(__name__)
+
+#: While set, ``store_result`` retries an error that is safe to retry: a ``(timeout, not_after)``
+#: tuple, where ``not_after`` is a :func:`time.monotonic` time to give up by, or None. The tracer
+#: sets it around a task (see :func:`celery.app.trace.build_tracer`), but not around its body.
+_store_retry: ContextVar[tuple[float, float | None] | None] = ContextVar("store_retry", default=None)
+
+#: The longest sleep between store tries while :data:`_store_retry` is set.
+_STORE_RETRY_MAX_SLEEP = 1.0
 
 E_NO_BACKEND = """
 No result backend is configured.
@@ -803,7 +812,9 @@ class Backend:
                 }
                 if getattr(request, "stamps", None):
                     request_meta["stamped_headers"] = request.stamped_headers
-                    request_meta.update(request.stamps)
+                    request_meta.update(
+                        {k: v for k, v in request.stamps.items() if k in (request.stamped_headers or ())}
+                    )
 
                 if encode:
                     # args and kwargs need to be encoded properly before saving
@@ -827,7 +838,7 @@ class Backend:
         then retry operation with an exponential backoff until a limit has been reached.
         """
         result = self.encode_result(result, state)
-
+        deadline = self._store_retry_deadline()
         retries = 0
 
         while True:
@@ -835,25 +846,56 @@ class Backend:
                 self._store_result(task_id, result, state, traceback, request=request, **kwargs)
                 return result
             except Exception as exc:
-                if self.always_retry and self.exception_safe_to_retry(exc):
-                    if retries < self.max_retries:
-                        retries += 1
-
-                        # get_exponential_backoff_interval computes integers
-                        # and time.sleep accept floats for sub second sleep
-                        sleep_amount = (
-                            get_exponential_backoff_interval(
-                                self.base_sleep_between_retries_ms, retries, self.max_sleep_between_retries_ms, True
-                            )
-                            / 1000
-                        )
-                        self._sleep(sleep_amount)
-                    else:
+                if not self.exception_safe_to_retry(exc):
+                    raise
+                sleep_amount = self._store_retry_sleep(exc, retries, deadline)
+                if sleep_amount is None:
+                    if self.always_retry:
                         raise_with_context(
                             BackendStoreError("failed to store result on the backend", task_id=task_id, state=state),
                         )
-                else:
                     raise
+                retries += 1
+                self._sleep(sleep_amount)
+
+    def _store_retry_deadline(self):
+        """Return the :func:`time.monotonic` time to stop retrying a store by, or None."""
+        retry = _store_retry.get()
+        if retry is None:
+            return None
+        timeout, not_after = retry
+        deadline = time.monotonic() + timeout
+        return deadline if not_after is None else min(deadline, not_after)
+
+    def _store_retry_sleep(self, exc, retries, deadline):
+        """Return the seconds to wait before the next store try, or None when no try is left.
+
+        ``result_backend_always_retry`` allows ``result_backend_max_retries`` tries, and a
+        ``deadline`` allows tries until that time too.
+        """
+        by_count = self.always_retry and retries < self.max_retries
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if not by_count and not (remaining and remaining > 0):
+            return None
+        # get_exponential_backoff_interval computes integers
+        # and time.sleep accept floats for sub second sleep
+        sleep_amount = (
+            get_exponential_backoff_interval(
+                self.base_sleep_between_retries_ms, retries + 1, self.max_sleep_between_retries_ms, True
+            )
+            / 1000
+        )
+        if deadline is not None:
+            if remaining > 0:
+                sleep_amount = min(sleep_amount, _STORE_RETRY_MAX_SLEEP, remaining)
+            logger.warning("Failed to store a task state: %r. Retrying in %.2fs.", exc, sleep_amount)
+        return sleep_amount
+
+    def _store_error_safe_to_retry(self, exc):
+        """Return True if a failed store's error, or the error a BackendStoreError wraps, is safe to retry."""
+        if isinstance(exc, BackendStoreError) and exc.__cause__ is not None:
+            exc = exc.__cause__
+        return self.exception_safe_to_retry(exc)
 
     def forget(self, task_id):
         self._cache.pop(task_id, None)
@@ -1060,28 +1102,24 @@ class Backend:
     async def astore_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
         """Async version of store_result."""
         result = self.encode_result(result, state)
+        deadline = self._store_retry_deadline()
         retries = 0
         while True:
             try:
                 await self._astore_result(task_id, result, state, traceback, request=request, **kwargs)
                 return result
             except Exception as exc:
-                if self.always_retry and self.exception_safe_to_retry(exc):
-                    if retries < self.max_retries:
-                        retries += 1
-                        sleep_amount = (
-                            get_exponential_backoff_interval(
-                                self.base_sleep_between_retries_ms, retries, self.max_sleep_between_retries_ms, True
-                            )
-                            / 1000
-                        )
-                        await asyncio.sleep(sleep_amount)
-                    else:
+                if not self.exception_safe_to_retry(exc):
+                    raise
+                sleep_amount = self._store_retry_sleep(exc, retries, deadline)
+                if sleep_amount is None:
+                    if self.always_retry:
                         raise_with_context(
                             BackendStoreError("failed to store result on the backend", task_id=task_id, state=state),
                         )
-                else:
                     raise
+                retries += 1
+                await asyncio.sleep(sleep_amount)
 
     async def _astore_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
         """Async version of _store_result. Default uses sync_to_async."""
