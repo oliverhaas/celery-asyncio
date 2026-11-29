@@ -256,6 +256,8 @@ class Consumer:
 
         self._does_info = logger.isEnabledFor(logging.INFO)
         self._limit_order = 0
+        #: The pending timer entry of each rate limit bucket that waits for tokens.
+        self._limit_timers = {}
         self.on_task_request = on_task_request
         self.on_task_message = set()
         self.amqheartbeat_rate = self.app.conf.broker_heartbeat_checkrate
@@ -275,21 +277,12 @@ class Consumer:
 
         self.loop = loops.asynloop
 
-        self._pending_operations = []
-
         self.steps = []
         self.blueprint = self.Blueprint(
             steps=self.app.steps["consumer"],
             on_close=self.on_close,
         )
         self.blueprint.apply(self, **dict(worker_options or {}, **kwargs))
-
-    def perform_pending_operations(self):
-        while self._pending_operations:
-            try:
-                self._pending_operations.pop()()
-            except Exception as exc:
-                logger.exception("Pending callback raised: %r", exc)
 
     def bucket_for_task(self, type):
         limit = rate(getattr(type, "rate_limit", None))
@@ -313,15 +306,22 @@ class Consumer:
                 self._limit_move_to_pool(request)
                 continue
             bucket.contents.appendleft((request, tokens))
-            pri = self._limit_order = (self._limit_order + 1) % 10
-            hold = bucket.expected_time(tokens)
-            self.timer.call_after(
-                hold,
-                self._schedule_bucket_request,
-                (bucket,),
-                priority=pri,
-            )
+            # One timer per bucket: it moves what it can and arms the next one. A
+            # timer per waiting request would keep that many timers alive.
+            if bucket not in self._limit_timers:
+                pri = self._limit_order = (self._limit_order + 1) % 10
+                hold = bucket.expected_time(tokens)
+                self._limit_timers[bucket] = self.timer.call_after(
+                    hold,
+                    self._on_bucket_wakeup,
+                    (bucket,),
+                    priority=pri,
+                )
             break
+
+    def _on_bucket_wakeup(self, bucket):
+        self._limit_timers.pop(bucket, None)
+        self._schedule_bucket_request(bucket)
 
     def _limit_task(self, request, bucket, tokens):
         bucket.add((request, tokens))
@@ -384,7 +384,10 @@ class Consumer:
         error(CONNECTION_ERROR, self.conninfo.as_uri(), exc, "Trying to reconnect...")
 
     async def on_connection_error_after_connected(self, exc):
-        warn(CONNECTION_RETRY, exc_info=True)
+        # The traceback goes to debug: a log handler that reports warnings with a
+        # traceback as errors would otherwise report every reconnect.
+        warn("%s (%r)", CONNECTION_RETRY, exc)
+        debug("Connection error: %r", exc, exc_info=exc)
 
         # The restart requeues the prefetched messages, so drop the unstarted jobs
         # now: the cancellations below can block while the pool keeps starting them.
@@ -441,7 +444,6 @@ class Consumer:
                 warn("Failed to close the broken broker connection", exc_info=True)
 
     async def shutdown(self):
-        self.perform_pending_operations()
         await self.blueprint.shutdown(self)
 
     async def stop(self):
@@ -487,6 +489,9 @@ class Consumer:
         for bucket in self.task_buckets.values():
             if bucket:
                 bucket.clear_pending()
+        # The buckets are empty and their timers are gone with the timer above, so
+        # a bucket that waits on the next connection must get a timer again.
+        self._limit_timers.clear()
         with state._lock:
             # Active requests are still executing. Dropping them loses the
             # `requests` entry that revoke/terminate looks up by id and makes
@@ -651,27 +656,49 @@ class Consumer:
 
     def on_unknown_task(self, body, message, exc):
         error(UNKNOWN_TASK_ERROR, exc, dump_body(message, body), message.headers, message.delivery_info, exc_info=True)
-        try:
-            id_, name = message.headers["id"], message.headers["task"]
-            root_id = message.headers.get("root_id")
-        except KeyError:  # proto1
-            payload = message.payload
-            id_, name = payload["id"], payload["task"]
-            root_id = None
+        payload = body
+        if payload is None:
+            try:
+                payload = message.decode()
+            except Exception:
+                payload = None
+        # The failure has to reach the rest of the chain, the chord and the
+        # errbacks, or they wait on this task forever.
+        embed = {}
+        if "task" in message.headers:  # protocol v2: (args, kwargs, embed)
+            meta = message.headers
+            if isinstance(payload, list | tuple) and len(payload) == 3 and isinstance(payload[2], dict):
+                embed = payload[2]
+        else:  # protocol v1
+            meta = embed = payload if isinstance(payload, dict) else {}
+        id_, name = meta.get("id"), meta.get("task")
+        if id_ is None:
+            return self.on_unknown_message(body, message)
         request = Bunch(
+            id=id_,
             name=name,
-            chord=None,
-            root_id=root_id,
+            root_id=meta.get("root_id"),
+            parent_id=meta.get("parent_id"),
+            group=meta.get("group") or meta.get("taskset"),
+            group_index=meta.get("group_index"),
+            chord=embed.get("chord"),
+            chain=embed.get("chain"),
+            errbacks=embed.get("errbacks"),
             correlation_id=message.properties.get("correlation_id"),
             reply_to=message.properties.get("reply_to"),
-            errbacks=None,
+            delivery_info=message.delivery_info or {},
         )
         spawn(message.reject_log_error(logger, self.connection_errors))
-        self.app.backend.mark_as_failure(
-            id_,
-            NotRegistered(name),
-            request=request,
-        )
+        try:
+            self.app.backend.mark_as_failure(
+                id_,
+                NotRegistered(name),
+                request=request,
+            )
+        except Exception:
+            # The message is rejected already: a backend error or malformed canvas
+            # options must not take the consumer down with it.
+            logger.exception("Could not store the failure of unknown task %s[%s]", name, id_)
         if self.event_dispatcher:
             self.event_dispatcher.send(
                 "task-failed",
@@ -734,7 +761,7 @@ class Consumer:
             try:
                 strategy = strategies[type_]
             except KeyError as exc:
-                return on_unknown_task(None, message, exc)
+                return on_unknown_task(payload, message, exc)
             else:
                 try:
                     # ack/reject are async in kombu but called from

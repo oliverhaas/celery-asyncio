@@ -150,10 +150,12 @@ class LoopWorker:
     ``concurrency``.
     """
 
-    def __init__(self, concurrency: int, app: Any, index: int) -> None:
+    def __init__(self, concurrency: int, app: Any, index: int, hostname: str | None = None) -> None:
         self._concurrency = concurrency
         self._app = app
         self._index = index
+        #: The sender of worker_process_init/shutdown, so a handler can connect for one worker.
+        self._hostname = hostname
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._semaphore = asyncio.Semaphore(concurrency)
@@ -180,7 +182,7 @@ class LoopWorker:
         self._loop.call_soon(self._ready.set)
         exitcode = 1
         try:
-            signals.worker_process_init.send(sender=None)
+            signals.worker_process_init.send(sender=self._hostname)
             self._loop.run_forever()
             exitcode = 0
         finally:
@@ -190,7 +192,7 @@ class LoopWorker:
                 self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             finally:
                 self._loop.close()
-                signals.worker_process_shutdown.send(sender=None, pid=os.getpid(), exitcode=exitcode)
+                signals.worker_process_shutdown.send(sender=self._hostname, pid=os.getpid(), exitcode=exitcode)
 
     def submit(self, coro_factory: Callable, *args: Any, job: AsyncApplyResult | None = None) -> None:
         """Submit a coroutine to this loop worker (thread-safe).
@@ -530,8 +532,11 @@ class TaskPool(BasePool):
 
     def on_start(self) -> None:
         # Start N loop worker threads
+        # The worker passes (app, hostname); a pool built without them has no hostname.
+        initargs = self.options.get("initargs")
+        hostname = initargs[1] if initargs else None
         for i in range(self._loop_worker_count):
-            w = LoopWorker(self._loop_concurrency, self.app, i)
+            w = LoopWorker(self._loop_concurrency, self.app, i, hostname)
             w.start()
             self._loop_workers.append(w)
         # Start M sync worker threads

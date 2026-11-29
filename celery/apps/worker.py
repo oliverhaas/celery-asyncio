@@ -81,7 +81,11 @@ EXTRA_INFO_FMT = """
 
 def safe_say(msg, f=sys.__stderr__):
     if hasattr(f, "fileno") and f.fileno() is not None:
-        os.write(f.fileno(), f"\n{msg}\n".encode())
+        try:
+            os.write(f.fileno(), f"\n{msg}\n".encode())
+        except OSError:
+            # A closed pipe (`celery worker | tee`, then Ctrl+C) must not stop the shutdown.
+            pass
 
 
 class Worker(WorkController):
@@ -104,7 +108,6 @@ class Worker(WorkController):
     def on_after_init(self, purge=False, no_color=None, redirect_stdouts=None, redirect_stdouts_level=None, **kwargs):
         self.redirect_stdouts = self.app.either("worker_redirect_stdouts", redirect_stdouts)
         self.redirect_stdouts_level = self.app.either("worker_redirect_stdouts_level", redirect_stdouts_level)
-        super().setup_defaults(**kwargs)
         self.purge = purge
         self.no_color = no_color
         self._isatty = isatty(sys.stdout)
@@ -313,18 +316,22 @@ def _shutdown_handler(worker: Worker, sig="SIGTERM", how="Warm", callback=None, 
         with in_sighandler():
             from celery.worker import state
 
-            if current_process()._name == "MainProcess":
-                if callback:
-                    callback(worker)
-                if verbose:
-                    safe_say(f"worker: {how} shutdown (MainProcess)", sys.__stdout__)
-                signals.worker_shutting_down.send(
-                    sender=worker.hostname,
-                    sig=sig,
-                    how=how,
-                    exitcode=exitcode,
-                )
-            setattr(state, {"Warm": "should_stop", "Cold": "should_terminate"}[how], exitcode)
+            try:
+                if current_process()._name == "MainProcess":
+                    if callback:
+                        callback(worker)
+                    if verbose:
+                        safe_say(f"worker: {how} shutdown (MainProcess)", sys.__stdout__)
+                    signals.worker_shutting_down.send(
+                        sender=worker.hostname,
+                        sig=sig,
+                        how=how,
+                        exitcode=exitcode,
+                    )
+            finally:
+                # Queued behind the work the callback handed to the loop, so the
+                # worker does not start to shut down before that work is done.
+                call_soon(setattr, state, {"Warm": "should_stop", "Cold": "should_terminate"}[how], exitcode)
 
     _handle_request.__name__ = str(f"worker_{how}")
     platforms.signals[sig] = _handle_request
@@ -372,7 +379,7 @@ def during_soft_shutdown(worker: Worker):
 
     # Cancel all unacked requests and allow the worker to terminate naturally
     if worker.consumer:
-        worker.consumer.cancel_active_requests()
+        call_soon(worker.consumer.cancel_active_requests)
 
     # We get here if the worker was in the middle of the soft (cold) shutdown process,
     # and the matching signal was received. This can typically happen when the worker is
@@ -383,7 +390,7 @@ def during_soft_shutdown(worker: Worker):
 
 
 def on_cold_shutdown(worker: Worker):
-    """Drop the tasks that have not started, cancel the running ones and stop the pool.
+    """Escalate the next signal and queue :func:`cancel_running_tasks` on the event loop.
 
     Called for SIGQUIT, a second SIGINT (Ctrl+C), and SIGTERM when REMAP_SIGTERM is "SIGQUIT".
     """
@@ -395,10 +402,15 @@ def on_cold_shutdown(worker: Worker):
     if REMAP_SIGTERM == "SIGQUIT":
         install_worker_term_hard_handler(worker, sig="SIGTERM", callback=during_soft_shutdown)
 
+    call_soon(cancel_running_tasks, worker)
+
+
+def cancel_running_tasks(worker: Worker):
+    """Drop the jobs that have not started, cancel the running ones and stop the pool."""
     # Before anything is cancelled, so the hard-timeout handler knows the
     # terminations below are deliberate and does not record them as task
     # failures (upstream 63c191022). The signal handler sets this too, but only
-    # after this callback returns.
+    # after this runs.
     from celery.worker import state
 
     state.should_terminate = True
@@ -418,6 +430,19 @@ def on_cold_shutdown(worker: Worker):
                 worker.consumer.pool.stop()
             else:
                 spawn(stop_pool(worker.consumer.pool), name="celery-pool-stop")
+
+
+def call_soon(fun, *args):
+    """Run ``fun`` on this thread's event loop once the current callback returns, or now without a loop.
+
+    A signal handler runs on the loop thread between two bytecodes, so the code it
+    interrupted can hold a lock the handler needs, such as the pool's job lock.
+    """
+    loop = current_loop()
+    if loop is None:
+        fun(*args)
+    else:
+        loop.call_soon_threadsafe(fun, *args)
 
 
 # Allow SIGTERM to be remapped to SIGQUIT to initiate cold shutdown instead of warm shutdown using SIGTERM

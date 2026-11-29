@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import socket
 import sys
 import time
@@ -11,6 +12,8 @@ import pytest
 from kombu import pidbox
 from kombu.utils.uuid import uuid
 
+from celery import states
+from celery.backends.base import DisabledBackend
 from celery.utils.collections import AttributeDict, LimitedSet
 from celery.utils.functional import maybe_list
 from celery.utils.scheduling import Timer
@@ -570,6 +573,31 @@ class test_ControlPanel:
 
         self.app.backend.amark_as_revoked.assert_awaited_once_with(tid, reason="revoked", store_result=True)
 
+    async def test_revoke_leaves_the_state_of_a_task_another_worker_runs(self):
+        started, progress, unstarted = uuid(), uuid(), uuid()
+        self.app.backend.store_result(started, None, states.STARTED)
+        self.app.backend.store_result(progress, {"done": 1}, "PROGRESS")
+
+        m = {"method": "revoke", "destination": hostname, "arguments": {"task_id": [started, progress, unstarted]}}
+        await self.panel.handle_message(m, None)
+        await asyncio.gather(*tuple(background._running))
+
+        assert self.app.backend.get_state(started) == states.STARTED
+        assert self.app.backend.get_state(progress) == "PROGRESS"
+        assert self.app.backend.get_state(unstarted) == states.REVOKED
+
+    def test_revoke_without_a_result_backend_logs_no_warning(self, caplog):
+        tid = uuid()
+        state = self.create_state()
+        state.app = Mock()
+        state.app.backend = DisabledBackend(app=self.app)
+
+        with caplog.at_level(logging.WARNING, logger="celery.worker.control"):
+            control.revoke(state, tid)
+        revoked.discard(tid)
+
+        assert not caplog.records
+
     async def test_revoke_still_revokes_when_the_backend_is_unreachable(self):
         tid = uuid()
         self.app.backend.amark_as_revoked = AsyncMock(side_effect=OSError("redis down"))
@@ -588,6 +616,7 @@ class test_ControlPanel:
         tid = uuid()
         state = self.create_state()
         state.app = Mock()
+        state.app.backend.get_state.return_value = states.PENDING
         state.app.backend.amark_as_revoked = AsyncMock()
 
         control.revoke(state, tid)
@@ -597,6 +626,7 @@ class test_ControlPanel:
     def test_revoke_stores_the_result_on_the_task_backend(self):
         request = Mock()
         request.id = tid = uuid()
+        request.task.backend.get_state.return_value = states.PENDING
         request.task.backend.amark_as_revoked = AsyncMock()
         state = self.create_state()
         state.app = Mock()
@@ -719,6 +749,23 @@ class test_ControlPanel:
         for key in header_to_revoke.keys():
             assert list(maybe_list(header_to_revoke[key])) == revoked_stamps[key]
         revoked_stamps.clear()
+
+    def test_revoke_by_stamped_headers_skips_a_stamped_header_without_a_value(self):
+        message = self.TaskMessage(self.mytask.name, "do re mi")
+        message.headers.update({"stamped_headers": ["empty", "foo"], "stamps": {"foo": "bar"}})
+        request = Request(message, app=self.app)
+        worker_state.active_requests.add(request)
+        worker_state.task_reserved(request)
+        state = self.create_state()
+        state.consumer = Mock()
+        try:
+            r = control.revoke_by_stamped_headers(state, {"empty": "x", "foo": "bar"}, terminate=True)
+        finally:
+            worker_state.active_requests.discard(request)
+            worker_state.task_ready(request)
+            revoked_stamps.clear()
+
+        assert "{'foo': {'bar'}}" in r["ok"]
 
     def test_revoke_return_value_terminate_true(self):
         header_to_revoke = {"foo": "bar"}

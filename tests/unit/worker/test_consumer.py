@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import json
 import logging
 import socket
 from uuid import uuid4
@@ -17,15 +18,17 @@ except ImportError:
 from kombu import Connection as KombuConnection
 from kombu import Queue
 from kombu.common import QoS
+from kombu.utils.limits import TokenBucket
 
 from celery import bootsteps
 from celery.contrib.testing.mocks import ContextMock
 from celery.exceptions import RestartFreqExceeded, WorkerShutdown, WorkerTerminate
 from celery.utils.collections import LimitedSet
+from celery.utils.scheduling import Timer
 from celery.worker import background
 from celery.worker import state as worker_state
 from celery.worker.consumer.connection import Connection
-from celery.worker.consumer.consumer import CANCEL_TASKS_BY_DEFAULT, CLOSE, TERMINATE, Consumer
+from celery.worker.consumer.consumer import CANCEL_TASKS_BY_DEFAULT, CLOSE, CONNECTION_RETRY, TERMINATE, Consumer
 from celery.worker.consumer.events import Events
 from celery.worker.consumer.gossip import Gossip
 from celery.worker.consumer.heart import Heart
@@ -287,7 +290,7 @@ class test_Consumer(ConsumerTestCase):
         bucket.can_consume.assert_called_with(4)
         c.timer.call_after.assert_called_with(
             3.33,
-            c._schedule_bucket_request,
+            c._on_bucket_wakeup,
             (bucket,),
             priority=c._limit_order,
         )
@@ -299,6 +302,31 @@ class test_Consumer(ConsumerTestCase):
         bucket.can_consume.reset_mock()
         c._schedule_bucket_request(bucket)
         bucket.can_consume.assert_not_called()
+
+    def test_rate_limited_requests_share_one_timer_per_bucket(self):
+        c = self.get_consumer()
+        c.timer = Timer()
+        c._limit_move_to_pool = Mock(name="_limit_move_to_pool")
+        bucket = TokenBucket(1.0, capacity=1)
+
+        for _ in range(5):
+            c._limit_task(Mock(name="request"), bucket, 1)
+
+        assert c._limit_move_to_pool.call_count == 1
+        assert len(c.timer) == 1
+
+    def test_a_rate_limited_bucket_gets_a_timer_again_after_the_connection_closes(self):
+        c = self.get_consumer()
+        c.timer = Timer()
+        c._limit_move_to_pool = Mock(name="_limit_move_to_pool")
+        bucket = c.task_buckets["limited"] = TokenBucket(1.0, capacity=1)
+        for _ in range(2):
+            c._limit_task(Mock(name="request"), bucket, 1)
+
+        c.on_close()
+        c._limit_task(Mock(name="request"), bucket, 1)
+
+        assert len(c.timer) == 1
 
     def test_limit_task(self):
         c = self.get_consumer()
@@ -591,6 +619,19 @@ class test_Consumer(ConsumerTestCase):
 
         assert order == ["flush", "close"]
 
+    async def test_connection_loss_logs_its_traceback_at_debug_level(self, caplog):
+        c = self.get_consumer()
+        c.connection = AsyncMock()
+        exc = ConnectionError("broker went away")
+
+        with caplog.at_level(logging.DEBUG, logger="celery.worker.consumer.consumer"):
+            await c.on_connection_error_after_connected(exc)
+
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING and CONNECTION_RETRY in r.getMessage()]
+        assert warning.exc_info is None
+        assert repr(exc) in warning.getMessage()
+        assert any(r.levelno == logging.DEBUG and r.exc_info and r.exc_info[1] is exc for r in caplog.records)
+
     async def test_connection_error_after_connected_survives_a_failing_close(self):
         # The connection is already broken, so close() failing is expected and
         # must not stop the reconnect.
@@ -746,60 +787,6 @@ class test_Consumer_WorkerShutdown(ConsumerTestCase):
             conn_type_name = c._get_connection_retry_type(is_connection_loss_on_startup)
             expected_connection_retry_type = f"app.conf.{conn_type_name}=False"
             assert expected_connection_retry_type in record.msg
-
-
-class test_Consumer_PerformPendingOperations(ConsumerTestCase):
-    def test_perform_pending_operations_all_success(self):
-        """
-        Test that all pending operations are processed successfully when `once=False`.
-        """
-        c = self.get_consumer(no_hub=True)
-
-        # Create mock operations
-        mock_operation_1 = Mock()
-        mock_operation_2 = Mock()
-
-        # Add mock operations to _pending_operations
-        c._pending_operations = [mock_operation_1, mock_operation_2]
-
-        # Call perform_pending_operations
-        c.perform_pending_operations()
-
-        # Assert that all operations were called
-        mock_operation_1.assert_called_once()
-        mock_operation_2.assert_called_once()
-
-        # Ensure all pending operations are cleared
-        assert len(c._pending_operations) == 0
-
-    def test_perform_pending_operations_with_exception(self):
-        """
-        Test that pending operations are processed even if one raises an exception, and
-        the exception is logged when `once=False`.
-        """
-        c = self.get_consumer(no_hub=True)
-
-        # Mock operations: one failing, one successful
-        mock_operation_fail = Mock(side_effect=Exception("Test Exception"))
-        mock_operation_success = Mock()
-
-        # Add operations to _pending_operations
-        c._pending_operations = [mock_operation_fail, mock_operation_success]
-
-        # Patch logger to avoid logging during the test
-        with patch("celery.worker.consumer.consumer.logger.exception") as mock_logger:
-            # Call perform_pending_operations
-            c.perform_pending_operations()
-
-            # Assert that both operations were attempted
-            mock_operation_fail.assert_called_once()
-            mock_operation_success.assert_called_once()
-
-            # Ensure the exception was logged
-            mock_logger.assert_called_once()
-
-            # Ensure all pending operations are cleared
-            assert len(c._pending_operations) == 0
 
 
 class test_Heart:
@@ -1549,6 +1536,9 @@ class FakeMessage:
         self.acked = 0
         self.rejected = 0
 
+    def decode(self):
+        return json.loads(self.body)
+
     async def ack(self):
         self.acked += 1
 
@@ -1584,6 +1574,40 @@ class test_Consumer_undeliverable_messages(ConsumerTestCase):
             await self.settle()
 
             backend.mark_as_failure.assert_called_once()
+        assert message.rejected == 1
+
+    async def test_an_unknown_task_fails_the_rest_of_its_chain_and_calls_its_errbacks(self):
+        c = self.get_consumer()
+        failed = []
+
+        @self.app.task(shared=False)
+        def on_error(request, exc, traceback):
+            failed.append((request.id, type(exc).__name__))
+
+        next_step = self.app.signature("tests.next_step", options={"task_id": "next-step"})
+        embed = {"chain": [next_step], "errbacks": [on_error.s()], "chord": None, "callbacks": None}
+        message = FakeMessage(
+            headers={"id": "unknown", "task": "tests.nonexistent"},
+            body=json.dumps([[], {}, embed]),
+        )
+
+        c.create_task_handler()(message)
+        await self.settle()
+
+        assert self.app.AsyncResult("unknown").state == "FAILURE"
+        assert self.app.AsyncResult("next-step").state == "FAILURE"
+        assert failed == [("unknown", "NotRegistered")]
+        assert message.rejected == 1
+
+    async def test_an_unknown_task_the_backend_cannot_fail_is_still_rejected(self):
+        c = self.get_consumer()
+        message = FakeMessage(headers={"id": "abc", "task": "tests.nonexistent"})
+
+        with patch.object(type(c.app), "backend", Mock(name="backend")) as backend:
+            backend.mark_as_failure.side_effect = ConnectionError("backend down")
+            c.create_task_handler()(message)
+            await self.settle()
+
         assert message.rejected == 1
 
     async def test_rejects_a_task_with_invalid_arguments(self):

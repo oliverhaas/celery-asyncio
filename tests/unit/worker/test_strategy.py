@@ -256,6 +256,15 @@ class test_default_strategy_proto2:
             assert C.was_scheduled()
             C.consumer.qos.increment_eventually.assert_called_with()
 
+    def test_an_eta_that_cannot_be_converted_fails_the_task(self):
+        sig = self.add.s(2, 2).set(countdown=10)
+        sig.freeze()
+        with self._context(sig) as C:
+            C(to_timestamp=Mock(side_effect=OverflowError("date value out of range")))
+            assert not C.consumer.timer.call_at.called
+
+        assert self.app.AsyncResult(sig.id).state == "FAILURE"
+
     def test_eta_task_utc_disabled(self):
         with self._context(self.add.s(2, 2).set(countdown=10), utc=False) as C:
             C()

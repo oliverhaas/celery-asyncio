@@ -209,6 +209,14 @@ def default(
                     req.info(safe=True),
                     exc_info=True,
                 )
+                # Nothing runs the task after the reject, so without a stored
+                # failure its result would stay PENDING.
+                req.task.backend.mark_as_failure(
+                    req.id,
+                    exc,
+                    request=req._context,
+                    store_result=req.store_errors,
+                )
                 req.reject(requeue=False)
                 return None
         if rate_limits_enabled:

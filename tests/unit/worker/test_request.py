@@ -748,6 +748,49 @@ class test_Request(RequestCase):
         # Still cancelled, and still announced as such.
         assert job._already_cancelled
 
+    def test_cancel__an_acknowledged_task_is_stored_as_failed(self):
+        pool = Mock(name="pool")
+        job = self.get_request(self.mytask.s(1, f="x"))
+        job.task.on_retry = Mock(name="on_retry")
+        job.time_start = monotonic()
+        job.acknowledge()
+
+        retried = Mock(name="task_retry_handler")
+        task_retry.connect(retried)
+        try:
+            with self.assert_signal_called(
+                task_failure,
+                sender=job.task,
+                task_id=job.id,
+                exception=ANY,
+                args=job.args,
+                kwargs=job.kwargs,
+                traceback=ANY,
+                einfo=ANY,
+            ) as failed:
+                job.cancel(pool, signal="TERM")
+        finally:
+            task_retry.disconnect(retried)
+
+        assert self.mytask.backend.get_state(job.id) == states.FAILURE
+        assert isinstance(self.mytask.backend.get_result(job.id), WorkerLostError)
+        assert isinstance(failed.call_args.kwargs["exception"], WorkerLostError)
+        job.task.on_retry.assert_not_called()
+        retried.assert_not_called()
+        events = [c.args[0] for c in job.eventer.send.call_args_list]
+        assert events == ["task-cancelled", "task-failed"]
+
+    def test_cancel__an_unacknowledged_task_is_stored_as_retry(self):
+        pool = Mock(name="pool")
+        job = self.get_request(self.mytask.s(1, f="x"))
+        job.task.on_retry = Mock(name="on_retry")
+        job.time_start = monotonic()
+
+        job.cancel(pool, signal="TERM")
+
+        assert self.mytask.backend.get_state(job.id) == states.RETRY
+        job.task.on_retry.assert_called_once()
+
     def test_cancel__a_job_the_pool_cannot_stop_reports_its_own_outcome(self):
         pool = Mock(name="pool")
         pool.terminate_job.return_value = False
@@ -830,6 +873,26 @@ class test_Request(RequestCase):
             assert job.revoked()
             assert job._already_revoked
             assert job.acknowledged
+
+    @pytest.mark.parametrize(
+        ("stamps", "is_revoked"),
+        [
+            ({"header_A": "kept", "header_B": "gone"}, True),
+            ({"header_B": "gone"}, True),
+            ({"header_A": "kept"}, False),
+        ],
+        ids=["second_header_revoked", "first_header_without_value", "second_header_without_value"],
+    )
+    def test_revoked_by_any_of_its_stamped_headers(self, stamps, is_revoked):
+        job = self.xRequest()
+        job._message.headers["stamps"] = job._request_dict["stamps"] = stamps
+        job._message.headers["stamped_headers"] = job._request_dict["stamped_headers"] = ["header_A", "header_B"]
+        revoked_stamps.clear()
+        revoked_stamps.update({"header_A": ["other"], "header_B": ["gone"]})
+        try:
+            assert job.revoked() is is_revoked
+        finally:
+            revoked_stamps.clear()
 
     def test_execute_does_not_execute_revoked(self):
         ran = []

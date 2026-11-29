@@ -1,5 +1,6 @@
 from unittest.mock import Mock
 
+from celery.signals import heartbeat_sent
 from celery.worker.heartbeat import Heart
 
 
@@ -50,13 +51,16 @@ class test_Heart:
         assert h.tref is None
         h.stop()
 
-    def test_send_sends_signal(self):
+    def test_send_sends_signal_to_a_receiver_connected_after_start(self):
         h = Heart(MockTimer(), MockDispatcher(), interval=1)
-        h._send_sent_signal = None
-        h._send("worker-heartbeat")
-        h._send_sent_signal = Mock(name="send_sent_signal")
-        h._send("worker")
-        h._send_sent_signal.assert_called_with(sender=h)
+        h.start()
+        receiver = Mock(name="receiver")
+        heartbeat_sent.connect(receiver, weak=False)
+        try:
+            h._send("worker-heartbeat")
+        finally:
+            heartbeat_sent.disconnect(receiver)
+        receiver.assert_called_once_with(signal=heartbeat_sent, sender=h)
 
     def test_start_when_disabled(self):
         timer = MockTimer()

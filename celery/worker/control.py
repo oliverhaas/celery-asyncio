@@ -13,6 +13,8 @@ from kombu.utils.eventloop import current_loop
 
 TERM_SIGNAME = "SIGTERM"
 
+from celery import states
+from celery.backends.base import BaseKeyValueStoreBackend, DisabledBackend
 from celery.exceptions import WorkerShutdown
 from celery.platforms import EX_OK
 from celery.platforms import signals as _signals
@@ -28,6 +30,8 @@ from .request import Request
 __all__ = ("Panel",)
 
 DEFAULT_TASK_INFO_ITEMS = ("exchange", "routing_key", "rate_limit")
+#: The stored states of a task no worker has started, which a revoke may overwrite.
+UNSTARTED_STATES = frozenset({states.PENDING, states.RECEIVED, states.RETRY, states.REJECTED})
 logger = get_logger(__name__)
 
 controller_info_t = namedtuple(
@@ -223,9 +227,10 @@ def revoke_by_stamped_headers(state, headers, terminate=False, signal=None, **kw
         if hasattr(req, "stamps") and req.stamps:
             # if so, check if any stamps match a revoked stamp
             for expected_header_key, expected_header_value in headers.items():
-                if expected_header_key in req.stamps:
+                actual_header = req.stamps.get(expected_header_key)
+                if actual_header is not None:
                     expected_header_value = maybe_list(expected_header_value)
-                    actual_header = maybe_list(req.stamps[expected_header_key])
+                    actual_header = maybe_list(actual_header)
                     matching_stamps_for_request = set(actual_header) & set(expected_header_value)
                     # Check any possible match regardless if the stamps are a sequence or not
                     if matching_stamps_for_request:
@@ -256,7 +261,18 @@ async def _amark_revoked(app_backend, task_ids, requests_by_id):
         request = requests_by_id.get(task_id)
         # A task can override its backend.
         backend = app_backend if request is None else request.task.backend
+        if isinstance(backend, DisabledBackend):
+            continue
         try:
+            # Only the key/value backends have an async reader.
+            if isinstance(backend, BaseKeyValueStoreBackend):
+                stored_state = (await backend._aget_task_meta_for(task_id))["status"]
+            else:
+                stored_state = await asyncio.to_thread(backend.get_state, task_id)
+            if stored_state not in UNSTARTED_STATES:
+                # Another worker runs the task (STARTED, or a custom state it set)
+                # or it has finished, so its state is not this worker's to change.
+                continue
             await backend.amark_as_revoked(task_id, reason="revoked", store_result=True)
         except Exception as exc:
             logger.warning("Failed to mark task %s as revoked in backend: %s", task_id, exc)

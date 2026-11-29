@@ -513,13 +513,44 @@ class Request:
         # An acks_late task the broker will redeliver anyway: announcing RETRY
         # here just overwrites the state the redelivery is about to set
         # (upstream 63c191022).
-        if emit_retry:
-            reason = "cancelled by Celery"
+        if not emit_retry:
+            return
+
+        reason = "cancelled by Celery"
+        if not self.acknowledged:
             exc = Retry(message=reason)
             self.task.backend.mark_as_retry(self.id, exc, request=self._context)
 
             self.task.on_retry(exc, self.id, self.args, self.kwargs, None)
             send_retry(self.task, request=self._context, einfo=None)
+            return
+
+        # Nothing runs an acknowledged task again, and RETRY would leave .get()
+        # and a chord waiting on it forever.
+        exc = WorkerLostError(reason)
+        self.task.backend.mark_as_failure(
+            self.id,
+            exc,
+            request=self._context,
+            store_result=self.store_errors,
+        )
+        einfo = None
+        try:
+            try:
+                raise exc
+            except WorkerLostError:
+                einfo = ExceptionInfo()
+            self._send_task_failure(exc, einfo.traceback, einfo)
+            self.send_event(
+                "task-failed",
+                exception=safe_repr(get_pickled_exception(exc)),
+                traceback=einfo.traceback,
+            )
+        finally:
+            # Break the exc -> traceback -> frame cycle pinning the Request.
+            if einfo is not None:
+                del einfo
+            exc.__traceback__ = None
 
     def _announce_revoked(self, reason, terminated, signum, expired):
         task_ready(self)
@@ -548,7 +579,9 @@ class Request:
             for stamp in self.stamped_headers:
                 if stamp in revoked_stamps:
                     revoked_header = revoked_stamps[stamp]
-                    stamped_header = self._message.headers["stamps"][stamp]
+                    stamped_header = self.stamps.get(stamp)
+                    if stamped_header is None:
+                        continue
 
                     if isinstance(stamped_header, (list, tuple)):
                         for stamped_value in stamped_header:
@@ -564,7 +597,8 @@ class Request:
                             ]
                         )
                         revoking_header = {stamp: stamped_header}
-                    break
+                    if revoked_by_header:
+                        break
 
         if any((expired, revoked_by_id, revoked_by_header)):
             log_msg = "Discarding revoked task: %s[%s]"

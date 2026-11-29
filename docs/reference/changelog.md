@@ -37,7 +37,8 @@ commit it came from.
   #10491 does for Celery's `threads` pool. `revoke(terminate=True)`, a cold
   shutdown and, with `worker_cancel_long_running_tasks_on_connection_loss`, a
   lost broker connection raise an exception in the task's thread, and the task
-  ends as an async one does: stored as `REVOKED` or `RETRY`, or left
+  ends as an async one does: stored as `REVOKED`, or as `FAILURE` with
+  `WorkerLostError` when a shutdown or a lost connection stopped it, or left
   unacknowledged for the broker to redeliver if it is `acks_late`. The
   exception is only raised while the task body runs. Python code stops
   immediately, while a call blocked in C code, such as a socket read, sees it
@@ -162,8 +163,8 @@ commit it came from.
   broker was about to redeliver them. A warm shutdown now cancels the async
   tasks still running as a cold shutdown does: an `acks_late` task is left
   unacknowledged for the broker to redeliver, and any other task is stored as
-  `RETRY`. A cancellation that fails to store its `RETRY` no longer keeps the
-  tasks after it from being cancelled
+  `FAILURE` with `WorkerLostError`. A cancellation that fails to store its
+  outcome no longer keeps the tasks after it from being cancelled
 - `revoke(terminate=True)` cancelled a task even when its body had already
   returned or raised and the task was storing its outcome or sending its
   callbacks. Depending on the moment, the task was stored as `REVOKED` instead
@@ -232,6 +233,67 @@ commit it came from.
   repeated at the fall-back change apart. A task that had expired could run,
   and one that had not could be dropped as expired. The comparison is now in
   UTC (upstream 2fa4aa287)
+- A task that a shutdown or a lost broker connection cancelled after the worker
+  had acknowledged it, which is any running task without `acks_late`, was
+  stored as `RETRY`. The broker does not redeliver an acknowledged message, so
+  nothing ran the task again, and `AsyncResult.get()` and a chord waiting on it
+  waited forever. Such a task is now stored as `FAILURE` with `WorkerLostError`,
+  the rest of its chain, its chord and its errbacks see the failure, and the
+  `task_failure` signal and the `task-failed` event are sent. A task cancelled
+  before it was acknowledged is still stored as `RETRY` (upstream 992e9b5d7)
+- A cold shutdown (`SIGQUIT` or a second `SIGINT`), or one more such signal
+  while it waited, could hang the worker for good. The signal handler flushed
+  the pool and cancelled the running tasks itself, and it runs on the event
+  loop's thread between two bytecodes: when that thread held the pool's lock at
+  that moment, the handler waited on the lock forever. The handler now hands
+  that work to the event loop and returns (upstream 629d784be)
+- A `SIGTERM` or `SIGINT` did not stop the worker when announcing the shutdown
+  failed, for example on a stdout that is a closed pipe: the handler raised
+  before it set the shutdown flag. The flag is now set however the announcement
+  ends, and a failed write to stdout is ignored (upstream 769b5e8f7)
+- A `Worker` subclass that set attributes in its own `setup_defaults` lost them,
+  because `on_after_init` ran the base `setup_defaults` a second time with the
+  same arguments. It now runs once (upstream 8a2f38723)
+- A rate-limited task type armed a new timer for every task that found no token
+  in its bucket, and each timer re-armed itself while the bucket held tasks. On
+  a busy queue the timers grew with the tasks received, and so did the CPU time
+  the worker spent on each task. Each bucket now has one timer at most
+  (upstream de2850960)
+- A message for a task the worker did not know was stored as `FAILURE` without
+  its chain, chord or errbacks, so the rest of the chain stayed `PENDING`, the
+  chord never completed and the errbacks never ran. A message without an id
+  raised in the consumer, and a backend error while storing the failure was
+  not caught. The failure now reaches the chain, the chord and the errbacks, a
+  message without an id is dropped as an unknown message, and a failure that
+  cannot be stored is logged; the message is rejected in every case (upstream
+  fddb3f83a)
+- A task revoked by stamped header ran anyway when the first of its stamps
+  named in the revoke did not match and a later one did, and a stamped header
+  that the task listed without a value raised `KeyError`. On the worker running
+  the task, such a header made the `revoke_by_stamped_headers` command fail with
+  `TypeError` part way. Every named stamp is now checked, and one without a
+  value is skipped (upstream 54f5a21d2)
+- A `revoke` stored `REVOKED` for a task that another worker was running, or
+  that had set a custom state such as `PROGRESS`. A revoke without `terminate`
+  does not stop the task, so it then stored its real result, and a caller that
+  read the state in between saw `REVOKED`, and `get()` raised
+  `TaskRevokedError`, for a task that went on to succeed. A revoke now stores
+  `REVOKED` only for a task that has not started (upstream bff6c2f53)
+- A lost broker connection logged its full traceback at warning level, so
+  application log handlers such as Sentry reported every reconnect as an error.
+  The warning now names the error, and the traceback is logged at debug level
+  (upstream 2e22ce074)
+- A task whose ETA could not be converted, such as a date past what the
+  platform supports, was rejected and stayed `PENDING`, so a caller waiting on
+  it waited forever. It is now stored as `FAILURE` with the conversion error
+  before its message is rejected (upstream 3ce29f9ed)
+- `worker_process_init` and `worker_process_shutdown` were sent with `None` as
+  the sender, so a receiver could not tell which worker a loop worker belonged
+  to or connect for one worker only. The worker's hostname is now the sender,
+  as for `celeryd_init` (upstream 756e79f13)
+- A `heartbeat_sent` receiver connected after the worker started never got the
+  signal: the worker checked once, at startup, whether the signal had any
+  receivers. The signal is now sent with every heartbeat
 
 #### Beat and schedules
 
@@ -678,6 +740,8 @@ commit it came from.
 - The `user_preload_options` signal is sent for every `celery` sub-command when
   the app declares preload options, including `celery report` and commands
   installed through the `celery.commands` entry point (upstream be75e2cf1)
+- `Consumer.perform_pending_operations` and the consumer's pending operations
+  list are gone. Nothing added to the list, so the shutdown ran an empty one
 
 ## v6.0.0a6
 

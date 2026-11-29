@@ -36,12 +36,8 @@ class Heart:
         self.eventer.on_enabled.add(self.start)
         self.eventer.on_disabled.add(self.stop)
 
-        # Only send heartbeat_sent signal if it has receivers.
-        self._send_sent_signal = heartbeat_sent.send if heartbeat_sent.receivers else None
-
     def _send(self, event, retry=True):
-        if self._send_sent_signal is not None:
-            self._send_sent_signal(sender=self)
+        heartbeat_sent.send(sender=self)
         with state._lock:
             active_count = len(active_requests)
         return self.eventer.send(

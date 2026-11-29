@@ -27,7 +27,6 @@ def MockStep(step=None):
 
 def mock_consumer():
     consumer = AsyncMock(name="consumer")
-    consumer.perform_pending_operations = Mock(name="perform_pending_operations")
     consumer.cancel_active_requests = Mock(name="cancel_active_requests")
     return consumer
 

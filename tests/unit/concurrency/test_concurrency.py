@@ -669,16 +669,22 @@ class test_async_task_termination(AioPoolCase):
         assert marks["cancelled"].wait(10)
         assert wait_until(lambda: not pool._async_jobs)
         assert not marks["completed"].is_set()
-        assert self.meta(req.id)["status"] == states.RETRY
+        assert self.meta(req.id)["status"] == states.FAILURE
 
-    def test_cancelling_is_a_retry_not_a_revoke_when_the_pool_reports_first(self):
+    def test_cancelling_is_a_failure_not_a_revoke_when_the_pool_reports_first(self):
         # The pool reports the cancelled coroutine from its loop thread, here
-        # while cancel() is still in the task's on_retry handler.
+        # while cancel() is still publishing its task-failed event.
         reported = threading.Event()
-        marks = self._long_task("aio.cancel_me_slowly", on_retry=lambda *args: reported.wait(10))
+
+        def send(type, **fields):
+            if type == "task-failed":
+                reported.wait(10)
+
+        marks = self._long_task("aio.cancel_me_slowly")
         pool = self.start_pool()
         message = self.TaskMessage("aio.cancel_me_slowly", args=(), kwargs={})
-        req = Request(message, app=self.app, on_ack=Mock(), on_reject=Mock())
+        eventer = Mock(enabled=True, send=Mock(side_effect=send))
+        req = Request(message, app=self.app, on_ack=Mock(), on_reject=Mock(), eventer=eventer)
         req.on_failure = report_when_done(req.on_failure, reported)
         req.execute_using_pool(pool)
         assert marks["started"].wait(10)
@@ -686,8 +692,9 @@ class test_async_task_termination(AioPoolCase):
         with collect_signal(signals.task_revoked) as revoked:
             req.cancel(pool)
 
+        assert reported.is_set()
         assert revoked == []
-        assert self.meta(req.id)["status"] == states.RETRY
+        assert self.meta(req.id)["status"] == states.FAILURE
 
     def test_terminating_announces_the_revoke_once_when_the_pool_reports_first(self):
         # As above, with terminate() still publishing its task-revoked event.
@@ -788,7 +795,7 @@ class test_sync_task_termination(AioPoolCase):
         assert len(revoked) == 1
         assert self.meta(req.id)["status"] == states.REVOKED
 
-    def test_cancelling_a_running_task_is_a_retry(self):
+    def test_cancelling_a_running_task_fails_it(self):
         marks = self._busy_task("sync.cancel_me")
         pool = self.start_pool(sync_workers=1)
         req, reported = self._request("sync.cancel_me")
@@ -801,7 +808,7 @@ class test_sync_task_termination(AioPoolCase):
 
         assert not marks["completed"].is_set()
         assert revoked == []
-        assert self.meta(req.id)["status"] == states.RETRY
+        assert self.meta(req.id)["status"] == states.FAILURE
 
     def test_cancelling_an_acks_late_task_leaves_its_message_for_redelivery(self):
         marks = self._busy_task("sync.redeliver_me", acks_late=True)
@@ -1503,14 +1510,15 @@ class test_process_signals:
         assert stopped[0]["pid"] == os.getpid()
         assert stopped[0]["exitcode"] == 0
 
-    def test_every_loop_worker_of_a_pool_is_signalled(self):
-        pool = TaskPool(10, app=Mock(), loop_workers=2)
+    def test_every_loop_worker_of_a_pool_is_signalled_with_the_worker_hostname(self):
+        app = Mock()
+        pool = TaskPool(10, app=app, loop_workers=2, initargs=(app, "worker@example.com"))
         with collect_signal(signals.worker_process_init) as started:
             with collect_signal(signals.worker_process_shutdown) as stopped:
                 pool.start()
                 try:
-                    assert len(started) == 2
+                    assert [s["sender"] for s in started] == ["worker@example.com"] * 2
                     assert stopped == []
                 finally:
                     pool.stop()
-                assert len(stopped) == 2
+                assert [s["sender"] for s in stopped] == ["worker@example.com"] * 2

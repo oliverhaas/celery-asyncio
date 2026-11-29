@@ -1,4 +1,5 @@
 import asyncio
+import os
 import signal
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from celery.apps.worker import (
     Worker,
     during_soft_shutdown,
     install_worker_int_handler,
+    install_worker_term_hard_handler,
     install_worker_term_handler,
     on_cold_shutdown,
 )
@@ -180,6 +182,18 @@ class test_Pool_bootstep:
         assert w.pool.stopped_on is not threading.current_thread()
 
 
+class test_Worker_setup_defaults(WorkerCase):
+    def test_keeps_what_a_subclass_setup_defaults_sets(self):
+        class CustomWorker(Worker):
+            def setup_defaults(self, **kwargs):
+                super().setup_defaults(**kwargs)
+                self.max_tasks_per_child = 7
+
+        worker = CustomWorker(app=self.app, hostname="worker@example.com", quiet=True)
+
+        assert worker.max_tasks_per_child == 7
+
+
 class test_shutdown_signals(WorkerCase):
     @pytest.fixture(autouse=True)
     def _restore(self):
@@ -213,6 +227,47 @@ class test_shutdown_signals(WorkerCase):
         assert [(a["sig"], a["how"], a["exitcode"]) for a in announced] == [("SIGTERM", "Warm", EX_OK)]
         assert state.should_stop == EX_OK
         assert state.should_terminate is None
+
+    def test_sigterm_stops_the_worker_when_stdout_is_a_closed_pipe(self, monkeypatch):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        install_worker_term_handler(self.create_worker())
+
+        with os.fdopen(write_fd, "w") as stdout:
+            monkeypatch.setattr(sys, "__stdout__", stdout)
+            self.raise_signal("SIGTERM")
+
+        assert state.should_stop == EX_OK
+
+    def test_sigterm_stops_the_worker_when_the_announcement_fails(self):
+        install_worker_term_handler(self.create_worker())
+
+        with patch("celery.apps.worker.safe_say", side_effect=RuntimeError("reentrant call")):
+            with pytest.raises(RuntimeError):
+                self.raise_signal("SIGTERM")
+
+        assert state.should_stop == EX_OK
+
+    async def test_the_cold_shutdown_cancels_on_the_loop_after_the_signal_handler_returns(self):
+        worker = self.create_worker()
+        worker.consumer = Mock(name="consumer")
+        install_worker_term_hard_handler(worker)
+        cold = platforms.signals["SIGQUIT"]
+
+        self.raise_signal("SIGQUIT")
+
+        assert platforms.signals["SIGQUIT"] is not cold
+        worker.consumer.pool.flush.assert_not_called()
+        worker.consumer.cancel_active_requests.assert_not_called()
+        assert state.should_terminate is None
+
+        await asyncio.sleep(0)
+
+        worker.consumer.pool.flush.assert_called_once_with()
+        worker.consumer.cancel_active_requests.assert_called_once_with()
+        assert state.should_terminate == EX_FAILURE
+        await next(task for task in asyncio.all_tasks() if task.get_name() == "celery-pool-stop")
+        worker.consumer.pool.stop.assert_called_once_with()
 
     def test_the_second_sigint_shuts_down_cold(self):
         worker = self.create_worker()
