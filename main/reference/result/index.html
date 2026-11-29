@@ -1230,6 +1230,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#celery.result.EagerResult.revoke" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        revoke
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#celery.result.EagerResult.arevoke" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1958,6 +1969,17 @@
     <span class="md-ellipsis">
       
         aforget
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#celery.result.EagerResult.revoke" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        revoke
       
     </span>
   </a>
@@ -2940,6 +2962,27 @@ instance for a task that produced no result, where :meth:<code>get</code> return
 remove. Without this override :meth:<code>AsyncResult.aforget</code> would try to
 clear the read-only <code>_cache</code> property and talk to a backend that is
 not there.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="celery.result.EagerResult.revoke" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">revoke</span>
+
+
+<a href="#celery.result.EagerResult.revoke" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">revoke</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Mark the result as revoked, replacing the value with a :exc:<code>~celery.exceptions.TaskRevokedError</code>.</p>
+<p>This is what a backend stores for a task revoked on a worker, so :meth:<code>get</code> raises it.</p>
 
 
     </div>

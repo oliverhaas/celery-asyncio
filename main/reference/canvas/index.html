@@ -2874,6 +2874,22 @@ the group.</p>
     </div>
 
 </div><h2 id="chord">chord<a class="headerlink" href="#chord" title="Permanent link">&para;</a></h2>
+<p><code>chord.apply_async()</code> accepts <code>link</code> and <code>link_error</code>, and the chord's own
+<code>link</code> and <code>link_error</code> options set with <code>.set()</code> work the same way. Both go to
+the body only, as with <code>chord.link()</code> and <code>chord.link_error()</code>:</p>
+<ul>
+<li><code>link</code> is linked to the body the same way <code>chord.link()</code> links it. With a
+  group body it goes on the first task of the group.</li>
+<li><code>link_error</code> is added to the body's options or, when the body is a group, to
+  each of its tasks, so the tasks keep their own errbacks. If the group has
+  its own <code>link_error</code>, which replaces those of its tasks when it runs, it is
+  added there instead.</li>
+<li><code>task_allow_error_cb_on_chord_header</code> does not apply to the option form: an
+  errback passed as <code>link_error</code> is not added to the header tasks.</li>
+</ul>
+<p>When a header task fails and the body is a group, each task of the group calls
+its own errbacks and those of the group, each errback once. A chord in the
+group calls those of its body, and a chain those linked to the chain itself.</p>
 
 
 <div class="doc doc-object doc-class">
@@ -3122,8 +3138,9 @@ delegates to :meth:<code>arun</code> for async chord execution.</p>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">max_retries</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">task_id</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">kwargs</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="o">**</span><span class="n">options</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">header_delay</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="o">**</span><span class="n">options</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -3138,10 +3155,12 @@ executed immediately.</p>
     partial_args (tuple): Arguments to pass to the header.
     app (Celery): The Celery app instance.
     interval (float): The interval between retries.
-    countdown (int): The countdown between retries.
+    countdown (int): The countdown between chord_unlock retries.
     max_retries (int): The maximum number of retries.
     task_id (str): The task id to use for the body.
     kwargs (dict): Keyword arguments to pass to the header.
+    header_delay (dict): <code>countdown</code>/<code>eta</code> from apply_async, applied
+        to the header rather than to the chord_unlock retries.
     options (dict): Options to pass to the header.</p>
 <p>Returns:
     AsyncResult: The result of the body (with the result of the header in the parent of the body).</p>
@@ -3173,8 +3192,9 @@ executed immediately.</p>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">max_retries</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">task_id</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">kwargs</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="o">**</span><span class="n">options</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="p">)</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">header_delay</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="o">**</span><span class="n">options</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="p">)</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">

@@ -1634,6 +1634,8 @@ on Sunday and are also in the <code>month_of_year</code> attribute will have
 execution events.  Or, <code>day_of_week</code> is 1 and <code>day_of_month</code>
 is '1-7,15-21' means every first and third Monday of every month
 present in <code>month_of_year</code>.</p>
+<p>:exc:<code>ValueError</code> is raised if none of the days in <code>day_of_month</code>
+occur in any month in <code>month_of_year</code> (e.g., the 30th of February).</p>
 
 
 
@@ -1760,6 +1762,14 @@ the crontab, but didn't, from running again unexpectedly.</p>
 
 
         <p>Schedule for periodic task.</p>
+<p>The interval is elapsed time, so a DST change does not stretch or
+shorten it: <code>timedelta(days=1)</code> is 24 hours, and a task last run at
+noon is due at 13:00 the next day across spring-forward. Use
+:class:<code>crontab</code> to run at the same local time every day.</p>
+<p>With <code>relative=True</code>, an interval of a day or more advances by local
+calendar days and is due at the next midnight, even on a day of 23 or
+25 hours. After a late run, the next check aligns to the next rounded
+boundary rather than to the time of the run.</p>
 <p>Arguments:
     run_every (float, ~datetime.timedelta): Time interval.
     relative (bool):  If set to True the run time will be rounded to the
@@ -1915,6 +1925,11 @@ periodic task entry to schedule based on certain solar events.</p>
     - ``dusk_civil``
     - ``dusk_nautical``
     - ``dusk_astronomical``
+
+On a day when the event does not happen, such as sunrise during the
+polar night or astronomical dawn near the summer solstice at high
+latitudes, the task next runs on the first day it does. The search
+stops after :attr:`max_search_days`, and beat checks again then.
 </code></pre></div>
 <p>Arguments:
     event (str): Solar event that triggers this task.

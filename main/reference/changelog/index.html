@@ -1239,6 +1239,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#transports-and-connections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Transports and connections
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#events" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1766,6 +1777,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#transports-and-connections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Transports and connections
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#events" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2168,10 +2190,10 @@
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
 <h2 id="unreleased">Unreleased<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
-<p>A sweep of upstream Celery's main branch for fixes that still apply here. The
-two packages parted ways, but the parts that came from the same place drifted
-the same way, and each entry that came out of the sweep names the upstream
-commit it came from.</p>
+<p>Sweeps of the main branches of upstream Celery and Kombu for fixes that still
+apply here. The packages parted ways, but the parts that came from the same
+place drifted the same way, and each entry that came out of a sweep names the
+upstream commit it came from.</p>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>result_compression</code> compresses the stored result. Celery registered and
@@ -2202,13 +2224,33 @@ commit it came from.</p>
   #10491 does for Celery's <code>threads</code> pool. <code>revoke(terminate=True)</code>, a cold
   shutdown and, with <code>worker_cancel_long_running_tasks_on_connection_loss</code>, a
   lost broker connection raise an exception in the task's thread, and the task
-  ends as an async one does: stored as <code>REVOKED</code> or <code>RETRY</code>, or left
+  ends as an async one does: stored as <code>REVOKED</code>, or as <code>FAILURE</code> with
+  <code>WorkerLostError</code> when a shutdown or a lost connection stopped it, or left
   unacknowledged for the broker to redeliver if it is <code>acks_late</code>. The
   exception is only raised while the task body runs. Python code stops
   immediately, while a call blocked in C code, such as a socket read, sees it
   when it returns. A warm shutdown still lets sync tasks finish. The hard time
   limit stops a sync task the same way, so its thread now counts as stuck,
   which restarts the worker, only if it is still running 2 seconds later</li>
+<li><code>result_failure_expires</code> keeps a result in the <code>FAILURE</code> state for its own
+  time instead of <code>result_expires</code>, for example to keep failures around longer
+  for debugging. It defaults to <code>result_expires</code>, and 0 means never. Only the
+  Valkey/Redis backend reads it, in its sync and async stores; another backend
+  warns when it is built with the setting and expires failures like any other
+  result (upstream 74dddaa92)</li>
+<li><code>result_chord_expires</code> sets how long the Valkey/Redis backend keeps a chord's
+  bookkeeping after the chord starts or one of its header tasks finishes. Those
+  keys expired with <code>result_expires</code>, so a short <code>result_expires</code> and a header
+  task that ran longer lost them mid-chord, and the body never ran and nothing
+  reported an error. It defaults to <code>result_expires</code>, and 0 means never. The
+  group key keeps at least <code>result_expires</code>, as it can also hold a
+  <code>GroupResult</code> saved with <code>save()</code> (upstream 77529b9c4)</li>
+<li>A task that raised <code>Ignore</code> sent no event, so a monitor such as Flower or
+  <code>events.State</code> showed it as started for good. The worker now sends
+  <code>task-ignored</code>, which <code>events.State</code> records as <code>IGNORED</code>. <code>Task.replace</code>
+  raises the new <code>Replaced</code>, a subclass of <code>Ignore</code>, and sends no such event,
+  because the replacement keeps the task's id and sends the last one (upstream
+  bffee14b2)</li>
 </ul>
 <h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
 <h4 id="worker">Worker<a class="headerlink" href="#worker" title="Permanent link">&para;</a></h4>
@@ -2326,8 +2368,8 @@ commit it came from.</p>
   broker was about to redeliver them. A warm shutdown now cancels the async
   tasks still running as a cold shutdown does: an <code>acks_late</code> task is left
   unacknowledged for the broker to redeliver, and any other task is stored as
-  <code>RETRY</code>. A cancellation that fails to store its <code>RETRY</code> no longer keeps the
-  tasks after it from being cancelled</li>
+  <code>FAILURE</code> with <code>WorkerLostError</code>. A cancellation that fails to store its
+  outcome no longer keeps the tasks after it from being cancelled</li>
 <li><code>revoke(terminate=True)</code> cancelled a task even when its body had already
   returned or raised and the task was storing its outcome or sending its
   callbacks. Depending on the moment, the task was stored as <code>REVOKED</code> instead
@@ -2391,6 +2433,95 @@ commit it came from.</p>
 <li>An async task that ran another one eagerly with <code>aapply()</code> counted as past its
   body when the eager call returned, so <code>revoke(terminate=True)</code> and a shutdown
   left it running and logged that it could no longer be stopped</li>
+<li>The worker compared a task's expiry time with the current time on the wall
+  clock of the app's timezone, which cannot tell the two passes of the hour
+  repeated at the fall-back change apart. A task that had expired could run,
+  and one that had not could be dropped as expired. The comparison is now in
+  UTC (upstream 2fa4aa287)</li>
+<li>A task that a shutdown or a lost broker connection cancelled after the worker
+  had acknowledged it, which is any running task without <code>acks_late</code>, was
+  stored as <code>RETRY</code>. The broker does not redeliver an acknowledged message, so
+  nothing ran the task again, and <code>AsyncResult.get()</code> and a chord waiting on it
+  waited forever. Such a task is now stored as <code>FAILURE</code> with <code>WorkerLostError</code>,
+  the rest of its chain, its chord and its errbacks see the failure, and the
+  <code>task_failure</code> signal and the <code>task-failed</code> event are sent. A task cancelled
+  before it was acknowledged is still stored as <code>RETRY</code> (upstream 992e9b5d7)</li>
+<li>A cold shutdown (<code>SIGQUIT</code> or a second <code>SIGINT</code>), or one more such signal
+  while it waited, could hang the worker for good. The signal handler flushed
+  the pool and cancelled the running tasks itself, and it runs on the event
+  loop's thread between two bytecodes: when that thread held the pool's lock at
+  that moment, the handler waited on the lock forever. The handler now hands
+  that work to the event loop and returns (upstream 629d784be)</li>
+<li>A <code>SIGTERM</code> or <code>SIGINT</code> did not stop the worker when announcing the shutdown
+  failed, for example on a stdout that is a closed pipe: the handler raised
+  before it set the shutdown flag. The flag is now set however the announcement
+  ends, and a failed write to stdout is ignored (upstream 769b5e8f7)</li>
+<li>A <code>Worker</code> subclass that set attributes in its own <code>setup_defaults</code> lost them,
+  because <code>on_after_init</code> ran the base <code>setup_defaults</code> a second time with the
+  same arguments. It now runs once (upstream 8a2f38723)</li>
+<li>A rate-limited task type armed a new timer for every task that found no token
+  in its bucket, and each timer re-armed itself while the bucket held tasks. On
+  a busy queue the timers grew with the tasks received, and so did the CPU time
+  the worker spent on each task. Each bucket now has one timer at most
+  (upstream de2850960)</li>
+<li>A message for a task the worker did not know was stored as <code>FAILURE</code> without
+  its chain, chord or errbacks, so the rest of the chain stayed <code>PENDING</code>, the
+  chord never completed and the errbacks never ran. A message without an id
+  raised in the consumer, and a backend error while storing the failure was
+  not caught. The failure now reaches the chain, the chord and the errbacks, a
+  message without an id is dropped as an unknown message, and a failure that
+  cannot be stored is logged; the message is rejected in every case (upstream
+  fddb3f83a)</li>
+<li>A task revoked by stamped header ran anyway when the first of its stamps
+  named in the revoke did not match and a later one did, and a stamped header
+  that the task listed without a value raised <code>KeyError</code>. On the worker running
+  the task, such a header made the <code>revoke_by_stamped_headers</code> command fail with
+  <code>TypeError</code> part way. Every named stamp is now checked, and one without a
+  value is skipped (upstream 54f5a21d2)</li>
+<li>A <code>revoke</code> stored <code>REVOKED</code> for a task that another worker was running, or
+  that had set a custom state such as <code>PROGRESS</code>. A revoke without <code>terminate</code>
+  does not stop the task, so it then stored its real result, and a caller that
+  read the state in between saw <code>REVOKED</code>, and <code>get()</code> raised
+  <code>TaskRevokedError</code>, for a task that went on to succeed. A revoke now stores
+  <code>REVOKED</code> only for a task that has not started (upstream bff6c2f53)</li>
+<li>A lost broker connection logged its full traceback at warning level, so
+  application log handlers such as Sentry reported every reconnect as an error.
+  The warning now names the error, and the traceback is logged at debug level
+  (upstream 2e22ce074)</li>
+<li>A task whose ETA could not be converted, such as a date past what the
+  platform supports, was rejected and stayed <code>PENDING</code>, so a caller waiting on
+  it waited forever. It is now stored as <code>FAILURE</code> with the conversion error
+  before its message is rejected (upstream 3ce29f9ed)</li>
+<li><code>worker_process_init</code> and <code>worker_process_shutdown</code> were sent with <code>None</code> as
+  the sender, so a receiver could not tell which worker a loop worker belonged
+  to or connect for one worker only. The worker's hostname is now the sender,
+  as for <code>celeryd_init</code> (upstream 756e79f13)</li>
+<li>A <code>heartbeat_sent</code> receiver connected after the worker started never got the
+  signal: the worker checked once, at startup, whether the signal had any
+  receivers. The signal is now sent with every heartbeat</li>
+<li>An <code>acks_late</code> task with <code>task_track_started</code> whose <code>STARTED</code> store failed
+  because the result backend was unreachable was recorded as a failure and
+  acknowledged, so it was lost without running. The worker's stores of a
+  task's state, <code>STARTED</code>, the result and the failure, now retry errors that
+  are safe to retry for up to 20 seconds, and stop a second before the task's
+  time limit. An <code>acks_late</code> task that still cannot store <code>STARTED</code> is
+  requeued with a warning. Stores that the task body makes itself, such as
+  <code>update_state()</code>, still fail at once (upstream 5aaeb86ba)</li>
+<li>A task that raised <code>SystemExit</code>, <code>KeyboardInterrupt</code>, <code>WorkerShutdown</code> or
+  <code>WorkerTerminate</code> after its success was stored, from <code>on_success</code>,
+  <code>after_return</code>, a <code>task_success</code> or <code>task_postrun</code> receiver or the backend's
+  process cleanup, was reported as a <code>WorkerLostError</code> failure. Its errbacks
+  ran, its chord part was counted again, and with <code>task_reject_on_worker_lost</code>
+  it was requeued and ran twice. It is now reported as succeeded, with a
+  warning, and a shutdown it asked for still happens (upstream e3cc7cc53)</li>
+<li>A link, the next step of a chain or a chord body whose retry policy set no
+  limit on retries was published forever while the broker refused it, holding
+  the worker. The worker now gives such a publish three retries, or the
+  <code>max_retries</code> of <code>task_publish_retry_policy</code> when that sets a limit, and
+  warns once. A publish the broker still refuses fails the task through its
+  own failure handling, with <code>on_failure</code>, <code>after_return</code> and the errbacks,
+  where it was reported as an internal error. Publishes from the task body
+  keep their retry policy (upstream 9378c31ed)</li>
 </ul>
 <h4 id="beat-and-schedules">Beat and schedules<a class="headerlink" href="#beat-and-schedules" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2412,6 +2543,42 @@ commit it came from.</p>
   <code>PersistentScheduler</code> round-trips the schedule on every sync, so from the
   first sync after startup the crontab read the time from <code>app.now</code> instead.
   Unpickling now keeps those arguments (upstream 1c7a47132)</li>
+<li>An interval schedule counted its interval on the wall clock, so at the
+  fall-back change of daylight saving time a schedule of 10 seconds, or of
+  any interval under an hour, paused for an hour, and <code>timedelta(days=1)</code> ran
+  after 23 or 25 real hours. Intervals are now elapsed time: a task last run
+  at noon with <code>timedelta(days=1)</code> is due at 13:00 the next day across
+  spring-forward and at 11:00 across fall-back. Use <code>crontab</code> to run at the
+  same local time every day (upstream c523c009b)</li>
+<li>A relative schedule lost track of which occurrence of a repeated hour it last
+  ran in, so an hourly relative task last run at 02:15 in the first pass of the
+  hour skipped the next run and was due at 03:00 in the second pass. A relative
+  interval of a day or more now advances by local calendar days and is due at
+  the next midnight, even on a day of 23 or 25 hours. A relative task that ran
+  late, for example after a beat restart, was next checked a full interval
+  after the late run; it is now checked at the next rounded boundary
+  (upstream f8d52588e)</li>
+<li>A solar schedule took the remaining time on the local wall clock, so on the
+  day of a daylight saving time change a sunrise task ran an hour late, or ran
+  on every tick of beat when the remaining time came out negative. The
+  remaining time is now elapsed time (upstream 451381d52)</li>
+<li><code>celery beat</code> exited when a solar event did not happen on a day, which is
+  every summer for astronomical dawn and dusk at latitudes around 49 to 60
+  degrees (London, Berlin, Stockholm) and every polar night for sunrise and
+  sunset. The schedule now runs on the first day the event happens, and checks
+  again after a year if the event never happens (upstream c13d6219a)</li>
+<li><code>celery beat</code> exited when the <code>is_due()</code> of one entry raised, for example in
+  a custom schedule class that reads from a database that is down. It now logs
+  the error with its traceback, tries that entry again after <code>max_interval</code>,
+  and keeps running the other entries (upstream c13d6219a)</li>
+<li>A crontab for a date that never occurs, such as <code>day_of_month=30</code> with
+  <code>month_of_year=2</code>, was accepted and then made <code>celery beat</code> exit when it
+  calculated the next run. The crontab now raises <code>ValueError</code> when it is
+  created. A beat schedule database that still holds such an entry is reset
+  with a warning, and its entries are recreated from <code>beat_schedule</code>, losing
+  their last run times (upstream c13d6219a)</li>
+<li><code>PersistentScheduler.close()</code> left the schedule database open when saving
+  the schedule raised. It now closes the database in any case</li>
 </ul>
 <h4 id="chords">Chords<a class="headerlink" href="#chords" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2429,6 +2596,80 @@ commit it came from.</p>
   <code>TaskRevokedError</code> instead of the header's exception. The failures are now
   stored before the revoke goes out, and the worker's <code>REVOKED</code> write gives way
   to them (upstream 135b83c71)</li>
+<li>On Valkey/Redis, two copies of a chord's last header task that returned at
+  the same time, for example after a redelivery, both saw the chord complete
+  and both dispatched the body. The first one now claims the dispatch with an
+  expiring <code>SET NX</code> key and renews the claim before it publishes the body. Once
+  the chord is done, the chord's keys are deleted and a "done" marker is left
+  for a while, but only by the worker that still holds the claim, so a copy that
+  returns later does nothing. Applying a frozen chord again clears the marker
+  (upstream 89ce90041)</li>
+<li>On Valkey/Redis, a chord whose header held the same task id twice, such as one
+  frozen signature at two positions, never ran its body: the header task was
+  counted once, so the count never reached the chord size. A header task is now
+  counted once for each position in the header. A chord that failed also kept
+  its size, so a copy of a header task that the broker delivered again failed
+  the chord a second time and its errbacks ran twice. A failed chord now drops
+  its size, so such a copy does nothing, and keeps the header results it saved
+  (upstream 4543e46ec)</li>
+<li>With the in-memory cache backend, a header task that the broker delivered
+  again was counted twice, so the body could run before every header task had
+  returned, and a copy that returned after the chord completed could run it
+  again. The count is now only a hint: the body runs once every header result
+  is stored, and only once. A header task that returned without a stored
+  result, or a chord whose group expired, now fails the chord once instead of
+  each time a header task returns (upstream 2a2c2c891)</li>
+<li>On the filesystem backend, a <code>chord_unlock</code> task that the broker delivered
+  again after it had dispatched the body dispatched the body a second time. The
+  first run now claims the chord in the result directory. A copy that finds the
+  chord dispatched does nothing, and one that finds a claim younger than 60
+  seconds polls again; an older claim counts as lost with its worker and is
+  taken over (upstream 9cb646b32)</li>
+<li>When the broker refused the publish of a <code>chord_unlock</code> retry, or its retries
+  ran out, nothing polled the chord again and its body stayed <code>PENDING</code>
+  forever. The chord now fails with a <code>ChordError</code> that names the cause, and
+  the error is raised again (upstream 316838203)</li>
+<li>An errback given to a chord body as a single signature rather than a list
+  never ran when the chord failed: the signature was iterated as if it were a
+  list of errbacks. It now runs (upstream a94212e38)</li>
+<li>An old-style errback whose signature held arguments, such as
+  <code>on_error.s("tag")</code> for <code>def on_error(tag, task_id)</code>, was taken for a
+  new-style one because its arity was counted without those arguments. It was
+  called with the request, the exception and the traceback, raised <code>TypeError</code>
+  and never ran. The arguments the signature holds now count, so it gets the
+  task id (upstream 90d86db45)</li>
+<li><code>apply_async(countdown=...)</code> on a chord sent the header tasks at once and only
+  changed the interval at which <code>chord_unlock</code> retries. A countdown set with
+  <code>.set()</code> did delay the header, but changed that interval too. A <code>countdown</code> or
+  <code>eta</code> given either way now delays the header tasks only (upstream 550861801)</li>
+<li>In a chain of chords, a header that failed failed its own chord's body but
+  left the chords after it <code>PENDING</code>, so <code>get()</code> on the chain waited forever.
+  The failure now reaches the rest of the chain, also when the failed chord's
+  body is a group or a chord, and an errback that raises passes its own
+  exception on (upstream bc584a2a5, 30535856f)</li>
+<li>A chain of tasks and groups, where each group becomes a chord, sent messages
+  that grew about five times with every group, because each header task carried
+  the rest of the chain in its <code>chord</code> option: 9 MB for the first message of a
+  chain with six groups. A chord whose body is such a chain grew the same way,
+  690 KB for five groups. A chord now carries only the first task of its body,
+  and that task carries the rest of the chain once (upstream 508c11292,
+  6cb6ff929, e870e8078)</li>
+<li>Sending one chord twice gave its header tasks the same ids both times,
+  because freezing wrote the ids into the caller's signatures. Each send now
+  gets new ids (upstream e870e8078)</li>
+<li><code>chord.apply_async(link=...)</code> raised <code>TypeError: Cannot add link to group</code>,
+  and <code>link_error=</code> raised a <code>TypeError</code> as well. A chain that ended in a chord
+  and had a callback linked with <code>link()</code> failed on the worker at the chord
+  step, so the header was never sent and the callback never ran. Both options
+  now go to the body, as <code>chord.link()</code> and <code>chord.link_error()</code> do (upstream
+  50470192b)</li>
+<li>When a header task failed and the body was a group, only the errbacks linked
+  to the group ran, not those linked to the group's tasks. Each task now calls
+  its own errbacks and the group's, each errback once (upstream 50470192b)</li>
+<li>Options set on a group with <code>.set()</code>, such as <code>countdown</code> or <code>queue</code>, were
+  dropped when the group became a chord header, through <code>chord(group, body)</code> or
+  <code>group | task</code>, so the header tasks ran at once on the default queue. The
+  header tasks now get them, as from <code>group.apply_async()</code> (upstream 11d5d873f)</li>
 </ul>
 <h4 id="canvas">Canvas<a class="headerlink" href="#canvas" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2461,6 +2702,49 @@ commit it came from.</p>
   them, and an empty chain in a group or a chord header raised <code>IndexError</code>.
   The arguments now reach the first task, and a group leaves an empty chain out
   (upstream ff6e7b972)</li>
+<li>The repr of a chain or a group shortened the names of tasks from other
+  modules and changed argument values. With <code>app.tasks.add</code> first,
+  <code>webapp.tasks.mul</code> showed as <code>webmul</code> and <code>my-app.tasks.b</code> as <code>my-b</code>, and
+  with a first task name that has no module, such as <code>add</code>, every later dot
+  was removed, so <code>proj.tasks.mul(2.5)</code> showed as <code>projtasksmul(25)</code>. Only a
+  whole module prefix at the start of a name is removed now, and nothing when
+  the first task name has no module (upstream 0120a9ec1)</li>
+<li><code>add.s(3, 4) | group() | mul.s(2)</code> returned <code>[]</code> instead of 14, eagerly and
+  on a worker, because the empty group became a chord header with <code>mul</code> as the
+  body. Piping a task into an empty group now leaves the task as it was
+  (upstream 3546e947c)</li>
+<li>In eager mode, a callback given to a chain with <code>apply_async(link=...)</code> or
+  <code>.set(link=...)</code> ran once for every task of the chain, and when the chain
+  ended in a chord it got a header task's result. It now runs once, with the
+  chain's result (upstream 83f1c5cb2)</li>
+<li>A chain with a group followed by a task, sent with a <code>task_id</code>, returned a
+  result whose <code>as_tuple()</code> held the same results more than once, and freezing
+  a chord whose body was such a chain raised <code>RuntimeError: Recursive result
+  parents</code>. Each result now appears once (upstream 155a8f720)</li>
+<li>Outside the main thread, <code>chain(chord(...), add.s(1)).apply_async()</code> raised
+  <code>NotImplementedError: Starting chords requires a result backend</code>, and so did a
+  chord whose header and body were chains. Only the first task was asked for
+  its app, and a nested chain or chord has none of its own, so the thread's
+  default app was used. The app is now found through nested canvases. A chain,
+  chord or group whose first task was a plain dict raised <code>AttributeError</code> for
+  its app, and now gets the default app (upstream 63db2f7e2, 775652a6e)</li>
+<li><code>task.map()</code> and <code>task.starmap()</code> sent with <code>apply_async()</code> dropped their own
+  options: the <code>task_id</code> from <code>freeze()</code>, and <code>queue</code>, <code>countdown</code> or <code>link</code>
+  set on the signature, so the frozen result never got the outcome. Those
+  options are now sent, and options passed to <code>apply_async()</code> still win
+  (upstream c27f751da)</li>
+<li><code>chain(group(), chain())</code> raised <code>IndexError</code> on <code>freeze()</code>, and
+  <code>apply_async()</code> returned <code>None</code>. Both now return an empty group result
+  (upstream 0dc4cff6e)</li>
+<li>An empty chain with a <code>link</code> or <code>link_error</code> raised <code>IndexError</code> when piped
+  into or after another signature. It now adds nothing, like an empty chain
+  without callbacks (upstream ebfd0de41)</li>
+<li>A signature kept the caller's <code>kwargs</code> dict, so changing that dict afterwards
+  changed the signature's keyword arguments, and the other way round. The
+  signature now copies the dict (upstream a239c1637)</li>
+<li>A task with a link callback that replaced itself with a chain ran the
+  callback twice: the callback stayed on the chain and was copied to the
+  chain's last task too. It is now moved to the last task (upstream e301e8185)</li>
 </ul>
 <h4 id="app-and-configuration">App and configuration<a class="headerlink" href="#app-and-configuration" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2540,6 +2824,36 @@ commit it came from.</p>
   <code>add_defaults</code>, <code>add_periodic_task</code>, <code>config_from_cmdline</code> and pickling the
   app raised <code>AttributeError</code>. The settings are now only replaced once the new
   source has loaded (upstream 1a3ea2eb8)</li>
+<li>A <code>task_annotations</code> object whose <code>annotate()</code> method raised an
+  <code>AttributeError</code> of its own was skipped without a word, so its annotations
+  never applied. The error now propagates; only an object without the method
+  is skipped (upstream 9258b0bb0)</li>
+<li>A command-line override of a setting that does not exist, such as
+  <code>broker.port=5672</code>, raised a bare <code>KeyError: 'port'</code>. It now raises a
+  <code>ValueError</code> that names the setting and says how to set an unknown one with an
+  explicit type</li>
+<li>A command installed through the <code>celery.commands</code> entry point, such as
+  Flower, failed with <code>TypeError: ... got an unexpected keyword argument</code> when
+  the app declared a preload option, and so did the built-in <code>celery call</code>,
+  <code>celery result</code> and <code>celery list</code>. A command now only receives the preload
+  options it has a parameter for, and all of them reach the
+  <code>user_preload_options</code> signal (upstream be75e2cf1)</li>
+<li>A command-line setting with a type cast, such as
+  <code>worker.prefetch_multiplier=(int)abc</code>, failed with an error that did not name
+  the setting. The error now starts with the setting name, as it does without a
+  cast (upstream f8dee9dab)</li>
+<li>With two Django-enabled Celery apps in one process, the Django fixup of each
+  app also handled the <code>import_modules</code> and <code>worker_init</code> signals of the other,
+  so the Django checks ran twice and a worker installed the worker fixup twice.
+  Each fixup now handles only its own app (upstream e29d3294e)</li>
+<li>A router that returned the same dict on every call, such as a lookup in a
+  settings mapping, had that dict changed in place when a task was sent. The
+  next task routed through it got the earlier task's priority, expiration and
+  other options, and on a broker that honours the expiration such tasks
+  expired without a word. The route is now copied first (upstream 53ec273ff)</li>
+<li><code>@shared_task</code> applied twice to the same function made the app fail at
+  finalize with a confusing <code>NotRegistered</code> error. It now raises a <code>TypeError</code>
+  that says to remove the extra decorator (upstream 121eb7917)</li>
 </ul>
 <h4 id="tasks">Tasks<a class="headerlink" href="#tasks" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2566,6 +2880,46 @@ commit it came from.</p>
   channel declared binds it again and delivers. On Redis a send is back to a
   single round trip, and <code>delay()</code> and <code>adelay()</code> take about a quarter and a
   third less time</li>
+<li>The <code>task_prerun</code>, <code>task_postrun</code>, <code>task_success</code>, <code>before_task_publish</code> and
+  <code>after_task_publish</code> signals could stop reaching their receivers for good.
+  The worker's tracer and the task publisher hold on to the signal's list of
+  receivers and skip the send while it is empty, and the signal replaced that
+  list with a new one whenever it removed a garbage-collected weak receiver.
+  After a receiver was disconnected and a weak one collected, receivers
+  connected later went into the new list and the signal was never sent. The
+  list is now cleaned up in place (upstream 36596d094)</li>
+<li><code>countdown</code> and a number of seconds in <code>expires</code> were counted on the wall
+  clock, so <code>apply_async(countdown=86400)</code> across a daylight saving time
+  change ran the task after 23 or 25 real hours, and the task expired an hour
+  early or late. <code>send_task</code> with an aware <code>expires</code> datetime in the app's
+  timezone set the AMQP message TTL an hour off the same way. The seconds are
+  now elapsed time, also across a DST change (upstream c523c009b, 357e629eb)</li>
+<li>An exception raised by <code>on_success</code> or <code>after_return</code> after the task's
+  <code>SUCCESS</code> was stored failed the task: its errbacks ran, <code>on_failure</code> and
+  <code>task_failure</code> saw an error, and <code>task_success</code> and <code>after_return</code> were
+  skipped. The worker now logs the exception and finishes the success path.
+  An eager call still raises it (upstream 380b4a930)</li>
+<li>A task declared with <code>ignore_result=True</code> stored its results when it was sent
+  with <code>app.send_task()</code>, because the message carried an explicit
+  <code>ignore_result=False</code>. A caller's <code>ignore_result=False</code> was lost on a retry,
+  so the final result was never stored and <code>get()</code> waited forever. <code>apply()</code>
+  and <code>aapply()</code> with <code>task_store_eager_result</code> stored the result of such a
+  task. All three now follow the caller's choice, and the task's own setting
+  when the caller makes none (upstream 26251bdf0, 680b9a632, 719ca8f30)</li>
+<li><code>self.retry(args=...)</code> in a task called with keyword arguments, or
+  <code>self.retry(kwargs=...)</code> in one called with positional arguments, failed with
+  <code>TypeError: multiple values for argument</code>. The retry now drops the inherited
+  values that the new ones replace (upstream fc8019a81)</li>
+<li>Keys in a message's <code>stamps</code> header that were not listed in its
+  <code>stamped_headers</code> could override <code>retries</code> or <code>task_id</code> on a retry, and the
+  <code>status</code> of an extended result. Only declared stamps are copied now
+  (upstream ef37e616e)</li>
+<li>With <code>task_protocol=1</code>, a string <code>eta</code> or <code>expires</code>, such as the one any
+  retry of a task with an expiry passes on, raised <code>AttributeError</code> and the
+  retry was rejected. Strings are now sent as they are (upstream f3f6e793e)</li>
+<li>A <code>pydantic_dump_kwargs</code> dict passed to the task decorator was changed in
+  place, so a dict that the caller shared with other code got <code>mode="json"</code>
+  added. The task now works on a copy</li>
 </ul>
 <h4 id="results">Results<a class="headerlink" href="#results" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2621,6 +2975,89 @@ commit it came from.</p>
   running, so revoking a task that had already finished logged a "Dropped
   duplicate result write" error on Valkey and Redis once per worker. The
   stored outcome still stands, and such a write is now logged at debug level</li>
+<li><code>wait_for</code> and <code>get_many</code>, and the async <code>aget_many</code> of the Valkey/Redis
+  backend, counted only their sleeps against the timeout, so a slow backend or
+  a slow <code>on_interval</code> kept them waiting well past it. The time spent in the
+  backend request and in <code>on_interval</code> now counts too (upstream 07ec498c4)</li>
+<li><code>get_many</code> and <code>aget_many</code> with <code>max_iterations</code> slept one more interval
+  after the last poll before they returned. They now return right after it
+  (upstream c7d74ffc7)</li>
+<li>A <code>then()</code> callback on a <code>ResultSet</code> ran again each time the set became ready
+  once more after <code>add()</code>, and one registered after a pending result was added
+  to a ready set ran at once instead of waiting for it. A callback now runs
+  once, and one registered after <code>add()</code> waits for the added result (upstream
+  1e90daa77)</li>
+<li><code>EagerResult.get()</code> after <code>revoke()</code> or <code>arevoke()</code> raised the task's return
+  value as an exception, and <code>.result</code> kept the value. The result is now a
+  <code>TaskRevokedError</code>, which <code>get()</code> raises, as for a task revoked on a worker
+  (upstream 2d6c4785f)</li>
+<li>An <code>EagerResult</code> lost its <code>name</code> when copied or pickled (upstream a8c07d6ee)</li>
+<li>After a first <code>import redis</code> was interrupted, the Sentinel result backend
+  refused to start with "You need to install a Valkey/Redis client library with
+  sentinel support", and over TLS it used a connection class that does not ask
+  Sentinel for the master. Both reached <code>redis.sentinel</code> through the parent
+  package, which the retried import rebuilds without it. They now import from
+  the submodule (upstream kombu 9799a6d6)</li>
+</ul>
+<h4 id="transports-and-connections">Transports and connections<a class="headerlink" href="#transports-and-connections" title="Permanent link">&para;</a></h4>
+<ul>
+<li>A task sent while the broker could not be reached failed at once with the
+  connection error, whatever its retry policy said: the connection, the channel
+  and the queue declarations were set up before the retried publish began. A
+  redial that failed during the retries also ended them with its error, however
+  many were left. All of it now happens inside the retried publish, so
+  <code>retry_policy</code> covers the first connection too and a failed redial counts as
+  one more retry. A declaration the broker refuses, such as a queue declared
+  again with other arguments, now goes through the retries as well before it
+  raises (upstream ae0c086d)</li>
+<li>On AMQP a publish the broker nacked raised <code>aiormq.exceptions.DeliveryError</code>
+  at once, even with <code>retry=True</code>, because the transport did not count it as a
+  connection error. It is retried now, as upstream retries py-amqp's
+  <code>MessageNacked</code> (upstream 9378c31ed)</li>
+<li>A broadcast control command that waits for a set number of replies, such as
+  <code>inspect(destination=[...]).ping()</code>, could return no replies at all: a late
+  reply to an earlier command that had timed out used up one of the slots, and
+  the reply the call waited for was left unread. Only replies to the call's own
+  ticket count toward the limit now (upstream 1acad929)</li>
+<li>A <code>TokenBucket</code> that sat full for a while admitted more than its capacity once
+  drained, because the time it spent full was counted as refill time. A
+  rate-limited task type therefore ran tasks back to back after an idle spell.
+  The bucket's timestamp now moves on while it is full (upstream 6170fb81)</li>
+<li><code>retry_over_time</code>, which the connection and publish retries use, could wait
+  longer than <code>interval_max</code> between two attempts: the intervals ran up to
+  <code>interval_max</code> plus <code>interval_start</code>, and a time an errback returned was not
+  capped. No wait is longer than <code>interval_max</code> now (upstream a16dd843)</li>
+<li>On the filesystem transport an exchange name went into the path of its control
+  file unchecked, so a name such as <code>../escaped</code> wrote outside <code>control_folder</code>.
+  An exchange name may now only use ASCII letters, digits, <code>.</code>, <code>-</code> and <code>_</code>; any
+  other name raises <code>ChannelError</code>, and a file in <code>control_folder</code> that no
+  exchange can own is skipped (upstream b43c9c8c)</li>
+<li>On the memory and filesystem transports a topic binding read regex
+  metacharacters in its pattern as regex, so <code>a|b</code> matched the routing key <code>b</code>
+  and <code>a+b</code> matched <code>ab</code>. They match literally now, as on Valkey and Redis</li>
+<li>On Valkey and Redis a worker whose node became a replica, after a failover
+  that kept the old primary running, exited: the node answered every write with
+  <code>READONLY</code> and ended a blocked read with <code>UNBLOCKED</code>, and both were channel
+  errors, which the worker treats as fatal unless <code>broker_channel_error_retry</code>
+  is set. Both are connection errors now, so the worker reconnects. Other error
+  replies stay channel errors (upstream 93957999)</li>
+<li>The Valkey and Redis transports raised <code>AttributeError</code> on every import for
+  the rest of the process when the first import of <code>redis</code> or <code>valkey</code> had been
+  interrupted: the package was imported again without its <code>exceptions</code> and
+  <code>credentials</code> attributes. The transport now imports from the submodules
+  (upstream 9799a6d6)</li>
+<li>On Valkey and Redis a message the worker had claimed but not handed out yet
+  went back to its queue at priority 0 and at the tail when its consumer was
+  cancelled, the channel closed or the delivery was cancelled, so a priority 9
+  task waited behind everything else. It now goes back at the priority and place
+  it was claimed from</li>
+<li>On AMQP several coroutines that needed the first channel at the same time each
+  opened a connection, and all but one were left open and unused. They share one
+  connection now</li>
+<li><code>import kombu</code> turned the GIL back on for the whole process on a free-threaded
+  3.14t build when brotli was installed, with a <code>RuntimeWarning</code>, because the
+  compression registry imported brotli at once. Brotli is now imported the first
+  time something compresses or decompresses with it</li>
 </ul>
 <h4 id="events">Events<a class="headerlink" href="#events" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2650,6 +3087,19 @@ commit it came from.</p>
   closes the connection, which also lets <code>worker-offline</code> arrive. On a local
   Redis, trivial async tasks with events on ran twice as fast, and 3000 tasks
   delivered all of their events where 400 had lost two thirds of them</li>
+<li><code>State.tasks_by_worker</code> filed a task under the host that sent the first event
+  for it. With <code>task_send_sent_event</code> that is the client's <code>task-sent</code>, so the
+  task was listed under the client and never under the worker that ran it, and
+  a task whose first event had no name never reached <code>State.tasks_by_type</code>. Both
+  indexes now follow the name and the worker as events report them, and a task
+  that moves to another worker moves with it (upstream 14115f05e)</li>
+<li>Closing an event dispatcher released the lock of a thread that was still
+  publishing, which then failed with <code>RuntimeError: release unlocked lock</code>.
+  This can happen when the worker reconnects while a task sends an event.
+  Closing now waits for
+  the publish in progress, an event that is still being sent is dropped, and a
+  closed dispatcher keeps its buffered events for its successor instead of
+  discarding them on a flush (upstream 5e2dca76c)</li>
 </ul>
 <h4 id="utilities">Utilities<a class="headerlink" href="#utilities" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2681,6 +3131,32 @@ commit it came from.</p>
   builds, and a task sent with a million-item list spent 95 ms printing the
   first 1024 characters of it. The brackets still open are now tracked as they
   open, and the output is the same</li>
+<li>Looping over a generator group's <code>tasks</code>, or any <code>regen</code>, stopped after the
+  first items when something in the loop consumed the rest of the generator:
+  <code>len()</code>, indexing or a nested loop over the same object. With
+  <code>g = group(add.s(i, i) for i in range(4))</code>,
+  <code>[(t.args, len(g.tasks)) for t in g.tasks]</code> returned one entry instead of
+  four. Each loop now keeps its own position. When the generator raised
+  partway, a second pass returned the items read so far as if they were all
+  there and marked the <code>regen</code> complete; it now replays them and raises the
+  same error again, as do indexing past them and <code>.data</code> (upstream 0d8514c69,
+  a49e5092a, 6b3b7cbaf)</li>
+<li><code>saferepr</code> with <code>maxlen</code>, which builds <code>argsrepr</code>, <code>kwargsrepr</code> and the
+  result reprs in the worker log, dropped the closing bracket when the value it
+  cut was the last one in its container (<code>['vvv...', ...</code> for a list of one long
+  string), showed only the closing bracket of a container that began past the
+  limit, and could cut the <code>[...]</code> placeholder of a container below
+  <code>maxlevels</code> in half. The brackets now always balance (upstream 933183fc3)</li>
+<li><code>LimitedSet</code> raised <code>TypeError</code> when two items that cannot be compared, such
+  as a string and an int, were added with the same timestamp, or when
+  <code>update()</code> with another <code>LimitedSet</code> copied in an entry with the same
+  timestamp as one already there. Items with the same timestamp now leave the
+  set in the order they were added, and <code>add(item, now=0)</code> uses 0 instead of
+  the current time (upstream 263584bab, 37624e97d)</li>
+<li>Connecting a <code>staticmethod</code> object as a signal receiver, as
+  <code>@signal.connect(weak=False)</code> or <code>@signal.connect(retry=True)</code> placed above
+  <code>@staticmethod</code> in a class body does, raised <code>AttributeError</code>. The regression
+  came with 6.0.0a6</li>
 </ul>
 <h4 id="testing">Testing<a class="headerlink" href="#testing" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2688,6 +3164,12 @@ commit it came from.</p>
   to its backend, and with it the backend's connections, after the test ended.
   The fixture now lets go of the backend at teardown (upstream a7e0b3876,
   9f5d35872)</li>
+<li><code>Manager.wait_for</code> took <code>interval_max</code> but did not pass it on, so the wait
+  between retries grew to 30 seconds whatever the caller asked for</li>
+<li><code>Manager.wait_for(..., emit_warning=True)</code> from <code>celery.contrib.testing</code>
+  failed with <code>AttributeError: 'Manager' object has no attribute 'warn'</code> on its
+  first retry. The warning is now written to the manager's stderr
+  (upstream a5ca4c853)</li>
 </ul>
 <h3 id="changed">Changed<a class="headerlink" href="#changed" title="Permanent link">&para;</a></h3>
 <ul>
@@ -2710,6 +3192,15 @@ commit it came from.</p>
   still executing, which could not release anything (upstream 2c42237d3)</li>
 <li><code>chord_unlock</code> builds its callback signature once instead of twice (upstream
   d7e81785b)</li>
+<li>The <code>user_preload_options</code> signal is sent for every <code>celery</code> sub-command when
+  the app declares preload options, including <code>celery report</code> and commands
+  installed through the <code>celery.commands</code> entry point (upstream be75e2cf1)</li>
+<li><code>Consumer.perform_pending_operations</code> and the consumer's pending operations
+  list are gone. Nothing added to the list, so the shutdown ran an empty one</li>
+<li><code>chain(*tasks)</code> cloned every task already collected for each task it added,
+  so building a chain took time quadratic in its length: 620 ms for 800 tasks.
+  It now clones each task about once, 3.5 ms for 800 tasks, and builds the same
+  chain (upstream e39d0313e)</li>
 </ul>
 <h2 id="v600a6">v6.0.0a6<a class="headerlink" href="#v600a6" title="Permanent link">&para;</a></h2>
 <p>A production-readiness audit of the whole package. Every module in <code>celery</code> and
