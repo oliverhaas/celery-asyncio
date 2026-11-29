@@ -342,6 +342,9 @@ upstream commit it came from.
   own failure handling, with `on_failure`, `after_return` and the errbacks,
   where it was reported as an internal error. Publishes from the task body
   keep their retry policy (upstream 9378c31ed)
+- A worker whose broker connection dropped without the socket closing could
+  hang in the reconnect while it closed the old connection, and never
+  reconnected. The close now gives up after `broker_connection_timeout`
 
 #### Beat and schedules
 

@@ -644,6 +644,17 @@ class test_Consumer(ConsumerTestCase):
 
         assert c.connection is None
 
+    async def test_connection_error_after_connected_gives_up_on_a_close_that_hangs(self):
+        c = self.get_consumer()
+        c.app.conf.worker_cancel_long_running_tasks_on_connection_loss = True
+        c.app.conf.broker_connection_timeout = 0.01
+        connection = c.connection = AsyncMock()
+        connection.close.side_effect = asyncio.Event().wait
+
+        await asyncio.wait_for(c.on_connection_error_after_connected(Mock()), timeout=5)
+
+        assert c.connection is None
+
     @pytest.mark.usefixtures("depends_on_current_app")
     def test_cancel_active_requests(self):
         c = self.get_consumer()

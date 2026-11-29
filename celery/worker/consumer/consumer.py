@@ -437,7 +437,9 @@ class Consumer:
         connection, self.connection = self.connection, None
         if connection is not None:
             try:
-                await connection.close()
+                # A half-open socket can hold the close, and the worker, forever.
+                async with asyncio.timeout(self.app.conf.broker_connection_timeout):
+                    await connection.close()
             except Exception:
                 # The connection is already broken; how it fails to close is
                 # not interesting, and must not stop the reconnect.
