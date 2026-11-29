@@ -18,7 +18,7 @@ from click.testing import CliRunner
 from kombu import Queue
 
 from celery.app.log import Logging
-from celery.backends.cache import CacheBackend, DummyClient
+from celery.backends.cache import _DUMMY_CLIENT_CACHE, CacheBackend
 
 # we have to import the pytest plugin fixtures here,
 # in case user did not do the `python setup.py develop` yet,
@@ -76,12 +76,10 @@ def use_celery_app_trap():
 def reset_cache_backend_state(celery_app):
     """Fixture that resets the internal state of the cache result backend."""
     yield
+    _DUMMY_CLIENT_CACHE.clear()
     backend = celery_app.__dict__.get("backend")
-    if backend is not None:
-        if isinstance(backend, CacheBackend):
-            if isinstance(backend.client, DummyClient):
-                backend.client.cache.clear()
-            backend._cache.clear()
+    if isinstance(backend, CacheBackend):
+        backend._cache.clear()
 
 
 @contextmanager
