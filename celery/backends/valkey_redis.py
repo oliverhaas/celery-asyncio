@@ -12,8 +12,10 @@ import asyncio
 import warnings
 from collections.abc import Iterable
 from functools import partial
+from importlib import import_module
 from ssl import CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED
 from time import monotonic
+from types import ModuleType
 from urllib.parse import unquote
 
 from kombu.transport._valkey_redis_compat import (
@@ -61,6 +63,7 @@ from kombu.utils.encoding import bytes_to_str
 from kombu.utils.functional import retry_over_time
 from kombu.utils.objects import cached_property
 from kombu.utils.url import _parse_url, maybe_sanitize_url
+from kombu.utils.uuid import uuid
 
 from celery import states
 from celery.backends.base import _create_chord_error_with_cause
@@ -134,6 +137,13 @@ logger = get_logger(__name__)
 MAX_STORE_BATCH = 100
 MAX_STORE_BATCH_SIZE = 1 << 20
 
+#: Shortest lease, in seconds, on the dispatch of a chord's body. The lease is
+#: twice result_chord_join_timeout, so the join fits in it.
+CHORD_CLAIM_MIN_EXPIRES = 5
+#: Shortest time, in seconds, a dispatched chord stays marked done, so a late
+#: copy of one of its header tasks cannot dispatch the body again.
+CHORD_DONE_MIN_EXPIRES = 300
+
 
 def _consume_outcome(future):
     """Mark a future's exception as retrieved, whoever else reads it."""
@@ -173,6 +183,7 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     #: A value is stored and returned as the byte string it was given, unless
     #: the client decodes replies (decode_responses), which turns this off.
     supports_result_compression = True
+    supports_failure_expires = True
 
     #: Maximal length of string value.
     #: 512 MB - https://redis.io/topics/data-types
@@ -222,6 +233,35 @@ end
 return won
 """
 
+    #: Extends the dispatch claim KEYS[1] on a chord's body to ARGV[2] seconds
+    #: while the token ARGV[1] still holds it, or takes it again when it lapsed
+    #: and the chord is still open (its size KEYS[2] exists). Returns 1 when the
+    #: token holds the claim afterwards, else 0.
+    _CHORD_CLAIM_EXTEND_LUA = """\
+local owner = redis.call('GET', KEYS[1])
+if owner == ARGV[1] then
+    redis.call('EXPIRE', KEYS[1], ARGV[2])
+    return 1
+end
+if not owner and redis.call('EXISTS', KEYS[2]) == 1 then
+    redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+    return 1
+end
+return 0
+"""
+
+    #: Deletes a finished chord's keys KEYS[2] and on while the token ARGV[1]
+    #: still holds its dispatch claim KEYS[1], and leaves "done" in the claim
+    #: for ARGV[2] seconds. Returns 1 if it did, else 0.
+    _CHORD_RELEASE_LUA = """\
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+    return 0
+end
+redis.call('DEL', unpack(KEYS, 2))
+redis.call('SET', KEYS[1], 'done', 'EX', ARGV[2])
+return 1
+"""
+
     def __init__(
         self,
         host=None,
@@ -235,6 +275,8 @@ return won
     ):
         super().__init__(expires_type=int, **kwargs)
         _get = self.app.conf.get
+        self._chord_expires = _get("result_chord_expires")
+        self._failure_expires = _get("result_failure_expires")
         # Result writes waiting to go to Redis together, a batch per event
         # loop since every loop worker shares this backend, and the tasks
         # sending the batches that are on their way.
@@ -539,15 +581,36 @@ return won
         logger.error(E_LOST.strip(), retries, max_retries or "Inf", humanize_seconds(tts, "in "))
         return tts
 
-    def set(self, key, value, **retry_policy):
+    @property
+    def chord_expires(self):
+        """Seconds a chord's keys live after its last activity, from result_chord_expires or result_expires."""
+        if self._chord_expires is None:
+            return self.expires
+        return self.prepare_expires(self._chord_expires, type=int)
+
+    @property
+    def failure_expires(self):
+        """Seconds a failed result lives, from result_failure_expires or result_expires."""
+        if self._failure_expires is None:
+            return self.expires
+        return self.prepare_expires(self._failure_expires, type=int)
+
+    def _set_with_state(self, key, value, state):
+        if state == states.FAILURE:
+            return self.set(key, value, expires=self.failure_expires)
+        return self.set(key, value)
+
+    def set(self, key, value, expires=None, **retry_policy):
         if isinstance(value, str) and len(value) > self._MAX_STR_VALUE_SIZE:
             raise BackendStoreError("value too large for Redis backend")
 
-        return self.ensure(self._set, (key, value), **retry_policy)
+        return self.ensure(self._set, (key, value, expires), **retry_policy)
 
-    def _set(self, key, value):
-        if self.expires:
-            self.client.setex(key, self.expires, value)
+    def _set(self, key, value, expires=None):
+        if expires is None:
+            expires = self.expires
+        if expires:
+            self.client.setex(key, expires, value)
         else:
             self.client.set(key, value)
 
@@ -576,21 +639,27 @@ return won
             raise BackendStoreError("value too large for Redis backend", state=state, task_id=task_id)
         existing = self.ensure(
             self._run_store_result_script,
-            (self.get_key_for_task(task_id), encoded, sorted(self.states_not_to_overwrite(state))),
+            (
+                self.get_key_for_task(task_id),
+                encoded,
+                self._expires_seconds(state),
+                sorted(self.states_not_to_overwrite(state)),
+            ),
         )
         if existing is not None:
             self._log_dropped_write(task_id, existing, state)
         return result
 
-    def _run_store_result_script(self, key, encoded, protected_states):
+    def _run_store_result_script(self, key, encoded, expires, protected_states):
         (existing,) = self._store_result_script(
-            keys=[key], args=[encoded, self._expires_seconds(), len(protected_states), *protected_states]
+            keys=[key], args=[encoded, expires, len(protected_states), *protected_states]
         )
         return self._raise_failed_write(existing)
 
-    def _expires_seconds(self):
-        """The TTL the store script takes, 0 for none."""
-        return int(self.expires) if self.expires else 0
+    def _expires_seconds(self, state):
+        """The TTL the store script takes for a result in `state`, 0 for none."""
+        expires = self.failure_expires if state == states.FAILURE else self.expires
+        return int(expires) if expires else 0
 
     @staticmethod
     def _raise_failed_write(outcome):
@@ -650,7 +719,9 @@ return won
         return retval
 
     def set_chord_size(self, group_id, chord_size):
-        self.set(self.get_key_for_group(group_id, ".s"), chord_size)
+        # Reapplying a frozen chord reuses its group id, so the last run's dispatch claim goes.
+        self.delete(self.get_key_for_group(group_id, ".c"))
+        self.set(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
 
     def apply_chord(self, header_result_args, body, **kwargs):
         # If any of the child results of this chord are complex (ie. group
@@ -662,18 +733,22 @@ return won
         if not isinstance(header_result_args[1], _regen):
             header_result = self.app.GroupResult(*header_result_args)
             if any(isinstance(nr, GroupResult) for nr in header_result.results):
-                header_result.save(backend=self)
+                self.set(
+                    self.get_key_for_group(header_result.id),
+                    self.encode({"result": header_result.as_tuple()}),
+                    expires=self.chord_expires,
+                )
 
     @cached_property
     def _transport_options(self):
         return self.app.conf.get("result_backend_transport_options", {})
 
     def on_chord_part_return(self, request, state, result, propagate=None, **kwargs):
-        # The chord-member counter uses a Redis hash keyed by tid so that a
-        # redelivered task (which always carries the same tid) overwrites its
-        # own field instead of double-counting. This makes the counter
-        # idempotent regardless of whether the task's encoded result bytes
-        # happen to be deterministic across runs.
+        # The chord-member counter uses a Redis hash keyed by tid and header
+        # index, so a redelivered task (same tid, same index) overwrites its
+        # own field instead of double-counting, whether or not its encoded
+        # result comes out the same, while a frozen signature that appears
+        # twice in the header counts twice.
         app = self.app
         tid, gid, group_index = request.id, request.group, request.group_index
         if not gid or not tid:
@@ -685,22 +760,34 @@ return won
         jkey = self.get_key_for_group(gid, ".j")
         tkey = self.get_key_for_group(gid, ".t")
         skey = self.get_key_for_group(gid, ".s")
+        ckey = self.get_key_for_group(gid, ".c")
         result = self.encode_result(result, state)
         encoded = self.encode([1, tid, state, result, group_index])
         with client.pipeline() as pipe:
-            pipeline = pipe.hset(jkey, tid, encoded).hlen(jkey).get(tkey).get(skey)
-            if self.expires:
-                pipeline = pipeline.expire(jkey, self.expires).expire(tkey, self.expires).expire(skey, self.expires)
+            pipeline = pipe.hset(jkey, f"{tid}:{group_index}", encoded).hlen(jkey).get(tkey).get(skey)
+            expires = self.chord_expires
+            if expires:
+                pipeline = pipeline.expire(jkey, expires).expire(tkey, expires).expire(skey, expires)
+                if self.expires:
+                    # The group key can hold a GroupResult the user saved, so it is never shortened.
+                    pipeline = pipeline.expire(self.get_key_for_group(gid), max(expires, self.expires))
 
             _, readycount, totaldiff, chord_size_bytes = pipeline.execute()[:4]
 
         totaldiff = int(totaldiff or 0)
 
         if chord_size_bytes:
+            claim = None
+            join_failed = False
             try:
                 callback = maybe_signature(request.chord, app=app)
                 total = int(chord_size_bytes) + totaldiff
                 if readycount == total:
+                    claim = uuid()
+                    if not client.set(ckey, claim, nx=True, ex=self._chord_claim_expires()):
+                        # Another worker dispatches the body, or already has.
+                        claim = None
+                        return None
                     header_result = GroupResult.restore(gid, app=app)
                     if header_result is not None:
                         # If we manage to restore a `GroupResult`, then it must
@@ -723,6 +810,14 @@ return won
                         decoded = [self.decode(v) for v in client.hvals(jkey)]
                         decoded.sort(key=lambda d: d[4])
                         resl = [self._unpack_chord_result(d) for d in decoded]
+                    if not self._chord_claim_extend_script(
+                        keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
+                    ):
+                        logger.warning(
+                            "Chord callback for %r not published: another worker took over its dispatch", gid
+                        )
+                        claim = None
+                        return None
                     try:
                         callback.delay(resl)
                     except Exception as exc:
@@ -731,18 +826,49 @@ return won
                             callback,
                             ChordError(f"Callback error: {exc!r}"),
                         )
-                    finally:
-                        with client.pipeline() as pipe:
-                            pipe.delete(jkey).delete(tkey).delete(skey).execute()
             except ChordError as exc:
+                join_failed = True
                 logger.exception("Chord %r raised: %r", request.group, exc)
                 return self.chord_error_from_stack(callback, exc)
             except Exception as exc:
+                join_failed = True
                 logger.exception("Chord %r raised: %r", request.group, exc)
                 return self.chord_error_from_stack(
                     callback,
                     ChordError(f"Join error: {exc!r}"),
                 )
+            finally:
+                # Dispatched or failed, the chord is over: a late copy of a header task must not run it again.
+                # A chord whose header failed keeps its saved results; dropping its size is enough.
+                if claim is not None:
+                    keys = [ckey, skey] if join_failed else [ckey, jkey, tkey, skey]
+                    self._release_chord_claim(gid, keys, claim)
+
+    @cached_property
+    def _chord_claim_extend_script(self):
+        return self.client.register_script(self._CHORD_CLAIM_EXTEND_LUA)
+
+    @cached_property
+    def _chord_release_script(self):
+        return self.client.register_script(self._CHORD_RELEASE_LUA)
+
+    def _release_chord_claim(self, gid, keys, claim):
+        """Delete a finished chord's keys and mark it done, if `claim` still holds its dispatch."""
+        try:
+            released = self._chord_release_script(keys=keys, args=[claim, self._chord_done_expires()])
+        except Exception:
+            logger.exception("Chord %r keys not cleaned up; they expire on their own", gid)
+            return
+        if not released:
+            logger.warning("Chord %r lost its dispatch claim before cleanup; its keys expire on their own", gid)
+
+    def _chord_claim_expires(self):
+        """Seconds the dispatch claim on a chord's body lasts: twice the join timeout."""
+        join_timeout = self.app.conf.result_chord_join_timeout or CHORD_CLAIM_MIN_EXPIRES
+        return max(CHORD_CLAIM_MIN_EXPIRES, int(join_timeout * 2))
+
+    def _chord_done_expires(self):
+        return max(self._chord_claim_expires() * 2, CHORD_DONE_MIN_EXPIRES)
 
     async def aon_chord_part_return(self, request, state, result, propagate=None, **kwargs):
         """Async version of on_chord_part_return using async Redis client."""
@@ -757,28 +883,40 @@ return won
         jkey = self.get_key_for_group(gid, ".j")
         tkey = self.get_key_for_group(gid, ".t")
         skey = self.get_key_for_group(gid, ".s")
+        ckey = self.get_key_for_group(gid, ".c")
         result = self.encode_result(result, state)
         encoded = self.encode([1, tid, state, result, group_index])
 
         async with client.pipeline() as pipe:
-            pipe.hset(jkey, tid, encoded)
+            pipe.hset(jkey, f"{tid}:{group_index}", encoded)
             pipe.hlen(jkey)
             pipe.get(tkey)
             pipe.get(skey)
-            if self.expires:
-                pipe.expire(jkey, self.expires)
-                pipe.expire(tkey, self.expires)
-                pipe.expire(skey, self.expires)
+            expires = self.chord_expires
+            if expires:
+                pipe.expire(jkey, expires)
+                pipe.expire(tkey, expires)
+                pipe.expire(skey, expires)
+                if self.expires:
+                    # The group key can hold a GroupResult the user saved, so it is never shortened.
+                    pipe.expire(self.get_key_for_group(gid), max(expires, self.expires))
             pipe_results = await pipe.execute()
 
         _, readycount, totaldiff, chord_size_bytes = pipe_results[:4]
         totaldiff = int(totaldiff or 0)
 
         if chord_size_bytes:
+            claim = None
+            join_failed = False
             try:
                 callback = maybe_signature(request.chord, app=app)
                 total = int(chord_size_bytes) + totaldiff
                 if readycount == total:
+                    claim = uuid()
+                    if not await client.set(ckey, claim, nx=True, ex=self._chord_claim_expires()):
+                        # Another worker dispatches the body, or already has.
+                        claim = None
+                        return None
                     # Try to restore a saved GroupResult (only exists for
                     # complex nested headers saved by apply_chord()).
                     header_result = await self.arestore_group(gid)
@@ -800,6 +938,14 @@ return won
                         decoded = [self.decode(v) for v in raw_values]
                         decoded.sort(key=lambda d: d[4])
                         resl = [self._unpack_chord_result(d) for d in decoded]
+                    if not await self._achord_claim_extend_script(
+                        keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
+                    ):
+                        logger.warning(
+                            "Chord callback for %r not published: another worker took over its dispatch", gid
+                        )
+                        claim = None
+                        return None
                     try:
                         await callback.adelay(resl)
                     except Exception as exc:
@@ -808,25 +954,46 @@ return won
                             callback,
                             ChordError(f"Callback error: {exc!r}"),
                         )
-                    finally:
-                        async with client.pipeline() as pipe:
-                            pipe.delete(jkey)
-                            pipe.delete(tkey)
-                            pipe.delete(skey)
-                            await pipe.execute()
             except ChordError as exc:
+                join_failed = True
                 logger.exception("Chord %r raised: %r", request.group, exc)
                 return self.chord_error_from_stack(callback, exc)
             except Exception as exc:
+                join_failed = True
                 logger.exception("Chord %r raised: %r", request.group, exc)
                 return self.chord_error_from_stack(
                     callback,
                     ChordError(f"Join error: {exc!r}"),
                 )
+            finally:
+                # Dispatched or failed, the chord is over: a late copy of a header task must not run it again.
+                # A chord whose header failed keeps its saved results; dropping its size is enough.
+                if claim is not None:
+                    keys = [ckey, skey] if join_failed else [ckey, jkey, tkey, skey]
+                    await self._arelease_chord_claim(gid, keys, claim)
+
+    @cached_property
+    def _achord_claim_extend_script(self):
+        return self.async_client.register_script(self._CHORD_CLAIM_EXTEND_LUA)
+
+    @cached_property
+    def _achord_release_script(self):
+        return self.async_client.register_script(self._CHORD_RELEASE_LUA)
+
+    async def _arelease_chord_claim(self, gid, keys, claim):
+        """Async version of _release_chord_claim."""
+        try:
+            released = await self._achord_release_script(keys=keys, args=[claim, self._chord_done_expires()])
+        except Exception:
+            logger.exception("Chord %r keys not cleaned up; they expire on their own", gid)
+            return
+        if not released:
+            logger.warning("Chord %r lost its dispatch claim before cleanup; its keys expire on their own", gid)
 
     async def aset_chord_size(self, group_id, chord_size):
         """Async version of set_chord_size."""
-        await self.aset(self.get_key_for_group(group_id, ".s"), chord_size)
+        await self.adelete(self.get_key_for_group(group_id, ".c"))
+        await self.aset(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
 
     def _create_client(self, **params):
         return self._get_client()(
@@ -896,17 +1063,19 @@ return won
         """Async version of mget."""
         return await self.async_client.mget(keys)
 
-    async def aset(self, key, value, **retry_policy):
+    async def aset(self, key, value, expires=None, **retry_policy):
         """Async version of set."""
         if isinstance(value, str) and len(value) > self._MAX_STR_VALUE_SIZE:
             raise BackendStoreError("value too large for Redis backend")
         # For async, we don't use retry_over_time - caller should handle retries
-        await self._aset(key, value)
+        await self._aset(key, value, expires)
 
-    async def _aset(self, key, value):
+    async def _aset(self, key, value, expires=None):
         """Async version of _set."""
-        if self.expires:
-            await self.async_client.setex(key, self.expires, value)
+        if expires is None:
+            expires = self.expires
+        if expires:
+            await self.async_client.setex(key, expires, value)
         else:
             await self.async_client.set(key, value)
 
@@ -936,13 +1105,16 @@ return won
         meta["task_id"] = bytes_to_str(task_id)
         encoded = self.encode(meta)
         existing = await self._astore_batched(
-            self.get_key_for_task(task_id), encoded, sorted(self.states_not_to_overwrite(state))
+            self.get_key_for_task(task_id),
+            encoded,
+            self._expires_seconds(state),
+            sorted(self.states_not_to_overwrite(state)),
         )
         if existing is not None:
             self._log_dropped_write(task_id, existing, state)
         return result
 
-    async def _astore_batched(self, key, encoded, protected_states):
+    async def _astore_batched(self, key, encoded, expires, protected_states):
         """Run the store script for one result, together with the others stored alongside it.
 
         A script call per result was a round trip per task, the largest
@@ -971,7 +1143,7 @@ return won
             self._store_flushes.add(flush)
             flush.add_done_callback(partial(self._stores_flushed, loop, batch))
         index = len(batch.writes)
-        batch.writes.append((key, encoded, protected_states))
+        batch.writes.append((key, encoded, expires, protected_states))
         batch.size += len(encoded)
         # Shielded: a task that is cancelled while waiting must not cancel
         # the writes of everyone else in the batch.
@@ -989,12 +1161,11 @@ return won
         # Results stored from here on open the next batch.
         if self._store_batches.get(loop) is batch:
             del self._store_batches[loop]
-        expires = self._expires_seconds()
         args = []
-        for _, encoded, protected_states in batch.writes:
+        for _, encoded, expires, protected_states in batch.writes:
             args += (encoded, expires, len(protected_states), *protected_states)
         try:
-            won = await self._astore_result_script(keys=[key for key, _, _ in batch.writes], args=args)
+            won = await self._astore_result_script(keys=[key for key, *_ in batch.writes], args=args)
         except asyncio.CancelledError:
             batch.done.cancel()
             raise
@@ -1161,11 +1332,13 @@ return won
 
         while ids:
             keys = list(ids)
-            # Use async mget
+            started = monotonic()
             values = await self.amget([self.get_key_for_task(k) for k in keys])
             r = self._mget_to_results(values, keys, READY_STATES)
             cache.update(r)
             ids.difference_update({bytes_to_str(v) for v in r})
+            # The backend request counts against the deadline, not only the sleep.
+            time_elapsed += monotonic() - started
             for key, value in r.items():
                 if on_message is not None:
                     on_message(value)
@@ -1178,14 +1351,19 @@ return won
             if timeout is not None and time_elapsed >= timeout:
                 raise TimeoutError(f"Operation timed out ({timeout})")
             if on_interval:
+                started = monotonic()
                 on_interval()
+                time_elapsed += monotonic() - started
+                if timeout is not None and time_elapsed >= timeout:
+                    raise TimeoutError(f"Operation timed out ({timeout})")
+            iterations += 1
+            if max_iterations and iterations >= max_iterations:
+                # No poll follows, so a sleep would only delay the caller.
+                break
             # Sleeping a whole interval would round a sub-interval timeout up.
             nap = interval if timeout is None else min(interval, timeout - time_elapsed)
             await asyncio.sleep(nap)
             time_elapsed += nap
-            iterations += 1
-            if max_iterations and iterations >= max_iterations:
-                break
 
         return results
 
@@ -1220,6 +1398,8 @@ return won
 
     async def _aset_with_state(self, key, value, state):
         """Async version of _set_with_state using native async Redis client."""
+        if state == states.FAILURE:
+            return await self._aset(key, value, self.failure_expires)
         return await self._aset(key, value)
 
     def __reduce__(self, args=(), kwargs=None):
@@ -1227,22 +1407,28 @@ return won
         return super().__reduce__(args, dict(kwargs, expires=self.expires, url=self.url))
 
 
+# The sentinel classes are imported from their submodule rather than reached
+# through the parent package: an interrupted first `import redis` evicts the
+# parent, and the one a retry builds never gets its `sentinel` attribute back
+# (upstream kombu 9799a6d6).
 try:
-    import redis.sentinel
+    from redis import SSLConnection as _RedisSSLConnectionBase
+    from redis.sentinel import SentinelManagedConnection as _RedisSentinelManagedConnection
 
-    class SentinelManagedSSLConnection(redis.sentinel.SentinelManagedConnection, redis.SSLConnection):
+    class SentinelManagedSSLConnection(_RedisSentinelManagedConnection, _RedisSSLConnectionBase):
         """Connect to a Valkey/Redis server using Sentinel + TLS."""
 
-except ImportError, AttributeError:
+except ImportError:
     try:
-        import valkey.sentinel
+        from valkey import SSLConnection as _ValkeySSLConnectionBase
+        from valkey.sentinel import SentinelManagedConnection as _ValkeySentinelManagedConnection
 
         class SentinelManagedSSLConnection(  # type: ignore[no-redef]
-            valkey.sentinel.SentinelManagedConnection, valkey.SSLConnection
+            _ValkeySentinelManagedConnection, _ValkeySSLConnectionBase
         ):
             """Connect to a Valkey/Redis server using Sentinel + TLS."""
 
-    except ImportError, AttributeError:
+    except ImportError:
         SentinelManagedSSLConnection = None  # type: ignore[assignment,misc]
 
 
@@ -1261,6 +1447,11 @@ class SentinelBackend(RedisBackend):
         # Resolve sentinel module: check class attribute first (tests), then library
         if self.sentinel is None:
             self.sentinel = getattr(self.redis, "sentinel", None)
+        if self.sentinel is None and isinstance(self.redis, ModuleType):
+            try:
+                self.sentinel = import_module(f"{self.redis.__name__}.sentinel")
+            except ImportError:
+                pass
         if self.sentinel is None:
             raise ImproperlyConfigured(E_REDIS_SENTINEL_MISSING.strip())
 

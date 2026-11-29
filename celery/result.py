@@ -18,7 +18,7 @@ from celery.utils.promises import Thenable, barrier, promise
 from . import current_app, states
 from ._state import _set_task_join_will_block, task_join_will_block
 from .app import app_or_default
-from .exceptions import ImproperlyConfigured, IncompleteStream, TimeoutError
+from .exceptions import ImproperlyConfigured, IncompleteStream, TaskRevokedError, TimeoutError
 from .utils.graph import DependencyGraph, GraphFormatter
 
 try:
@@ -748,10 +748,15 @@ class ResultSet(ResultBase):
 
         Does nothing if the result is already a member.
         """
-        if result not in self.results:
-            self.results.append(result)
-            if self._on_full:
-                self._on_full.add(result)
+        if result in self.results:
+            return
+        self.results.append(result)
+        if not self._on_full:
+            return
+        if self._on_full.ready:
+            # The fired promise stays fired: then() callbacks from now on wait for this result too.
+            self.on_ready = promise(None, proxy(self))
+        self._on_full.add(result)
 
     def _on_ready(self):
         self.on_ready()
@@ -1402,7 +1407,7 @@ class EagerResult(AsyncResult):
         return self.__class__, self.__reduce_args__()
 
     def __reduce_args__(self):
-        return (self.id, self._result, self._state, self._traceback)
+        return (self.id, self._result, self._state, self._traceback, self._name)
 
     def __copy__(self):
         cls, args = self.__reduce__()
@@ -1454,7 +1459,13 @@ class EagerResult(AsyncResult):
         """
 
     def revoke(self, *args, **kwargs):
+        """Mark the result as revoked, replacing the value with a :exc:`~celery.exceptions.TaskRevokedError`.
+
+        This is what a backend stores for a task revoked on a worker, so :meth:`get` raises it.
+        """
         self._state = states.REVOKED
+        self._result = TaskRevokedError("revoked")
+        self._traceback = None
 
     async def arevoke(self, *args, **kwargs):
         """Async version of :meth:`revoke`.

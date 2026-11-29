@@ -45,6 +45,19 @@ upstream commit it came from.
   when it returns. A warm shutdown still lets sync tasks finish. The hard time
   limit stops a sync task the same way, so its thread now counts as stuck,
   which restarts the worker, only if it is still running 2 seconds later
+- `result_failure_expires` keeps a result in the `FAILURE` state for its own
+  time instead of `result_expires`, for example to keep failures around longer
+  for debugging. It defaults to `result_expires`, and 0 means never. Only the
+  Valkey/Redis backend reads it, in its sync and async stores; another backend
+  warns when it is built with the setting and expires failures like any other
+  result (upstream 74dddaa92)
+- `result_chord_expires` sets how long the Valkey/Redis backend keeps a chord's
+  bookkeeping after the chord starts or one of its header tasks finishes. Those
+  keys expired with `result_expires`, so a short `result_expires` and a header
+  task that ran longer lost them mid-chord, and the body never ran and nothing
+  reported an error. It defaults to `result_expires`, and 0 means never. The
+  group key keeps at least `result_expires`, as it can also hold a
+  `GroupResult` saved with `save()` (upstream 77529b9c4)
 
 ### Fixed
 
@@ -368,6 +381,48 @@ upstream commit it came from.
   `TaskRevokedError` instead of the header's exception. The failures are now
   stored before the revoke goes out, and the worker's `REVOKED` write gives way
   to them (upstream 135b83c71)
+- On Valkey/Redis, two copies of a chord's last header task that returned at
+  the same time, for example after a redelivery, both saw the chord complete
+  and both dispatched the body. The first one now claims the dispatch with an
+  expiring `SET NX` key and renews the claim before it publishes the body. Once
+  the chord is done, the chord's keys are deleted and a "done" marker is left
+  for a while, but only by the worker that still holds the claim, so a copy that
+  returns later does nothing. Applying a frozen chord again clears the marker
+  (upstream 89ce90041)
+- On Valkey/Redis, a chord whose header held the same task id twice, such as one
+  frozen signature at two positions, never ran its body: the header task was
+  counted once, so the count never reached the chord size. A header task is now
+  counted once for each position in the header. A chord that failed also kept
+  its size, so a copy of a header task that the broker delivered again failed
+  the chord a second time and its errbacks ran twice. A failed chord now drops
+  its size, so such a copy does nothing, and keeps the header results it saved
+  (upstream 4543e46ec)
+- With the in-memory cache backend, a header task that the broker delivered
+  again was counted twice, so the body could run before every header task had
+  returned, and a copy that returned after the chord completed could run it
+  again. The count is now only a hint: the body runs once every header result
+  is stored, and only once. A header task that returned without a stored
+  result, or a chord whose group expired, now fails the chord once instead of
+  each time a header task returns (upstream 2a2c2c891)
+- On the filesystem backend, a `chord_unlock` task that the broker delivered
+  again after it had dispatched the body dispatched the body a second time. The
+  first run now claims the chord in the result directory. A copy that finds the
+  chord dispatched does nothing, and one that finds a claim younger than 60
+  seconds polls again; an older claim counts as lost with its worker and is
+  taken over (upstream 9cb646b32)
+- When the broker refused the publish of a `chord_unlock` retry, or its retries
+  ran out, nothing polled the chord again and its body stayed `PENDING`
+  forever. The chord now fails with a `ChordError` that names the cause, and
+  the error is raised again (upstream 316838203)
+- An errback given to a chord body as a single signature rather than a list
+  never ran when the chord failed: the signature was iterated as if it were a
+  list of errbacks. It now runs (upstream a94212e38)
+- An old-style errback whose signature held arguments, such as
+  `on_error.s("tag")` for `def on_error(tag, task_id)`, was taken for a
+  new-style one because its arity was counted without those arguments. It was
+  called with the request, the exception and the traceback, raised `TypeError`
+  and never ran. The arguments the signature holds now count, so it gets the
+  task id (upstream 90d86db45)
 
 #### Canvas
 
@@ -603,6 +658,29 @@ upstream commit it came from.
   running, so revoking a task that had already finished logged a "Dropped
   duplicate result write" error on Valkey and Redis once per worker. The
   stored outcome still stands, and such a write is now logged at debug level
+- `wait_for` and `get_many`, and the async `aget_many` of the Valkey/Redis
+  backend, counted only their sleeps against the timeout, so a slow backend or
+  a slow `on_interval` kept them waiting well past it. The time spent in the
+  backend request and in `on_interval` now counts too (upstream 07ec498c4)
+- `get_many` and `aget_many` with `max_iterations` slept one more interval
+  after the last poll before they returned. They now return right after it
+  (upstream c7d74ffc7)
+- A `then()` callback on a `ResultSet` ran again each time the set became ready
+  once more after `add()`, and one registered after a pending result was added
+  to a ready set ran at once instead of waiting for it. A callback now runs
+  once, and one registered after `add()` waits for the added result (upstream
+  1e90daa77)
+- `EagerResult.get()` after `revoke()` or `arevoke()` raised the task's return
+  value as an exception, and `.result` kept the value. The result is now a
+  `TaskRevokedError`, which `get()` raises, as for a task revoked on a worker
+  (upstream 2d6c4785f)
+- An `EagerResult` lost its `name` when copied or pickled (upstream a8c07d6ee)
+- After a first `import redis` was interrupted, the Sentinel result backend
+  refused to start with "You need to install a Valkey/Redis client library with
+  sentinel support", and over TLS it used a connection class that does not ask
+  Sentinel for the master. Both reached `redis.sentinel` through the parent
+  package, which the retried import rebuilds without it. They now import from
+  the submodule (upstream kombu 9799a6d6)
 
 #### Transports and connections
 

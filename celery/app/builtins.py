@@ -47,8 +47,9 @@ def add_unlock_chord_task(app):
     Will joins chord by creating a task chain polling the header
     for completion.
     """
-    from celery.backends.base import _create_chord_error_with_cause
+    from celery.backends.base import ChordUnlockClaim, _create_chord_error_with_cause
     from celery.canvas import maybe_signature
+    from celery.exceptions import Retry
     from celery.result import allow_join_result, result_from_tuple
 
     @app.task(
@@ -88,20 +89,41 @@ def add_unlock_chord_task(app):
         exchange_type = kwargs.pop("_chord_unlock_exchange_type", None)
         retry_options = {} if exchange_type is None else {"exchange_type": exchange_type}
 
+        callback = maybe_signature(callback, app=app)
+        ready_error = None
         try:
-            ready = deps.ready()
-        except Exception as exc:
-            raise self.retry(
-                exc=exc,
-                countdown=interval,
-                max_retries=max_retries,
-                **retry_options,
-            ) from exc
-        else:
+            try:
+                ready = deps.ready()
+            except Exception as exc:
+                ready_error = exc
+                raise self.retry(
+                    exc=exc,
+                    countdown=interval,
+                    max_retries=max_retries,
+                    **retry_options,
+                ) from exc
             if not ready:
                 raise self.retry(countdown=interval, max_retries=max_retries, **retry_options)
+        except Retry:
+            raise
+        except Exception as exc:
+            # The broker refused the retry, or retries ran out: nothing polls the chord again, so fail it.
+            logger.exception("Chord %r: chord_unlock could not be retried: %r", group_id, exc)
+            cause = getattr(exc, "reason", None) or exc
+            reason = f"chord_unlock could not be retried: {cause!r}"
+            if ready_error is not None and ready_error is not cause:
+                reason += f" (after deps.ready() raised {ready_error!r})"
+            chord_error = _create_chord_error_with_cause(message=reason, original_exc=cause)
+            app.backend.chord_error_from_stack(callback=callback, exc=chord_error)
+            raise
 
-        callback = maybe_signature(callback, app=app)
+        # A copy of this run that the broker delivers again must not finish the chord twice.
+        claim = app.backend.try_claim_chord_unlock(group_id)
+        if claim == ChordUnlockClaim.DISPATCHED:
+            logger.info("Chord %r: an earlier chord_unlock run finished it", group_id)
+            return
+        if claim == ChordUnlockClaim.IN_PROGRESS:
+            raise self.retry(countdown=interval, max_retries=max_retries, **retry_options)
         try:
             with allow_join_result():
                 ret = j(
@@ -124,6 +146,8 @@ def add_unlock_chord_task(app):
                 logger.exception("Chord %r raised: %r", group_id, exc)
                 chord_error = _create_chord_error_with_cause(message=f"Callback error: {exc!r}", original_exc=exc)
                 app.backend.chord_error_from_stack(callback=callback, exc=chord_error)
+        finally:
+            app.backend.mark_chord_unlock_dispatched(group_id)
 
     return unlock_chord
 

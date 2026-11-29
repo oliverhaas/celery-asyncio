@@ -42,6 +42,13 @@ class DummyClient:
     def incr(self, key, delta=1):
         return self.cache.incr(key, delta)
 
+    def add(self, key, value, *args, **kwargs):
+        with self.cache.mutex:
+            if key in self.cache:
+                return False
+            self.cache[key] = value
+            return True
+
     def touch(self, key, expire):
         pass
 
@@ -60,6 +67,7 @@ class CacheBackend(KeyValueStoreBackend):
     supports_result_compression = True
     supports_native_join = True
     implements_incr = True
+    implements_add = True
 
     def __init__(self, app, expires=None, backend=None, options=None, url=None, **kwargs):
         options = {} if not options else options
@@ -94,10 +102,15 @@ class CacheBackend(KeyValueStoreBackend):
     def _apply_chord_incr(self, header_result_args, body, **kwargs):
         chord_key = self.get_key_for_chord(header_result_args[0])
         self.client.set(chord_key, 0, time=self.expires)
+        # Reapplying a frozen chord reuses its group id, so the last run's claim goes.
+        self.delete(self.get_key_for_chord(header_result_args[0], ".done"))
         return super()._apply_chord_incr(header_result_args, body, **kwargs)
 
     def incr(self, key):
         return self.client.incr(key)
+
+    def add(self, key, value):
+        return self.client.add(key, value, self.expires)
 
     def expire(self, key, value):
         return self.client.touch(key, value)

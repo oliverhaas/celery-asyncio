@@ -22,6 +22,27 @@ app.config_from_object({
 
 Without a result backend, task return values are discarded. Set `result_extended = True` to store extra metadata (task name, args, kwargs, worker hostname).
 
+### Expiry
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `result_expires` | 1 day | Seconds, or a `timedelta`, a stored result is kept |
+| `result_failure_expires` | `result_expires` | Seconds, or a `timedelta`, a result in the `FAILURE` state is kept |
+| `result_chord_expires` | `result_expires` | Seconds, or a `timedelta`, a chord's bookkeeping is kept after the chord starts or one of its header tasks finishes |
+
+A value of 0 means never. `result_failure_expires` keeps failures longer, or
+shorter, than other results.
+
+A chord whose bookkeeping expires before its next header task finishes never
+runs its body, so set `result_chord_expires` longer than the slowest header
+task. With 0 the bookkeeping of a chord that never completes, for example after
+a lost header task, is never removed. The group key keeps at least
+`result_expires`, as it can also hold a `GroupResult` saved with `save()`.
+
+Only the Valkey/Redis backend reads `result_failure_expires` and
+`result_chord_expires`. Another backend ignores `result_failure_expires` and
+warns when it is built.
+
 ### Transport options
 
 `result_backend_transport_options` is passed through to the backend. The

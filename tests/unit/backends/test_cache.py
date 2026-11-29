@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from celery import signature, states, uuid
+from celery.app.task import Context
 from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC
 from celery.backends.cache import CacheBackend, backends
 from celery.exceptions import ImproperlyConfigured
@@ -93,10 +94,17 @@ class test_CacheBackend:
         task.request.group = result_args[0]
         tb.apply_chord(result_args, None)
 
+        header_ids = [uuid(), uuid()]
+        deps.results = [self.app.AsyncResult(task_id) for task_id in header_ids]
+        for task_id in header_ids:
+            tb.mark_as_done(task_id, 10)
+
         deps.join_native.assert_not_called()
+        task.request.id = header_ids[0]
         tb.on_chord_part_return(task.request, "SUCCESS", 10)
         deps.join_native.assert_not_called()
 
+        task.request.id = header_ids[1]
         tb.on_chord_part_return(task.request, "SUCCESS", 10)
         deps.join_native.assert_called_with(propagate=True, timeout=3.0)
         deps.delete.assert_called_with()
@@ -130,3 +138,65 @@ class test_CacheBackend:
     def test_backends(self):
         for name, fun in backends.items():
             assert fun()
+
+
+class test_CacheBackend_chord_parts:
+    """A chord on the memory cache completes once, however often its header tasks run."""
+
+    def setup_method(self):
+        self.app.conf.result_chord_join_timeout = 0.1
+        self.tb = CacheBackend(backend="memory://", app=self.app)
+        self.gid = uuid()
+        self.ids = [uuid(), uuid()]
+        self.body = signature("body", app=self.app)
+        self.body.delay = Mock(name="body.delay")
+        self.tb.apply_chord((self.gid, [self.app.AsyncResult(task_id) for task_id in self.ids]), self.body)
+
+    def header_returns(self, index, retval):
+        request = Context(id=self.ids[index], group=self.gid, group_index=index, chord=self.body)
+        self.tb.mark_as_done(self.ids[index], retval, request=request)
+
+    def test_a_header_task_run_twice_does_not_complete_the_chord_early(self):
+        with patch.object(self.tb, "chord_error_from_stack") as fail:
+            self.header_returns(0, 1)
+            self.header_returns(0, 1)
+            fail.assert_not_called()
+            self.body.delay.assert_not_called()
+            self.header_returns(1, 2)
+        fail.assert_not_called()
+        self.body.delay.assert_called_once_with([1, 2])
+
+    def test_a_header_task_run_again_after_the_chord_completed_is_ignored(self):
+        with patch.object(self.tb, "chord_error_from_stack") as fail:
+            self.header_returns(0, 1)
+            self.header_returns(1, 2)
+            self.header_returns(1, 2)
+        fail.assert_not_called()
+        self.body.delay.assert_called_once_with([1, 2])
+
+    def test_a_chord_applied_again_completes_again(self):
+        self.header_returns(0, 1)
+        self.header_returns(1, 2)
+        self.ids = [uuid(), uuid()]
+        self.tb.apply_chord((self.gid, [self.app.AsyncResult(task_id) for task_id in self.ids]), self.body)
+        self.header_returns(0, 3)
+        self.header_returns(1, 4)
+        assert [c.args for c in self.body.delay.call_args_list] == [([1, 2],), ([3, 4],)]
+
+    def test_an_expired_group_fails_the_chord_once(self):
+        self.tb.delete_group(self.gid)
+        with patch.object(self.tb, "chord_error_from_stack") as fail:
+            self.header_returns(0, 1)
+            self.header_returns(1, 2)
+        fail.assert_called_once()
+        self.body.delay.assert_not_called()
+
+    def test_a_lost_header_result_fails_the_chord_once(self):
+        self.header_returns(0, 1)
+        self.tb.delete(self.tb.get_key_for_task(self.ids[0]))
+        with patch.object(self.tb, "chord_error_from_stack") as fail:
+            self.header_returns(1, 2)
+            self.header_returns(1, 2)
+        fail.assert_called_once()
+        assert self.ids[0] in str(fail.call_args.args[1])
+        self.body.delay.assert_not_called()

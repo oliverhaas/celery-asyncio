@@ -14,6 +14,7 @@ import time
 import warnings
 from collections import deque
 from datetime import timedelta
+from enum import StrEnum
 from functools import partial
 from uuid import UUID
 
@@ -43,7 +44,7 @@ from celery.exceptions import (
     TimeoutError,
 )
 from celery.result import GroupResult, ResultBase, ResultSet, allow_join_result, result_from_tuple
-from celery.utils.functional import LRUCache, arity_greater
+from celery.utils.functional import LRUCache, arity_greater, maybe_list
 from celery.utils.log import get_logger
 from celery.utils.serialization import (
     create_exception_cls,
@@ -88,6 +89,11 @@ The {0} result backend cannot store compressed payloads, so the
 result_compression setting is ignored and results are stored uncompressed.
 """
 
+W_FAILURE_EXPIRES_UNSUPPORTED = """\
+The {0} result backend does not support result_failure_expires, so failed
+results expire like any other result.
+"""
+
 
 def compress_payload(payload, compression):
     """Compress an encoded result payload so that it describes its own method.
@@ -113,6 +119,21 @@ def decompress_payload(payload):
         return payload
     content_type, _, body = payload[len(COMPRESSED_PAYLOAD_MAGIC) :].partition(b"\x00")
     return decompress(body, content_type.decode("utf-8"))
+
+
+class ChordUnlockClaim(StrEnum):
+    """What a chord_unlock run that found the header ready does next."""
+
+    #: Dispatch the body or fail the chord, then mark the chord dispatched.
+    CLAIMED = "claimed"
+    #: An earlier run dispatched the body or failed the chord: do nothing.
+    DISPATCHED = "dispatched"
+    #: Another live run is finishing the chord: poll again.
+    IN_PROGRESS = "in_progress"
+
+
+#: The value of a chord's unlock claim once a chord_unlock run finished the chord.
+CHORD_UNLOCK_DONE = "done"
 
 
 def unpickle_backend(cls, args, kwargs):
@@ -176,6 +197,9 @@ class Backend:
     #: a compressed payload. :setting:`result_compression` is ignored when not.
     supports_result_compression = False
 
+    #: If true the backend keeps failed results for :setting:`result_failure_expires`.
+    supports_failure_expires = False
+
     retry_policy = {
         "max_retries": 20,
         "interval_start": 0,
@@ -203,6 +227,8 @@ class Backend:
         self._cache = _nulldict() if cmax == -1 else LRUCache(limit=cmax)
 
         self.expires = self.prepare_expires(expires, expires_type)
+        if conf.get("result_failure_expires") is not None and not self.supports_failure_expires:
+            warnings.warn(W_FAILURE_EXPIRES_UNSUPPORTED.format(type(self).__name__), UserWarning, stacklevel=2)
 
         # precedence: accept, conf.result_accept_content, conf.accept_content
         self.accept = conf.result_accept_content if accept is None else accept
@@ -303,6 +329,16 @@ class Backend:
             if call_errbacks and request.errbacks:
                 self._call_task_errbacks(request, exc, traceback)
 
+    def _errback_arity_greater(self, errback, n):
+        """Check the arity left after the arguments a mutable errback stores."""
+        header = errback.type.__header__
+        if errback.immutable or not (errback.args or errback.kwargs):
+            return arity_greater(header, n)
+        try:
+            return arity_greater(partial(header, *errback.args, **errback.kwargs), n)
+        except TypeError, ValueError:
+            return arity_greater(header, n)
+
     def _call_task_errbacks(self, request, exc, traceback):
         old_signature = []
         for errback in request.errbacks:
@@ -322,7 +358,7 @@ class Backend:
                     # workaround to support tasks with bind=True executed as
                     # link errors. Otherwise, retries can't be used
                     not isinstance(errback.type.__header__, partial)
-                    and arity_greater(errback.type.__header__, 1)
+                    and self._errback_arity_greater(errback, 1)
                 ):
                     try:
                         errback(request, exc, traceback)
@@ -421,7 +457,9 @@ class Backend:
         # effort for new style errbacks and may be slightly misleading about
         # what really went wrong, but at least we call them!
         fake_request = _create_fake_task_request(
-            task_id=callback.options.get("task_id"), errbacks=callback.options.get("link_error", []), **callback
+            task_id=callback.options.get("task_id"),
+            errbacks=maybe_list(callback.options.get("link_error")) or [],
+            **callback,
         )
         try:
             self._call_task_errbacks(fake_request, original_exc, None)
@@ -476,7 +514,7 @@ class Backend:
                         # Create fake request for error callbacks
                         fake_request = _create_fake_task_request(
                             task_id=result.id,
-                            errbacks=group_callback.options.get("link_error", []),
+                            errbacks=maybe_list(group_callback.options.get("link_error")) or [],
                             task_name=getattr(result, "task", "unknown"),
                         )
 
@@ -1092,6 +1130,22 @@ class Backend:
         """Async version of set_chord_size. Default delegates to sync."""
         return await sync_to_async(self.set_chord_size, thread_sensitive=False)(group_id, chord_size)
 
+    #: Seconds a chord_unlock run's claim on a chord counts as held by a live worker.
+    #: A redelivered run takes over an older claim, so the body is not lost with a lost worker.
+    chord_unlock_claim_lease = 60.0
+
+    def try_claim_chord_unlock(self, group_id):
+        """Claim finishing the chord on `group_id` for this chord_unlock run.
+
+        A backend that cannot claim atomically returns
+        :attr:`ChordUnlockClaim.CLAIMED` every time, so a redelivered run
+        dispatches the body again.
+        """
+        return ChordUnlockClaim.CLAIMED
+
+    def mark_chord_unlock_dispatched(self, group_id):
+        """Record that a chord_unlock run dispatched the body of the chord on `group_id` or failed it."""
+
     def fallback_chord_unlock(self, header_result, body, countdown=1, **kwargs):
         kwargs["result"] = [r.as_tuple() for r in header_result]
         try:
@@ -1220,11 +1274,14 @@ class SyncBackendMixin:
         time_elapsed = 0.0
 
         while 1:
+            started = time.monotonic()
             meta = self.get_task_meta(task_id)
             if meta["status"] in states.READY_STATES:
                 return meta
             if on_interval:
                 on_interval()
+            # The poll and the callback count against the deadline, not only the sleep.
+            time_elapsed += time.monotonic() - started
             # Not truthiness: a timeout of 0 polls once, it does not wait forever
             # (upstream 79f3ed8d8).
             if timeout is not None and time_elapsed >= timeout:
@@ -1255,6 +1312,9 @@ class BaseKeyValueStoreBackend(Backend):
     group_keyprefix = "celery-taskset-meta-"
     chord_keyprefix = "chord-unlock-"
     implements_incr = False
+    #: If true the backend implements :meth:`add`, and a chord completes once
+    #: however often the broker delivers its header tasks or chord_unlock.
+    implements_add = False
 
     def __init__(self, *args, **kwargs):
         if hasattr(self.key_t, "__func__"):  # pragma: no cover
@@ -1302,6 +1362,10 @@ class BaseKeyValueStoreBackend(Backend):
 
     def incr(self, key):
         raise NotImplementedError("Does not implement incr")
+
+    def add(self, key, value):
+        """Store `value` unless `key` exists, atomically; return whether it did."""
+        raise NotImplementedError("Does not implement add")
 
     def expire(self, key, value):
         pass
@@ -1393,9 +1457,12 @@ class BaseKeyValueStoreBackend(Backend):
         time_elapsed = 0.0
         while ids:
             keys = list(ids)
+            started = time.monotonic()
             r = self._mget_to_results(self.mget([self.get_key_for_task(k) for k in keys]), keys, READY_STATES)
             cache.update(r)
             ids.difference_update({bytes_to_str(v) for v in r})
+            # The backend request counts against the deadline, not only the sleep.
+            time_elapsed += time.monotonic() - started
             for key, value in r.items():
                 if on_message is not None:
                     on_message(value)
@@ -1408,13 +1475,18 @@ class BaseKeyValueStoreBackend(Backend):
             if timeout is not None and time_elapsed >= timeout:
                 raise TimeoutError(f"Operation timed out ({timeout})")
             if on_interval:
+                started = time.monotonic()
                 on_interval()
+                time_elapsed += time.monotonic() - started
+                if timeout is not None and time_elapsed >= timeout:
+                    raise TimeoutError(f"Operation timed out ({timeout})")
+            iterations += 1
+            if max_iterations and iterations >= max_iterations:
+                # No poll follows, so a sleep would only delay the caller.
+                break
             nap = interval if timeout is None else min(interval, timeout - time_elapsed)
             time.sleep(nap)  # don't busy loop.
             time_elapsed += nap
-            iterations += 1
-            if max_iterations and iterations >= max_iterations:
-                break
 
     def _forget(self, task_id):
         self.delete(self.get_key_for_task(task_id))
@@ -1523,6 +1595,10 @@ class BaseKeyValueStoreBackend(Backend):
                 ChordError(f"Cannot restore group: {exc!r}"),
             )
         if deps is None:
+            # A copy of a header task that returns after the chord completed finds
+            # it claimed. Otherwise the group expired: fail the chord, once.
+            if self.implements_add and not self._claim_chord(gid):
+                return None
             try:
                 raise ValueError(gid)
             except ValueError as exc:
@@ -1532,15 +1608,21 @@ class BaseKeyValueStoreBackend(Backend):
                     callback,
                     ChordError(f"GroupResult {gid} no longer exists"),
                 )
+        if self.implements_add:
+            self.set(self._get_key_for_chord_part(gid, request.id), 1)
         val = self.incr(key)
         # Set the chord size to the value defined in the request, or fall back
         # to the number of dependencies we can see from the restored result
         size = request.chord.get("chord_size")
         if size is None:
             size = len(deps)
-        if val > size:  # pragma: no cover
+        if val > size and not self.implements_add:  # pragma: no cover
             logger.warning("Chord counter incremented too many times for %r", gid)
-        elif val == size:
+        elif val >= size:
+            # A header task that the broker delivers again counts again, so the
+            # count can reach the size before every header task returned.
+            if self.implements_add and not self._complete_chord_once(request, deps):
+                return None
             callback = maybe_signature(request.chord, app=app)
             j = deps.join_native if deps.supports_native_join else deps.join
             try:
@@ -1565,8 +1647,64 @@ class BaseKeyValueStoreBackend(Backend):
             finally:
                 deps.delete()
                 self.delete(key)
+                if self.implements_add:
+                    # The chord's claim stays: it stops a copy of a header task that returns later.
+                    for task_id in dict.fromkeys(result.id for result in deps.results):
+                        self.delete(self._get_key_for_chord_part(gid, task_id))
         else:
             self.expire(key, self.expires)
+
+    def try_claim_chord_unlock(self, group_id):
+        if not self.implements_add:
+            return super().try_claim_chord_unlock(group_id)
+        key = self.get_key_for_chord(group_id, ".unlock")
+        if self.add(key, str(time.time())):
+            return ChordUnlockClaim.CLAIMED
+        claim = bytes_to_str(self.get(key) or "")
+        if claim == CHORD_UNLOCK_DONE:
+            return ChordUnlockClaim.DISPATCHED
+        try:
+            claimed_at = float(claim)
+        except ValueError:
+            claimed_at = 0.0
+        if time.time() - claimed_at < self.chord_unlock_claim_lease:
+            return ChordUnlockClaim.IN_PROGRESS
+        # The run holding the claim was lost before it finished the chord.
+        self.set(key, str(time.time()))
+        return ChordUnlockClaim.CLAIMED
+
+    def mark_chord_unlock_dispatched(self, group_id):
+        if self.implements_add:
+            self.set(self.get_key_for_chord(group_id, ".unlock"), CHORD_UNLOCK_DONE)
+
+    def _claim_chord(self, group_id):
+        """Return true for the one run that completes or fails the chord."""
+        return self.add(self.get_key_for_chord(group_id, ".done"), 1)
+
+    def _get_key_for_chord_part(self, group_id, task_id):
+        return self.get_key_for_chord(group_id, f".{task_id}")
+
+    def _complete_chord_once(self, request, deps):
+        """Return true for the one run that completes the chord, once every header result is stored.
+
+        A header task that returned without a stored result lost it: that fails the chord, once.
+        """
+        gid = request.group
+        missing = self._missing_results([result.id for result in deps.results])
+        if missing and all(self.get(self._get_key_for_chord_part(gid, task_id)) is not None for task_id in missing):
+            # A header task stores its result before its key, so one that returned between the two reads shows now.
+            missing = self._missing_results(missing)
+            if missing and self._claim_chord(gid):
+                try:
+                    raise ChordError(f"Chord header results missing: {', '.join(missing)}")
+                except ChordError as exc:
+                    logger.exception("Chord %r raised: %r", gid, exc)
+                    self.chord_error_from_stack(maybe_signature(request.chord, app=self.app), exc)
+        return not missing and self._claim_chord(gid)
+
+    def _missing_results(self, task_ids):
+        ready = self._mget_to_results(self.mget([self.get_key_for_task(task_id) for task_id in task_ids]), task_ids)
+        return [task_id for task_id in task_ids if task_id not in ready]
 
 
 class KeyValueStoreBackend(BaseKeyValueStoreBackend, SyncBackendMixin):

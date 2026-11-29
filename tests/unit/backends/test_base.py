@@ -666,6 +666,43 @@ class test_BaseBackend_dict:
 
         assert called == ["failing", "ok"]
 
+    @patch("celery.backends.base.group")
+    def test_old_style_errback_with_a_stored_arg_is_called_with_the_task_id(self, mock_group):
+        b = BaseBackend(app=self.app)
+        b._store_result = Mock()
+
+        @self.app.task(shared=False)
+        def old_style_errback(task_id, label):
+            pass
+
+        request = Mock(name="request")
+        request.delivery_info = {}
+        request.errbacks = [old_style_errback.s("label")]
+
+        b.mark_as_failure("id", KeyError(), request=request)
+
+        mock_group.assert_called_once_with(request.errbacks, app=self.app)
+        mock_group.return_value.apply_async.assert_called_once_with(
+            (request.id,), parent_id=request.id, root_id=request.root_id
+        )
+
+    def test_new_style_errback_with_a_stored_arg_gets_the_failure(self):
+        b = BaseBackend(app=self.app)
+        b._store_result = Mock()
+        called = []
+
+        @self.app.task(shared=False)
+        def new_style_errback(request, exc, traceback, label):
+            called.append((exc, label))
+
+        request = Mock(name="request")
+        request.errbacks = [new_style_errback.s("label")]
+        exc = KeyError()
+
+        b.mark_as_failure("id", exc, request=request)
+
+        assert called == [(exc, "label")]
+
     def test_mark_as_failure__chord(self):
         b = BaseBackend(app=self.app)
         b._store_result = Mock()
@@ -797,6 +834,33 @@ class test_BaseBackend_dict:
 
         assert states_at_revoke == [states.FAILURE, states.FAILURE]
 
+    @pytest.mark.parametrize(
+        ("link_error", "called"),
+        [("single", ["errb"]), ("list", ["errb"]), ("two", ["errb", "errb2"]), ("none", [])],
+    )
+    def test_chord_error_from_stack_errback_forms(self, link_error, called):
+        errb, errb2 = signature("errb", app=self.app), signature("errb2", app=self.app)
+        options = {"task_id": "body-id"}
+        if link_error != "none":
+            options["link_error"] = {"single": errb, "list": [errb], "two": [errb, errb2]}[link_error]
+        callback = signature("body", options=options, app=self.app)
+        sent = []
+
+        class RecordingGroup:
+            def __init__(self, sigs, app=None):
+                sent.extend(sig.task for sig in sigs)
+
+            def apply_async(self, *args, **kwargs):
+                pass
+
+        with patch.object(self.b, "store_result"), patch("celery.backends.base.group", RecordingGroup):
+            try:
+                raise ValueError("header failed")
+            except ValueError as exc:
+                self.b.chord_error_from_stack(callback, exc=exc)
+
+        assert sent == called
+
     def test_exception_to_python_when_None(self):
         b = BaseBackend(app=self.app)
         assert b.exception_to_python(None) is None
@@ -867,7 +931,26 @@ class test_BaseBackend_dict:
         with pytest.raises(TimeoutError):
             b.wait_for(task_id="1", timeout=0.1, interval=10)
 
-        assert sleep.call_args_list == [call(0.1)]
+        # The poll itself counts against the deadline, so the nap is at most what is left.
+        ((nap,),) = (c.args for c in sleep.call_args_list)
+        assert 0 < nap <= 0.1
+
+    def test_wait_for_counts_the_poll_against_the_timeout(self):
+        clock = [0.0]
+        self.patching("time.sleep")
+        self.patching("time.monotonic", lambda: clock[0])
+        b = BaseBackend(app=self.app)
+
+        def slow_poll(task_id):
+            clock[0] += 1.0
+            return {"status": states.PENDING}
+
+        b._get_task_meta_for = Mock(side_effect=slow_poll)
+
+        with pytest.raises(TimeoutError):
+            b.wait_for(task_id="1", timeout=2, interval=0.5)
+
+        assert b._get_task_meta_for.call_count == 2
 
     def test_get_children(self):
         b = BaseBackend(app=self.app)
@@ -1182,6 +1265,15 @@ class test_BaseBackend_dict:
         assert fake_request.errbacks == errbacks
         assert fake_request.task == "test.task"
 
+    def test_handle_group_chord_error_with_a_single_signature_errback(self):
+        errback = signature("errb", app=self.app)
+        b, backend, group_callback, _, exc = self._setup_group_chord_error_test(errbacks=errback)
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        fake_request = backend._call_task_errbacks.call_args[0][0]
+        assert fake_request.errbacks == [errback]
+
     def test_handle_group_chord_error_cleanup_exception_handling(self):
         """Test _handle_group_chord_error handles cleanup exceptions gracefully."""
         b = self.b
@@ -1441,7 +1533,44 @@ class test_KeyValueStoreBackend:
         with pytest.raises(self.b.TimeoutError):
             list(self.b.get_many([uuid()], timeout=0.1, interval=10))
 
-        assert sleep.call_args_list == [call(0.1)]
+        # The backend request counts against the deadline, so the nap is at most what is left.
+        ((nap,),) = (c.args for c in sleep.call_args_list)
+        assert 0 < nap <= 0.1
+
+    def test_get_many_counts_the_backend_request_against_the_timeout(self):
+        clock = [0.0]
+        self.patching("time.sleep")
+        self.patching("time.monotonic", lambda: clock[0])
+        mget = self.b.mget
+
+        def slow_mget(keys):
+            clock[0] += 1.0
+            return mget(keys)
+
+        with patch.object(self.b, "mget", side_effect=slow_mget) as polls, pytest.raises(self.b.TimeoutError):
+            list(self.b.get_many([uuid()], timeout=2, interval=0.5))
+
+        assert polls.call_count == 2
+
+    def test_get_many_counts_a_slow_on_interval_against_the_timeout(self):
+        clock = [0.0]
+        sleep = self.patching("time.sleep")
+        self.patching("time.monotonic", lambda: clock[0])
+
+        def slow_callback():
+            clock[0] += 5.0
+
+        with pytest.raises(self.b.TimeoutError):
+            list(self.b.get_many([uuid()], timeout=2, interval=0.5, on_interval=slow_callback))
+
+        sleep.assert_not_called()
+
+    def test_get_many_does_not_sleep_after_the_last_iteration(self):
+        sleep = self.patching("time.sleep")
+
+        assert list(self.b.get_many([uuid()], interval=10, max_iterations=1)) == []
+
+        sleep.assert_not_called()
 
     def test_get_many_passes_ready_states(self):
         tasks_length = 10
@@ -1974,6 +2103,13 @@ class test_backend_retries:
         self.app.conf.result_backend_thread_safe = False
         b = BaseBackend(app=self.app)
         assert b.thread_safe is False
+
+
+class test_result_failure_expires:
+    def test_a_backend_without_support_warns(self):
+        self.app.conf.result_failure_expires = 60
+        with pytest.warns(UserWarning, match="BaseBackend.*result_failure_expires"):
+            BaseBackend(app=self.app)
 
 
 class CompressibleBackend(BaseBackend):

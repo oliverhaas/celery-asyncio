@@ -36,6 +36,7 @@ class FilesystemBackend(KeyValueStoreBackend):
 
     #: The payload is written and read as raw bytes.
     supports_result_compression = True
+    implements_add = True
 
     def __init__(self, url=None, open=open, unlink=os.unlink, sep=os.sep, encoding=default_encoding, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -90,6 +91,20 @@ class FilesystemBackend(KeyValueStoreBackend):
     def set(self, key, value):
         with self.open(self._filename(key), "wb") as outfile:
             outfile.write(ensure_bytes(value))
+
+    def add(self, key, value):
+        # Linked into place from a staging file, so a reader never sees the file half written.
+        filename = self._filename(key)
+        staging = filename + b".adding-" + uuid().encode()
+        with self.open(staging, "wb") as outfile:
+            outfile.write(ensure_bytes(value))
+        try:
+            os.link(staging, filename)
+        except FileExistsError:
+            return False
+        finally:
+            self.unlink(staging)
+        return True
 
     def mget(self, keys):
         for key in keys:

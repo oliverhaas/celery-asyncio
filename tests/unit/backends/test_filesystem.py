@@ -10,7 +10,7 @@ import pytest
 import tests.skip
 from celery import states, uuid
 from celery.backends import filesystem
-from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC
+from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC, ChordUnlockClaim
 from celery.backends.filesystem import FilesystemBackend
 from celery.exceptions import ImproperlyConfigured
 
@@ -140,3 +140,29 @@ class test_FilesystemBackend:
             tb.cleanup()
 
         assert tb.get_key_for_task(task_id) in set(os.listdir(tb.path))
+
+    def test_add_does_not_overwrite_an_existing_key(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+
+        assert tb.add(b"key", "first")
+        assert not tb.add(b"key", "second")
+        assert tb.get(b"key") == b"first"
+        assert os.listdir(tb.path) == [b"key"]
+
+    def test_only_one_chord_unlock_run_finishes_a_chord(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        group_id = uuid()
+
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.IN_PROGRESS
+        tb.mark_chord_unlock_dispatched(group_id)
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.DISPATCHED
+
+    def test_a_chord_unlock_run_takes_over_the_claim_of_a_lost_run(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        group_id = uuid()
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+
+        with patch("celery.backends.base.time.time", return_value=time.time() + tb.chord_unlock_claim_lease + 1):
+            assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+            assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.IN_PROGRESS

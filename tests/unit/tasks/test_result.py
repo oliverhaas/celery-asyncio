@@ -9,7 +9,7 @@ import pytest
 from celery import _state, states, uuid
 from celery.app.task import Context
 from celery.backends.base import Backend, SyncBackendMixin
-from celery.exceptions import Ignore, ImproperlyConfigured, IncompleteStream, TimeoutError
+from celery.exceptions import Ignore, ImproperlyConfigured, IncompleteStream, TaskRevokedError, TimeoutError
 from celery.result import (
     AsyncResult,
     EagerResult,
@@ -625,6 +625,43 @@ class test_ResultSet:
         x.add(self.app.AsyncResult(2))
         assert len(x) == 2
 
+    def test_add_after_ready(self):
+        x = self.app.ResultSet([self.app.AsyncResult(uuid()) for _ in range(2)])
+        for result in x.results:
+            self.app.backend.mark_as_done(result.id, 1)
+        assert x.ready()
+        new = self.app.AsyncResult(uuid())
+
+        x.add(new)
+
+        assert len(x) == 3
+        assert not x.ready()
+        self.app.backend.mark_as_done(new.id, 1)
+        assert x.ready()
+
+    def test_then_waits_for_a_result_added_after_ready(self):
+        x = self.app.ResultSet([self.app.AsyncResult(uuid())])
+        done, pending = self.app.AsyncResult(uuid()), self.app.AsyncResult(uuid())
+        first, second, third = Mock(name="first"), Mock(name="second"), Mock(name="third")
+        with patch.object(type(x.backend), "is_async", True):
+            x.then(first)
+            for result in (x.results[0], done):
+                self.app.backend.mark_as_done(result.id, 1)
+            assert x.ready()
+            assert done.ready()
+            first.assert_called_once()
+            # Adding a result that is ready already keeps the set ready.
+            x.add(done)
+            x.then(second)
+            second.assert_called_once()
+            x.add(pending)
+            x.then(third)
+            third.assert_not_called()
+            self.app.backend.mark_as_done(pending.id, 1)
+            assert x.ready()
+            third.assert_called_once()
+        first.assert_called_once()
+
     @contextmanager
     def dummy_copy(self):
         with patch("celery.result.copy") as copy:
@@ -1098,6 +1135,24 @@ class test_EagerResult:
         control.revoke.assert_not_called()
         assert res.state == states.REVOKED
 
+    def test_get_after_revoke_raises_task_revoked_error(self):
+        res = EagerResult("x", 4, states.SUCCESS)
+
+        res.revoke()
+
+        with pytest.raises(TaskRevokedError):
+            res.get()
+        assert isinstance(res.get(propagate=False), TaskRevokedError)
+        assert res.traceback is None
+
+    async def test_aget_after_arevoke_raises_task_revoked_error(self):
+        res = self.raising.apply(args=[3, 3])
+
+        await res.arevoke()
+
+        with pytest.raises(TaskRevokedError):
+            await res.aget()
+
     @patch("celery.result.task_join_will_block")
     def test_get_sync_subtask_option(self, task_join_will_block):
         task_join_will_block.return_value = True
@@ -1113,6 +1168,13 @@ class test_EagerResult:
 
         res = EagerResult("x", "x", states.SUCCESS, name="test_task_named_argument")
         assert res.name == "test_task_named_argument"
+
+    @pytest.mark.parametrize("name", ["proj.add", None])
+    def test_copy_and_pickle_keep_the_name(self, name):
+        res = EagerResult("x", 4, states.SUCCESS, name=name)
+
+        assert copy.copy(res).name == name
+        assert pickle.loads(pickle.dumps(res)).name == name
 
 
 class test_tuples:

@@ -6,6 +6,7 @@ import logging
 import random
 import ssl
 import time
+import types
 from contextlib import contextmanager
 from datetime import timedelta
 from pickle import dumps, loads
@@ -23,7 +24,6 @@ except ImportError:
 from celery import signature, states, uuid
 from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC
 from celery.canvas import Signature
-from celery.contrib.testing.mocks import ContextMock
 from celery.exceptions import (
     BackendStoreError,
     ChordError,
@@ -34,16 +34,6 @@ from celery.exceptions import (
 from celery.result import AsyncResult, GroupResult
 from celery.utils.collections import AttributeDict
 from tests.unit import conftest
-
-
-def raise_on_second_call(mock, exc, *retval):
-    def on_first_call(*args, **kwargs):
-        mock.side_effect = exc
-        return mock.return_value
-
-    mock.side_effect = on_first_call
-    if retval:
-        (mock.return_value,) = retval
 
 
 class ConnectionError(Exception):
@@ -102,8 +92,13 @@ class Redis(conftest.MockCallbacks):
         self.set(key, value)
         self.expire(key, expires)
 
-    def set(self, key, value):
+    def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.keyspace:
+            return None
         self.keyspace[key] = value
+        if ex:
+            self.expiry[key] = ex
+        return True
 
     def expire(self, key, expires):
         self.expiry[key] = expires
@@ -113,7 +108,14 @@ class Redis(conftest.MockCallbacks):
         return bool(self.keyspace.pop(key, None))
 
     def register_script(self, script):
-        # The one script the backend registers on this client stores results:
+        from celery.backends.valkey_redis import RedisBackend
+
+        if script == RedisBackend._CHORD_CLAIM_EXTEND_LUA:
+            return self.extend_chord_claim
+        if script == RedisBackend._CHORD_RELEASE_LUA:
+            return self.release_chord_claim
+
+        # The other script the backend registers on this client stores results:
         # for each key, SET unless the status stored there is one of the
         # states that write protects, which it returns instead.
         def store_results(keys, args):
@@ -142,6 +144,30 @@ class Redis(conftest.MockCallbacks):
             return won
 
         return store_results
+
+    def extend_chord_claim(self, keys, args):
+        claim_key, size_key = keys
+        token, expires = args
+        owner = self.keyspace.get(claim_key)
+        if owner == token:
+            self.expiry[claim_key] = expires
+            return 1
+        if owner is None and size_key in self.keyspace:
+            self.keyspace[claim_key] = token
+            self.expiry[claim_key] = expires
+            return 1
+        return 0
+
+    def release_chord_claim(self, keys, args):
+        claim_key, *chord_keys = keys
+        token, done_expires = args
+        if self.keyspace.get(claim_key) != token:
+            return 0
+        for key in chord_keys:
+            self.keyspace.pop(key, None)
+        self.keyspace[claim_key] = "done"
+        self.expiry[claim_key] = done_expires
+        return 1
 
     def pipeline(self):
         return self.Pipeline(self)
@@ -277,6 +303,12 @@ class basetest_RedisBackend:
             self.b.set_chord_size(group_id, size)
             callback.delay = Mock(name="callback.delay")
             yield tasks, request, callback
+
+    def assert_chord_cleaned_up(self, group_id):
+        keyspace = self.b.client.keyspace
+        for suffix in (".j", ".t", ".s"):
+            assert self.b.get_key_for_group(group_id, suffix) not in keyspace
+        assert keyspace[self.b.get_key_for_group(group_id, ".c")] == "done"
 
     def setup_method(self):
         self.Backend = self.get_backend()
@@ -1059,7 +1091,7 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
         jkey = self.b.get_key_for_group("group_id", ".j")
         tkey = self.b.get_key_for_group("group_id", ".t")
         skey = self.b.get_key_for_group("group_id", ".s")
-        self.b.client.delete.assert_has_calls([call(jkey), call(tkey), call(skey)])
+        self.assert_chord_cleaned_up("group_id")
         self.b.client.expire.assert_has_calls(
             [
                 call(jkey, 86400),
@@ -1079,9 +1111,7 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
             assert self.b.client.hset.call_count
             self.b.client.hset.reset_mock()
         assert self.b.client.hvals.call_count
-        jkey = self.b.get_key_for_group("group_id", ".j")
-        tkey = self.b.get_key_for_group("group_id", ".t")
-        self.b.client.delete.assert_has_calls([call(jkey), call(tkey)])
+        self.assert_chord_cleaned_up("group_id")
         self.b.client.expire.assert_not_called()
 
         self.b.expires = old_expires
@@ -1096,9 +1126,7 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
             assert self.b.client.hset.call_count
             self.b.client.hset.reset_mock()
         assert self.b.client.hvals.call_count
-        jkey = self.b.get_key_for_group("group_id", ".j")
-        tkey = self.b.get_key_for_group("group_id", ".t")
-        self.b.client.delete.assert_has_calls([call(jkey), call(tkey)])
+        self.assert_chord_cleaned_up("group_id")
         self.b.client.expire.assert_not_called()
 
         self.b.expires = old_expires
@@ -1135,43 +1163,115 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
 
     def test_on_chord_part_return__ChordError(self):
         with self.chord_context(1) as (tasks, _request, callback):
-            self.b.client.pipeline = ContextMock()
-            raise_on_second_call(self.b.client.pipeline, ChordError())
-            self.b.client.pipeline.return_value.hset().hlen().get().get().expire().expire().expire().execute.return_value = (
-                1,
-                1,
-                0,
-                b"1",
-                4,
-                5,
-                6,
-            )
             task = self.app._tasks["add"] = Mock(name="add_task")
-            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            self.b.on_chord_part_return(tasks[0].request, states.FAILURE, KeyError(10))
             task.backend.fail_from_current_stack.assert_called_with(
                 callback.id,
                 exc=ANY,
             )
+            callback.delay.assert_not_called()
 
     def test_on_chord_part_return__other_error(self):
         with self.chord_context(1) as (tasks, _request, callback):
-            self.b.client.pipeline = ContextMock()
-            raise_on_second_call(self.b.client.pipeline, RuntimeError())
-            self.b.client.pipeline.return_value.hset().hlen().get().get().expire().expire().expire().execute.return_value = (
-                1,
-                1,
-                0,
-                b"1",
-                4,
-                5,
-                6,
-            )
+            self.b.client.hvals.side_effect = RuntimeError()
             task = self.app._tasks["add"] = Mock(name="add_task")
             self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
             task.backend.fail_from_current_stack.assert_called_with(
                 callback.id,
                 exc=ANY,
             )
+            callback.delay.assert_not_called()
+
+    def test_on_chord_part_return__same_task_at_two_header_indexes(self):
+        # A frozen signature used twice in a header runs twice under one task id.
+        with self.chord_context(2) as (tasks, _request, callback):
+            request = tasks[0].request
+            self.b.on_chord_part_return(request, states.SUCCESS, 10)
+            request.group_index = 1
+            self.b.on_chord_part_return(request, states.SUCCESS, 10)
+            callback.delay.assert_called_once_with([10, 10])
+
+    def test_on_chord_part_return__copy_of_the_last_task_during_dispatch(self):
+        with self.chord_context(2) as (tasks, _request, callback):
+            last = tasks[1].request
+
+            def redeliver_last(resl):
+                if callback.delay.call_count == 1:
+                    self.b.on_chord_part_return(last, states.SUCCESS, 20)
+
+            callback.delay.side_effect = redeliver_last
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            self.b.on_chord_part_return(last, states.SUCCESS, 20)
+            callback.delay.assert_called_once_with([10, 20])
+            self.assert_chord_cleaned_up("gid1")
+
+    def test_on_chord_part_return__claimed_by_another_worker(self):
+        with self.chord_context(2) as (tasks, _request, callback):
+            ckey = self.b.get_key_for_group("gid1", ".c")
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            self.b.client.keyspace[ckey] = "other-worker"
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
+            callback.delay.assert_not_called()
+            assert self.b.client.keyspace[ckey] == "other-worker"
+            assert self.b.get_key_for_group("gid1", ".j") in self.b.client.keyspace
+
+    def test_on_chord_part_return__claim_lost_during_the_join(self):
+        with self.chord_context(1) as (tasks, _request, callback):
+            ckey = self.b.get_key_for_group("gid1", ".c")
+            hvals = self.b.client.hvals.side_effect
+
+            def take_over(key):
+                self.b.client.keyspace[ckey] = "other-worker"
+                return hvals(key)
+
+            self.b.client.hvals.side_effect = take_over
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            callback.delay.assert_not_called()
+            assert self.b.client.keyspace[ckey] == "other-worker"
+
+    def test_on_chord_part_return__claim_lost_during_publish(self):
+        with self.chord_context(1) as (tasks, _request, callback):
+            ckey = self.b.get_key_for_group("gid1", ".c")
+            callback.delay.side_effect = lambda resl: self.b.client.keyspace.__setitem__(ckey, "other-worker")
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            callback.delay.assert_called_once_with([10])
+            assert self.b.client.keyspace[ckey] == "other-worker"
+            assert self.b.get_key_for_group("gid1", ".j") in self.b.client.keyspace
+
+    def test_on_chord_part_return__copy_of_a_task_after_the_chord_failed(self):
+        with (
+            self.chord_context(2) as (tasks, _request, callback),
+            patch.object(self.b, "chord_error_from_stack") as fail,
+        ):
+            self.b.on_chord_part_return(tasks[0].request, states.FAILURE, KeyError(10))
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
+            fail.assert_called_once()
+            keyspace = self.b.client.keyspace
+            assert self.b.get_key_for_group("gid1", ".j") in keyspace
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
+            fail.assert_called_once()
+            callback.delay.assert_not_called()
+            assert self.b.get_key_for_group("gid1", ".s") not in keyspace
+            assert keyspace[self.b.get_key_for_group("gid1", ".c")] == "done"
+
+    def test_on_chord_part_return__chord_applied_again(self):
+        # Reapplying a frozen chord reuses its group id.
+        with self.chord_context(1) as (tasks, _request, callback):
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            self.b.set_chord_size("gid1", 1)
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 11)
+            assert callback.delay.call_args_list == [call([10]), call([11])]
+
+    def test_on_chord_part_return__keys_expire_after_result_chord_expires(self):
+        self.app.conf.result_chord_expires = 60
+        self.b = self.Backend(app=self.app)
+        with self.chord_context(2) as (tasks, _request, _callback):
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+        expiry = self.b.client.expiry
+        for suffix in (".j", ".t", ".s"):
+            assert expiry[self.b.get_key_for_group("gid1", suffix)] == 60
+        # The group key keeps result_expires: it can hold a GroupResult the user saved.
+        assert expiry[self.b.get_key_for_group("gid1")] == 86400
 
 
 class test_RedisBackend_chords_complex(basetest_RedisBackend):
@@ -1212,12 +1312,15 @@ class test_RedisBackend_chords_complex(basetest_RedisBackend):
         mock_group_result = Mock()
         mock_group_result.return_value.results = results
         self.app.GroupResult = mock_group_result
+        mock_group_result.return_value.id = "gid11"
+        mock_group_result.return_value.as_tuple.return_value = (("gid11", None), [])
         header_result_args = ("gid11", results)
         self.b.apply_chord(header_result_args, None)
+        gkey = self.b.get_key_for_group("gid11")
         if assert_save_called:
-            mock_group_result.return_value.save.assert_called_once_with(backend=self.b)
+            assert self.b.decode(self.b.client.keyspace[gkey]) == {"result": [["gid11", None], []]}
         else:
-            mock_group_result.return_value.save.assert_not_called()
+            assert gkey not in self.b.client.keyspace
 
     def test_on_chord_part_return_timeout(self, complex_header_result):
         tasks = [self.create_task(i) for i in range(10)]
@@ -1316,15 +1419,19 @@ class _AsyncRedis:
     async def mget(self, keys):
         return [self.keyspace.get(key) for key in keys]
 
-    async def set(self, key, value):
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.keyspace:
+            return None
         self.keyspace[key] = value
         return True
 
     async def setex(self, key, expires, value):
         self.keyspace[key] = value
+        self.sync_client.expiry[key] = expires
         return True
 
     async def expire(self, key, value):
+        self.sync_client.expiry[key] = value
         return True
 
     async def delete(self, key):
@@ -1408,6 +1515,20 @@ class test_RedisBackend_store_result(basetest_RedisBackend):
     def setup_method(self):
         self.Backend = self.get_backend()
         self.b = self.Backend(app=self.app)
+
+    @pytest.mark.parametrize("serializer", ["json", "pickle"])
+    def test_a_failed_result_expires_after_result_failure_expires(self, serializer):
+        self.app.conf.result_failure_expires = 60
+        b = self.Backend(app=self.app, serializer=serializer)
+        b.mark_as_failure("tid-failed", KeyError("x"))
+        b.mark_as_done("tid-done", 1)
+        assert b.client.expiry[b.get_key_for_task("tid-failed")] == 60
+        assert b.client.expiry[b.get_key_for_task("tid-done")] == 86400
+
+    def test_result_failure_expires_does_not_warn(self, recwarn):
+        self.app.conf.result_failure_expires = 60
+        self.Backend(app=self.app)
+        assert not [w for w in recwarn if "result_failure_expires" in str(w.message)]
 
     def test_stores_without_reading_the_stored_result_first(self):
         # Reading the stored meta back before writing cost a sync task a
@@ -1573,6 +1694,17 @@ class test_RedisBackend_astore_result:
         await b.astore_result(task_id, KeyError("boom"), states.FAILURE)
 
         assert (await b.aget_task_meta(task_id, cache=False))["status"] == states.FAILURE
+
+    @pytest.mark.parametrize("serializer", ["json", "pickle"])
+    async def test_a_failed_result_expires_after_result_failure_expires(self, serializer):
+        self.app.conf.result_failure_expires = 60
+        b = self.Backend(app=self.app, serializer=serializer)
+
+        await b.astore_result("tid-failed", KeyError("boom"), states.FAILURE)
+        await b.astore_result("tid-done", "done", states.SUCCESS)
+
+        assert b.client.expiry[b.get_key_for_task("tid-failed")] == 60
+        assert b.client.expiry[b.get_key_for_task("tid-done")] == 86400
 
     async def test_a_revoke_guards_against_every_finished_state(self):
         script = self._stub_script(None)
@@ -1823,6 +1955,45 @@ class test_RedisBackend_aget_many:
 
         assert len(await self.b.aget_many(ids, timeout=0.01, interval=0.01, on_interval=results_arrive)) == 3
 
+    async def test_counts_the_backend_request_against_the_timeout(self):
+        clock = [0.0]
+        amget = self.b.amget
+
+        async def slow_amget(keys):
+            clock[0] += 1.0
+            return await amget(keys)
+
+        with (
+            patch("celery.backends.valkey_redis.monotonic", lambda: clock[0]),
+            patch("celery.backends.valkey_redis.asyncio.sleep", AsyncMock()),
+            patch.object(self.b, "amget", side_effect=slow_amget) as polls,
+            pytest.raises(TimeoutError),
+        ):
+            await self.b.aget_many([uuid()], timeout=2, interval=0.5)
+
+        assert polls.call_count == 2
+
+    async def test_counts_a_slow_on_interval_against_the_timeout(self):
+        clock = [0.0]
+
+        def slow_callback():
+            clock[0] += 5.0
+
+        with (
+            patch("celery.backends.valkey_redis.monotonic", lambda: clock[0]),
+            patch("celery.backends.valkey_redis.asyncio.sleep", AsyncMock()) as sleep,
+            pytest.raises(TimeoutError),
+        ):
+            await self.b.aget_many([uuid()], timeout=2, interval=0.5, on_interval=slow_callback)
+
+        sleep.assert_not_called()
+
+    async def test_does_not_sleep_after_the_last_iteration(self):
+        with patch("celery.backends.valkey_redis.asyncio.sleep", AsyncMock()) as sleep:
+            assert await self.b.aget_many([uuid()], interval=10, max_iterations=1) == []
+
+        sleep.assert_not_called()
+
 
 class test_RedisBackend_async_groups:
     """Group save/restore over the native async client."""
@@ -1969,6 +2140,97 @@ class test_RedisBackend_aon_chord_part_return:
 
         callback_sig.adelay.assert_called_once_with([7])
 
+    @contextmanager
+    def _chord(self, gid, size):
+        callback_sig = Mock(name="callback")
+        callback_sig.adelay = AsyncMock()
+        self.b.set_chord_size(gid, size)
+        requests = [self._make_request(f"tid{i}", gid, i, callback_sig) for i in range(size)]
+        with (
+            patch("celery.backends.valkey_redis.maybe_signature", return_value=callback_sig),
+            patch("celery.result.GroupResult.restore", return_value=None),
+        ):
+            yield requests, callback_sig
+
+    async def test_same_task_at_two_header_indexes(self):
+        with self._chord("gid-twice", 2) as ((request, _), callback_sig):
+            await self.b.aon_chord_part_return(request, states.SUCCESS, 10)
+            request.group_index = 1
+            await self.b.aon_chord_part_return(request, states.SUCCESS, 10)
+        callback_sig.adelay.assert_called_once_with([10, 10])
+
+    async def test_copy_of_the_last_task_during_dispatch(self):
+        with self._chord("gid-copy", 2) as ((first, last), callback_sig):
+
+            async def redeliver_last(resl):
+                if callback_sig.adelay.await_count == 1:
+                    await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
+
+            callback_sig.adelay.side_effect = redeliver_last
+            await self.b.aon_chord_part_return(first, states.SUCCESS, 10)
+            await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
+        callback_sig.adelay.assert_awaited_once_with([10, 20])
+        keyspace = self.b.client.keyspace
+        assert self.b.get_key_for_group("gid-copy", ".j") not in keyspace
+        assert keyspace[self.b.get_key_for_group("gid-copy", ".c")] == "done"
+
+    async def test_claimed_by_another_worker(self):
+        ckey = self.b.get_key_for_group("gid-claimed", ".c")
+        with self._chord("gid-claimed", 2) as ((first, last), callback_sig):
+            await self.b.aon_chord_part_return(first, states.SUCCESS, 10)
+            self.b.client.keyspace[ckey] = "other-worker"
+            await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
+        callback_sig.adelay.assert_not_called()
+        assert self.b.client.keyspace[ckey] == "other-worker"
+
+    async def test_claim_lost_during_the_join(self):
+        ckey = self.b.get_key_for_group("gid-lost", ".c")
+        client = self.b.async_client
+        hvals = client.hvals
+
+        async def take_over(key):
+            self.b.client.keyspace[ckey] = "other-worker"
+            return await hvals(key)
+
+        with self._chord("gid-lost", 1) as ((request,), callback_sig), patch.object(client, "hvals", take_over):
+            await self.b.aon_chord_part_return(request, states.SUCCESS, 10)
+        callback_sig.adelay.assert_not_called()
+        assert self.b.client.keyspace[ckey] == "other-worker"
+
+    async def test_copy_of_a_task_after_the_chord_failed(self):
+        with (
+            self._chord("gid-failed", 2) as ((first, last), callback_sig),
+            patch.object(self.b, "chord_error_from_stack") as fail,
+        ):
+            await self.b.aon_chord_part_return(first, states.FAILURE, KeyError(10))
+            await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
+            fail.assert_called_once()
+            keyspace = self.b.client.keyspace
+            assert self.b.get_key_for_group("gid-failed", ".j") in keyspace
+            await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
+        fail.assert_called_once()
+        callback_sig.adelay.assert_not_called()
+        assert self.b.get_key_for_group("gid-failed", ".s") not in keyspace
+        assert keyspace[self.b.get_key_for_group("gid-failed", ".c")] == "done"
+
+    async def test_chord_applied_again(self):
+        with self._chord("gid-again", 1) as ((request,), callback_sig):
+            await self.b.aon_chord_part_return(request, states.SUCCESS, 10)
+            await self.b.aset_chord_size("gid-again", 1)
+            await self.b.aon_chord_part_return(request, states.SUCCESS, 11)
+        assert callback_sig.adelay.await_args_list == [call([10]), call([11])]
+
+    async def test_keys_expire_after_result_chord_expires(self):
+        self.app.conf.result_chord_expires = 60
+        self.setup_method()
+        with self._chord("gid-ttl", 2) as ((first, _), _callback_sig):
+            await self.b.aset_chord_size("gid-ttl", 2)
+            await self.b.aon_chord_part_return(first, states.SUCCESS, 10)
+        expiry = self.b.client.expiry
+        for suffix in (".j", ".t", ".s"):
+            assert expiry[self.b.get_key_for_group("gid-ttl", suffix)] == 60
+        assert expiry[self.b.get_key_for_group("gid-ttl")] == 86400
+
 
 class test_SentinelBackend:
     def get_backend(self):
@@ -1998,6 +2260,22 @@ class test_SentinelBackend:
 
         x = SentinelBackend(app=self.app)
         assert loads(dumps(x))
+
+    def test_finds_sentinel_when_the_parent_package_lost_the_attribute(self):
+        redis_module = pytest.importorskip("redis")
+        import redis.sentinel as redis_sentinel
+
+        from celery.backends.valkey_redis import SentinelBackend
+
+        # What a retried `import redis` leaves after an interrupted first one:
+        # the submodule is cached, the new parent package has no attribute for it.
+        reimported = types.ModuleType("redis")
+        reimported.__dict__.update({k: v for k, v in vars(redis_module).items() if k not in {"sentinel", "__name__"}})
+
+        class _SentinelBackend(SentinelBackend):
+            redis = reimported
+
+        assert _SentinelBackend(app=self.app).sentinel is redis_sentinel
 
     def test_no_redis(self):
         with patch("celery.backends.valkey_redis.resolve_lib", side_effect=ImportError):

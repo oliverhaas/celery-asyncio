@@ -5,7 +5,8 @@ import pytest
 
 from celery import canvas, group, result, uuid
 from celery.canvas import Signature
-from celery.exceptions import Retry
+from celery.backends.base import CHORD_UNLOCK_DONE
+from celery.exceptions import ChordError, MaxRetriesExceededError, Reject, Retry
 from celery.result import AsyncResult, EagerResult, GroupResult
 
 
@@ -88,8 +89,81 @@ class test_unlock_chord_task(ChordCase):
         GroupResult.return_value.ready.side_effect = KeyError("foo")
         unlock_chord = self.app.tasks["celery.chord_unlock"]
 
-        with pytest.raises(KeyError):
+        with patch.object(self.app.backend, "chord_error_from_stack") as fail, pytest.raises(KeyError):
             unlock_chord("groupid", Mock(), result=[Mock()], GroupResult=GroupResult, result_from_tuple=Mock())
+        fail.assert_called_once()
+        assert isinstance(fail.call_args.kwargs["exc"], ChordError)
+
+    @pytest.mark.parametrize("error", [Reject(OSError("refused"), requeue=False), MaxRetriesExceededError()])
+    def test_a_retry_that_cannot_be_scheduled_fails_the_chord(self, error):
+        class NeverReady(TSR):
+            is_ready = False
+
+        def setup(callback):
+            self.app.tasks["celery.chord_unlock"].retry.side_effect = error
+
+        with (
+            patch.object(self.app.backend, "chord_error_from_stack") as fail,
+            pytest.raises(type(error)),
+            self._chord_context(NeverReady, setup),
+        ):
+            pass
+        fail.assert_called_once()
+        assert fail.call_args.kwargs["callback"].id == "callback_id"
+        assert isinstance(fail.call_args.kwargs["exc"], ChordError)
+
+    def test_a_ready_error_then_a_refused_retry_names_both(self):
+        class ReadyRaises(TSR):
+            def ready(self):
+                raise KeyError("backend down")
+
+        def setup(callback):
+            self.app.tasks["celery.chord_unlock"].retry.side_effect = Reject(OSError("refused"), requeue=False)
+
+        with (
+            patch.object(self.app.backend, "chord_error_from_stack") as fail,
+            pytest.raises(Reject),
+            self._chord_context(ReadyRaises, setup),
+        ):
+            pass
+        message = str(fail.call_args.kwargs["exc"])
+        assert "refused" in message
+        assert "backend down" in message
+
+    def test_a_redelivered_run_does_not_dispatch_the_body_again(self):
+        class AlwaysReady(TSR):
+            is_ready = True
+            value = [2, 4]
+
+        with self._chord_context(AlwaysReady, group_id="gid-redelivered") as (cb, retry, fail):
+            cb.type.apply_async.assert_called_once()
+            unlock = self.app.tasks["celery.chord_unlock"]
+            unlock("gid-redelivered", cb, result=[self.app.AsyncResult("1")], GroupResult=AlwaysReady)
+            cb.type.apply_async.assert_called_once()
+            retry.assert_not_called()
+            fail.assert_not_called()
+
+    def test_a_run_waits_while_another_run_finishes_the_chord(self):
+        class AlwaysReady(TSR):
+            is_ready = True
+            value = [2, 4]
+
+        self.app.backend.try_claim_chord_unlock("gid-claimed")
+        with self._chord_context(AlwaysReady, group_id="gid-claimed", interval=10, max_retries=30) as (cb, retry, _):
+            cb.type.apply_async.assert_not_called()
+            retry.assert_called_with(countdown=10, max_retries=30)
+
+    def test_a_run_takes_over_the_claim_of_a_lost_run(self):
+        class AlwaysReady(TSR):
+            is_ready = True
+            value = [2, 4]
+
+        backend = self.app.backend
+        backend.set(backend.get_key_for_chord("gid-lost", ".unlock"), "0")
+        with self._chord_context(AlwaysReady, group_id="gid-lost") as (cb, retry, _):
+            cb.type.apply_async.assert_called_once()
+            retry.assert_not_called()
+        assert backend.get(backend.get_key_for_chord("gid-lost", ".unlock")) == CHORD_UNLOCK_DONE
 
     def test_callback_fails(self):
 
@@ -134,7 +208,7 @@ class test_unlock_chord_task(ChordCase):
             assert isinstance(fail_current.call_args[1]["exc"], KeyError)
 
     @contextmanager
-    def _chord_context(self, ResultCls, setup=None, **kwargs):
+    def _chord_context(self, ResultCls, setup=None, group_id=None, **kwargs):
         @self.app.task(shared=False)
         def callback(*args, **kwargs):
             pass
@@ -158,7 +232,7 @@ class test_unlock_chord_task(ChordCase):
                     assert self.app.tasks["celery.chord_unlock"] is unlock
                     try:
                         unlock(
-                            "group_id",
+                            group_id or uuid(),
                             callback_s,
                             result=[self.app.AsyncResult(r) for r in ["1", 2, 3]],
                             GroupResult=ResultCls,
@@ -176,10 +250,11 @@ class test_unlock_chord_task(ChordCase):
         class NeverReady(TSR):
             is_ready = False
 
-        with self._chord_context(NeverReady, interval=10, max_retries=30) as (cb, retry, _):
+        with self._chord_context(NeverReady, interval=10, max_retries=30) as (cb, retry, fail):
             cb.type.apply_async.assert_not_called()
-            # did retry
+            # did retry, and didn't fail the chord
             retry.assert_called_with(countdown=10, max_retries=30)
+            fail.assert_not_called()
 
     def test_retry_carries_the_exchange_type_when_the_header_is_not_ready(self):
         class NeverReady(TSR):
