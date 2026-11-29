@@ -2483,7 +2483,10 @@ upstream commit it came from.</p>
   does not stop the task, so it then stored its real result, and a caller that
   read the state in between saw <code>REVOKED</code>, and <code>get()</code> raised
   <code>TaskRevokedError</code>, for a task that went on to succeed. A revoke now stores
-  <code>REVOKED</code> only for a task that has not started (upstream bff6c2f53)</li>
+  <code>REVOKED</code> only for a task that has not started. On Valkey and Redis the check
+  and the write are one step, so a task that starts between them keeps its
+  state; the other key/value backends check just before they write
+  (upstream bff6c2f53)</li>
 <li>A lost broker connection logged its full traceback at warning level, so
   application log handlers such as Sentry reported every reconnect as an error.
   The warning now names the error, and the traceback is logged at debug level
@@ -2513,7 +2516,10 @@ upstream commit it came from.</p>
   process cleanup, was reported as a <code>WorkerLostError</code> failure. Its errbacks
   ran, its chord part was counted again, and with <code>task_reject_on_worker_lost</code>
   it was requeued and ran twice. It is now reported as succeeded, with a
-  warning, and a shutdown it asked for still happens (upstream e3cc7cc53)</li>
+  warning, and a shutdown it asked for still happens. The same holds for one
+  that raised after its failure or retry was stored, from <code>on_failure</code>,
+  <code>on_retry</code> or their signals: it is reported with that outcome instead of a
+  second time as a <code>WorkerLostError</code> (upstream e3cc7cc53)</li>
 <li>A link, the next step of a chain or a chord body whose retry policy set no
   limit on retries was published forever while the broker refused it, holding
   the worker. The worker now gives such a publish three retries, or the
@@ -2522,6 +2528,14 @@ upstream commit it came from.</p>
   own failure handling, with <code>on_failure</code>, <code>after_return</code> and the errbacks,
   where it was reported as an internal error. Publishes from the task body
   keep their retry policy (upstream 9378c31ed)</li>
+<li>A slow or unreachable result backend stalled the worker's event loop, and
+  with it consuming and broker heartbeats, while the worker stored the outcome
+  of an unknown task, a revoked or expired one, one with an ETA it could not
+  convert, or one it cancelled. These stores now run in a thread; a worker that
+  shuts down waits for them</li>
+<li>A worker whose broker connection dropped without the socket closing could
+  hang in the reconnect while it closed the old connection, and never
+  reconnected. The close now gives up after <code>broker_connection_timeout</code></li>
 </ul>
 <h4 id="beat-and-schedules">Beat and schedules<a class="headerlink" href="#beat-and-schedules" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2624,7 +2638,7 @@ upstream commit it came from.</p>
   first run now claims the chord in the result directory. A copy that finds the
   chord dispatched does nothing, and one that finds a claim younger than 60
   seconds polls again; an older claim counts as lost with its worker and is
-  taken over (upstream 9cb646b32)</li>
+  taken over by one copy only (upstream 9cb646b32)</li>
 <li>When the broker refused the publish of a <code>chord_unlock</code> retry, or its retries
   ran out, nothing polled the chord again and its body stayed <code>PENDING</code>
   forever. The chord now fails with a <code>ChordError</code> that names the cause, and
@@ -2854,6 +2868,10 @@ upstream commit it came from.</p>
 <li><code>@shared_task</code> applied twice to the same function made the app fail at
   finalize with a confusing <code>NotRegistered</code> error. It now raises a <code>TypeError</code>
   that says to remove the extra decorator (upstream 121eb7917)</li>
+<li><code>app.conf.value_set_for()</code> returned false for a setting given with the
+  app's namespace prefix, such as <code>CELERY_BROKER_URL</code>, or under its old name,
+  such as <code>BROKER_URL</code>, and for any setting asked for before the configuration
+  was read. It now finds a setting under each of its names</li>
 </ul>
 <h4 id="tasks">Tasks<a class="headerlink" href="#tasks" title="Permanent link">&para;</a></h4>
 <ul>
@@ -2998,6 +3016,10 @@ upstream commit it came from.</p>
   Sentinel for the master. Both reached <code>redis.sentinel</code> through the parent
   package, which the retried import rebuilds without it. They now import from
   the submodule (upstream kombu 9799a6d6)</li>
+<li>On the filesystem backend a reader could find a result file half written,
+  and a write that failed part way, on a full disk for example, left a
+  truncated file in place of the old value. A value is now written to a
+  separate file and moved into place</li>
 </ul>
 <h4 id="transports-and-connections">Transports and connections<a class="headerlink" href="#transports-and-connections" title="Permanent link">&para;</a></h4>
 <ul>
@@ -3170,6 +3192,10 @@ upstream commit it came from.</p>
   failed with <code>AttributeError: 'Manager' object has no attribute 'warn'</code> on its
   first retry. The warning is now written to the manager's stderr
   (upstream a5ca4c853)</li>
+<li><code>task_message_from_sig()</code> from <code>celery.contrib.testing.mocks</code> turned a
+  <code>countdown</code> or <code>expires</code> into a time one hour off when a daylight saving
+  change in the app's timezone fell inside it. It now counts elapsed seconds,
+  as <code>apply_async()</code> does</li>
 </ul>
 <h3 id="changed">Changed<a class="headerlink" href="#changed" title="Permanent link">&para;</a></h3>
 <ul>
