@@ -496,8 +496,8 @@ class LimitedSet:
                     raise ValueError(f"Expecting float timestamp, got type {type(inserted)!r} with value: {inserted}")
                 self.add(key, inserted)
         else:
-            # XXX AVOID THIS, it could keep old data if more parties
-            # exchange them all over and over again
+            # Stamped with the local clock, as another host's stamps do not compare with
+            # ours (see merge_revoked()). Sets passed back and forth keep their items alive.
             for obj in other:
                 self.add(obj)
 

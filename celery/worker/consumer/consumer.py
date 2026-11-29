@@ -832,7 +832,8 @@ class Consumer:
         ``interrupt_threads=False`` the sync tasks are left to finish.
 
         A task that already succeeded is left alone even when unacknowledged:
-        cancelling it would announce a RETRY over its result.
+        it has stored its result, and cancelling it would only send a
+        task-cancelled event for a task that ran to the end.
         """
 
         def should_cancel(request):
