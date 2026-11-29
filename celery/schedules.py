@@ -7,6 +7,7 @@ from bisect import bisect, bisect_left
 from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, tzinfo
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Union
 
 from kombu.utils.objects import cached_property
@@ -21,6 +22,7 @@ from .utils.time import (
     maybe_make_aware,
     maybe_timedelta,
     remaining,
+    subtract_datetimes,
     timezone,
     weekday,
     yearmonth,
@@ -49,6 +51,16 @@ CRON_INVALID_TYPE = """\
 Argument cronspec needs to be of any of the following types: \
 int, str, or an iterable type. {type!r} was given.\
 """
+
+CRON_INVALID_DATE = """\
+Invalid crontab: day_of_month {day_of_month!r} never occurs in \
+month_of_year {month_of_year!r}.\
+"""
+
+#: Days in each month, with the longest February (a leap year).
+CRON_DAYS_IN_MONTH = MappingProxyType(
+    {1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30, 7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31}
+)
 
 CRON_REPR = """\
 <crontab: {0._orig_minute} {0._orig_hour} {0._orig_day_of_month} {0._orig_month_of_year} \
@@ -133,6 +145,16 @@ class BaseSchedule:
 class schedule(BaseSchedule):
     """Schedule for periodic task.
 
+    The interval is elapsed time, so a DST change does not stretch or
+    shorten it: ``timedelta(days=1)`` is 24 hours, and a task last run at
+    noon is due at 13:00 the next day across spring-forward. Use
+    :class:`crontab` to run at the same local time every day.
+
+    With ``relative=True``, an interval of a day or more advances by local
+    calendar days and is due at the next midnight, even on a day of 23 or
+    25 hours. After a late run, the next check aligns to the next rounded
+    boundary rather than to the time of the run.
+
     Arguments:
         run_every (float, ~datetime.timedelta): Time interval.
         relative (bool):  If set to True the run time will be rounded to the
@@ -197,7 +219,18 @@ class schedule(BaseSchedule):
         rem_delta = self.remaining_estimate(last_run_at)
         remaining_s = max(rem_delta.total_seconds(), 0)
         if remaining_s == 0:
-            return schedstate(is_due=True, next=self.seconds)
+            next_s = self.seconds
+            if self.relative:
+                # The next rounded deadline can be nearer than one interval,
+                # across DST or after a late run, so check again at that
+                # boundary rather than one interval from now.
+                now = self.maybe_make_aware(self.now()).astimezone(last_run_at.tzinfo)
+                next_s = self.remaining_estimate(now).total_seconds()
+                if next_s <= 0:
+                    # A subsecond, zero or negative interval has no future
+                    # boundary to align to.
+                    next_s = self.seconds
+            return schedstate(is_due=True, next=next_s)
         return schedstate(is_due=False, next=remaining_s)
 
     def __repr__(self) -> str:
@@ -420,6 +453,9 @@ class crontab(BaseSchedule):
     execution events.  Or, ``day_of_week`` is 1 and ``day_of_month``
     is '1-7,15-21' means every first and third Monday of every month
     present in ``month_of_year``.
+
+    :exc:`ValueError` is raised if none of the days in ``day_of_month``
+    occur in any month in ``month_of_year`` (e.g., the 30th of February).
     """
 
     def __init__(
@@ -442,6 +478,13 @@ class crontab(BaseSchedule):
         self.day_of_week = self._expand_cronspec(day_of_week, 7)
         self.day_of_month = self._expand_cronspec(day_of_month, 31, 1)
         self.month_of_year = self._expand_cronspec(month_of_year, 12, 1)
+        if not any(day <= CRON_DAYS_IN_MONTH[month] for month in self.month_of_year for day in self.day_of_month):
+            raise ValueError(
+                CRON_INVALID_DATE.format(
+                    day_of_month=self._orig_day_of_month,
+                    month_of_year=self._orig_month_of_year,
+                )
+            )
         super().__init__(**kwargs)
 
     @classmethod
@@ -756,6 +799,11 @@ class solar(BaseSchedule):
             - ``dusk_nautical``
             - ``dusk_astronomical``
 
+        On a day when the event does not happen, such as sunrise during the
+        polar night or astronomical dawn near the summer solstice at high
+        latitudes, the task next runs on the first day it does. The search
+        stops after :attr:`max_search_days`, and beat checks again then.
+
     Arguments:
         event (str): Solar event that triggers this task.
             See note for available values.
@@ -811,6 +859,10 @@ class solar(BaseSchedule):
         "dusk_astronomical": True,
     }
 
+    #: How many days ahead to search for an event that does not happen
+    #: every day (see :meth:`_next_event`).
+    max_search_days = 366
+
     def __init__(self, event: str, lat: float, lon: float, **kwargs: Any) -> None:
         try:
             self.ephem = __import__("ephem")
@@ -862,22 +914,29 @@ class solar(BaseSchedule):
         last_run_at = self.maybe_make_aware(last_run_at)
         last_run_at_utc = localize(last_run_at, timezone.utc)
         self.cal.date = last_run_at_utc
-        try:
-            if self.use_center:
-                next_utc = getattr(self.cal, self.method)(
-                    self.ephem.Sun(), start=last_run_at_utc, use_center=self.use_center
-                )
-            else:
-                next_utc = getattr(self.cal, self.method)(self.ephem.Sun(), start=last_run_at_utc)
-
-        except self.ephem.CircumpolarError:  # pragma: no cover
-            # Sun won't rise/set today.  Check again tomorrow
-            # (specifically, after the next anti-transit).
-            next_utc = self.cal.next_antitransit(self.ephem.Sun()) + timedelta(minutes=1)
+        next_utc = self._next_event(self.ephem.Date(last_run_at_utc))
         next = self.maybe_make_aware(next_utc.datetime())
         now = self.maybe_make_aware(self.now())
-        delta = next - now
-        return delta
+        return subtract_datetimes(next, now)
+
+    def _next_event(self, start: Any) -> Any:
+        """Return the first occurrence of the event after ``start``, as an :class:`ephem.Date`.
+
+        At high latitudes some events do not happen every day, such as
+        astronomical dawn in summer or sunrise in the polar night, and
+        :mod:`ephem` raises :exc:`~ephem.CircumpolarError` for them. The search
+        then goes on from the next anti-transit, one day later, for at most
+        :attr:`max_search_days` days, and returns the time it stopped at if the
+        event never happens, so the schedule is checked again then.
+        """
+        sun = self.ephem.Sun()
+        kwargs = {"use_center": True} if self.use_center else {}
+        for _ in range(self.max_search_days):
+            try:
+                return getattr(self.cal, self.method)(sun, start=start, **kwargs)
+            except self.ephem.CircumpolarError:
+                start = self.cal.next_antitransit(sun, start=start)
+        return start
 
     def is_due(self, last_run_at: datetime) -> tuple[bool, datetime]:
         """Return tuple of ``(is_due, next_time_to_run)``.

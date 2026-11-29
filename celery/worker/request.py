@@ -7,7 +7,7 @@ how tasks are executed.
 """
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic, time
 from weakref import ref
 
@@ -454,7 +454,9 @@ class Request:
     def maybe_expire(self):
         """If expired, mark the task as revoked."""
         if self.expires:
-            now = datetime.now(self.expires.tzinfo)
+            # Two times in one zone compare by wall clock and ignore fold, so
+            # inside a repeated DST hour only a UTC comparison is right.
+            now = datetime.now(UTC if self.expires.tzinfo else None)
             if now > self.expires:
                 revoked_tasks.add(self.id)
                 return True

@@ -8,6 +8,14 @@ from celery import signals, uuid
 from celery.app.amqp import Queues, utf8dict
 from celery.utils.time import to_utc
 
+#: (now in America/New_York, seconds, the eta or expires that is that many
+#: elapsed seconds later)
+ELAPSED_ACROSS_DST = (
+    pytest.param(datetime(2026, 3, 8, 1, 30), 90 * 60, "2026-03-08T04:00:00-04:00", id="spring-forward"),
+    pytest.param(datetime(2026, 11, 1, 1, 30), 90 * 60, "2026-11-01T02:00:00-05:00", id="fall-back"),
+    pytest.param(datetime(2026, 11, 1, 1, 30, fold=1), 15 * 60, "2026-11-01T01:45:00-05:00", id="second-occurrence"),
+)
+
 
 class test_Queues:
     def test_queues_format(self):
@@ -204,6 +212,16 @@ class test_AMQP_proto1:
     def test_as_task_message_without_utc(self):
         self.app.amqp.utc = False
         self.app.amqp.as_task_v1(uuid(), "foo", countdown=30, expires=40)
+
+    @pytest.mark.parametrize("field", ["countdown", "expires"])
+    @pytest.mark.parametrize(("now", "seconds", "expected"), ELAPSED_ACROSS_DST)
+    def test_seconds_are_elapsed_time_across_dst(self, field, now, seconds, expected):
+        self.app.conf.timezone = "America/New_York"
+        now = now.replace(tzinfo=self.app.timezone)
+
+        message = self.app.amqp.as_task_v1(uuid(), "foo", now=now, **{field: seconds})
+
+        assert message.body["eta" if field == "countdown" else "expires"] == expected
 
 
 class test_AMQP_Base:
@@ -585,6 +603,16 @@ class test_as_task_v2(test_AMQP_Base):
             eta=eta,
         )
         assert m.headers["eta"] == eta.isoformat()
+
+    @pytest.mark.parametrize("field", ["countdown", "expires"])
+    @pytest.mark.parametrize(("now", "seconds", "expected"), ELAPSED_ACROSS_DST)
+    def test_seconds_are_elapsed_time_across_dst(self, field, now, seconds, expected):
+        self.app.conf.timezone = "America/New_York"
+        now = now.replace(tzinfo=self.app.timezone)
+
+        message = self.app.amqp.as_task_v2(uuid(), "foo", now=now, **{field: seconds})
+
+        assert message.headers["eta" if field == "countdown" else "expires"] == expected
 
     async def test_compression(self):
         self.app.conf.task_compression = "gzip"

@@ -14,7 +14,7 @@ from click_plugins import with_plugins
 
 from celery import VERSION_BANNER
 from celery.app.utils import find_app
-from celery.bin.base import CeleryCommand, CeleryOption, CLIContext
+from celery.bin.base import CeleryCommand, CeleryOption, CLIContext, consume_preload_options
 from celery.bin.beat import beat
 from celery.bin.call import call
 from celery.bin.control import control, inspect, status
@@ -134,20 +134,25 @@ def add_user_options(ctx, app):
     with a different app accepted an option that app knows nothing about and
     then handed the command a keyword argument it has no parameter for.
     """
-    additions = {command: list(app.user_options.get("preload", [])) for command in celery.commands.values()}
+    preload_options = list(app.user_options.get("preload", []))
+    additions = {command: list(preload_options) for command in celery.commands.values()}
     for command, group in ((worker, "worker"), (beat, "beat")):
         additions.setdefault(command, []).extend(app.user_options.get(group, []))
 
-    originals = {command: command.params for command in additions}
+    originals = {command: (command.params, command.callback) for command in additions}
 
     def restore():
-        for command, params in originals.items():
+        for command, (params, callback) in originals.items():
             command.params = params
+            command.callback = callback
 
     ctx.call_on_close(restore)
     for command, options in additions.items():
         if options:
             command.params = [*command.params, *options]
+        if preload_options:
+            # Plugin callbacks such as Flower's have no parameter for these options.
+            command.callback = consume_preload_options(command.callback)
 
 
 @celery.command(cls=CeleryCommand)

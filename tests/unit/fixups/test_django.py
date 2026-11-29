@@ -1,11 +1,13 @@
 import socket
+import sys
 from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from celery import signals
+from celery import Celery, signals
 from celery.fixups.django import DjangoFixup, DjangoWorkerFixup, FixupWarning, fixup
+from celery.local import Proxy
 from tests.unit import conftest
 
 
@@ -172,6 +174,39 @@ class test_DjangoFixup(FixupCase):
             DWF.assert_called_with(f.app)
             DWF.return_value.install.assert_called_with()
             assert f._worker_fixup is DWF.return_value
+
+    @pytest.fixture
+    def two_fixups(self, monkeypatch):
+        """Installed fixups of two apps in one process, with mocked worker fixups."""
+        monkeypatch.setattr(sys, "path", sys.path[:])
+        apps = Celery("first", set_as_current=False), Celery("second", set_as_current=False)
+        with self.fixup_context(apps[0]) as (first, _, _):
+            fixups = first, DjangoFixup(apps[1])
+            for f in fixups:
+                f.worker_fixup = Mock(name="worker_fixup")
+                f.install()
+        yield fixups
+        for f in fixups:
+            signals.import_modules.disconnect(f.on_import_modules, sender=f.app)
+            signals.worker_init.disconnect(f.on_worker_init)
+
+    def test_import_modules_reaches_only_the_fixup_of_the_sending_app(self, two_fixups):
+        first, second = two_fixups
+
+        signals.import_modules.send(sender=second.app)
+
+        first.worker_fixup.validate_models.assert_not_called()
+        second.worker_fixup.validate_models.assert_called_once_with()
+
+    @pytest.mark.parametrize("proxied", [False, True])
+    def test_worker_init_reaches_only_the_fixup_of_the_worker_app(self, two_fixups, proxied):
+        first, second = two_fixups
+        app = Proxy(lambda: second.app) if proxied else second.app
+
+        signals.worker_init.send(sender=Mock(name="worker", app=app))
+
+        first.worker_fixup.install.assert_not_called()
+        second.worker_fixup.install.assert_called_once_with()
 
 
 class test_DjangoWorkerFixup(FixupCase):

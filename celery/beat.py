@@ -310,6 +310,17 @@ class Scheduler:
     def is_due(self, entry):
         return entry.is_due()
 
+    def _is_due_failed(self, entry):
+        # One entry whose next run cannot be worked out must not stop beat and
+        # every other entry with it, so log it and try again later.
+        error(
+            "beat: Cannot calculate the next run of %r, trying again in %s.",
+            entry.name,
+            humanize_seconds(self.max_interval),
+            exc_info=True,
+        )
+        return False, self.max_interval
+
     def _when(self, entry, next_time_to_run, mktime=timegm):
         """Return a utc timestamp, make sure heapq in correct order."""
         adjust = self.adjust
@@ -323,7 +334,10 @@ class Scheduler:
         priority = 5
         self._heap = []
         for entry in self.schedule.values():
-            is_due, next_call_delay = entry.is_due()
+            try:
+                is_due, next_call_delay = entry.is_due()
+            except Exception:
+                is_due, next_call_delay = self._is_due_failed(entry)
             self._heap.append(event_t(self._when(entry, 0 if is_due else next_call_delay) or 0, priority, entry))
         heapify(self._heap)
 
@@ -360,7 +374,10 @@ class Scheduler:
             # to ask its schedule about.
             return min(event[0] - now, max_interval)
 
-        is_due, next_time_to_run = self.is_due(entry)
+        try:
+            is_due, next_time_to_run = self.is_due(entry)
+        except Exception:
+            is_due, next_time_to_run = self._is_due_failed(entry)
         if is_due:
             verify = heappop(H)
             if verify is event:
@@ -575,8 +592,11 @@ class PersistentScheduler(Scheduler):
         for _ in (1, 2):
             try:
                 self._store["entries"]
-            except KeyError, UnicodeDecodeError, TypeError, UnpicklingError:
-                # new schedule db
+            except (KeyError, UnicodeDecodeError, TypeError, UnpicklingError, ValueError) as exc:
+                # A new schedule db, or stored entries that no longer load,
+                # such as a crontab for a date that never occurs.
+                if isinstance(exc, ValueError):
+                    warning("DB Reset: Cannot load the stored entries, recreating them from beat_schedule: %r", exc)
                 try:
                     self._store["entries"] = {}
                 except (KeyError, UnicodeDecodeError, TypeError, UnpicklingError) + dbm.error as exc:
@@ -607,9 +627,11 @@ class PersistentScheduler(Scheduler):
             self._store.sync()
 
     def close(self):
-        self.sync()
-        if self._store is not None:
-            self._store.close()
+        try:
+            self.sync()
+        finally:
+            if self._store is not None:
+                self._store.close()
 
     @property
     def info(self):

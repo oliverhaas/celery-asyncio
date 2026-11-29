@@ -2,6 +2,7 @@
 # https://github.com/celery/celery
 """Click customizations for Celery."""
 
+import inspect
 import json
 import numbers
 from collections import OrderedDict
@@ -154,17 +155,58 @@ def handle_preload_options(f):
 
     def caller(ctx, *args, **kwargs):
         app = ctx.obj.app
-
-        preload_options = [o.name for o in app.user_options.get("preload", [])]
-
-        if preload_options:
-            user_options = {preload_option: kwargs[preload_option] for preload_option in preload_options}
-
-            user_preload_options.send(sender=f, app=app, options=user_options)
-
+        options = take_preload_options(app, kwargs, f)
+        if options:
+            user_preload_options.send(sender=f, app=app, options=options)
         return f(ctx, *args, **kwargs)
 
-    return update_wrapper(caller, f)
+    caller = update_wrapper(caller, f)
+    caller.handles_preload_options = True
+    return caller
+
+
+def consume_preload_options(fun):
+    """Wrap a command callback that does not use :func:`handle_preload_options`.
+
+    Preload options are added to every sub-command, including the commands
+    installed through the ``celery.commands`` entry-point group, and Click
+    passes their values to the callback as keyword arguments. The wrapper
+    sends them with ``user_preload_options`` and drops those the callback has
+    no parameter for.
+    """
+    if fun is None or getattr(fun, "handles_preload_options", False):
+        return fun
+
+    def caller(*args, **kwargs):
+        app = click.get_current_context().obj.app
+        options = take_preload_options(app, kwargs, fun)
+        if options:
+            user_preload_options.send(sender=fun, app=app, options=options)
+        return fun(*args, **kwargs)
+
+    caller = update_wrapper(caller, fun)
+    caller.handles_preload_options = True
+    return caller
+
+
+def take_preload_options(app, kwargs, fun):
+    """Return the preload values in ``kwargs``, removing those ``fun`` cannot accept."""
+    try:
+        parameters = inspect.signature(fun).parameters.values()
+    except TypeError, ValueError:
+        parameters = ()
+    accepts_any = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters)
+    accepted = {parameter.name for parameter in parameters if parameter.kind is not inspect.Parameter.POSITIONAL_ONLY}
+
+    options = {}
+    for option in app.user_options.get("preload", ()):
+        if option.name not in kwargs:
+            continue
+        if accepts_any or option.name in accepted:
+            options[option.name] = kwargs[option.name]
+        else:
+            options[option.name] = kwargs.pop(option.name)
+    return options
 
 
 class CeleryOption(click.Option):

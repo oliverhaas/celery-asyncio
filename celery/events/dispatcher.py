@@ -88,6 +88,7 @@ class EventDispatcher:
         self.on_send_buffered = on_send_buffered
         self._group_buffer = defaultdict(list)
         self.mutex = threading.Lock()
+        self._closed = False
         self.producer = None
         # Bound the outbound buffer to prevent OOM when the broker is down.
         # At ~1KB per event, 10000 events ≈ 10MB worst case.
@@ -129,14 +130,16 @@ class EventDispatcher:
     def enable(self):
         # The channel goes in the channel argument; passed first it sat where
         # the connection belongs, and the producer asked it for a channel of its own.
-        self.producer = Producer(
-            self.connection,
-            channel=self.channel,
-            exchange=self.exchange,
-            serializer=self.serializer,
-            auto_declare=False,
-        )
-        self.enabled = True
+        with self.mutex:
+            self.producer = Producer(
+                self.connection,
+                channel=self.channel,
+                exchange=self.exchange,
+                serializer=self.serializer,
+                auto_declare=False,
+            )
+            self._closed = False
+            self.enabled = True
         for callback in self.on_enabled:
             callback()
 
@@ -149,6 +152,8 @@ class EventDispatcher:
 
     def publish(self, type, fields, producer, blind=False, Event=Event, **kwargs):
         """Publish event using custom :class:`~kombu.Producer`.
+
+        The producer passed in stays usable after the dispatcher is closed.
 
         Arguments:
             type (str): Event type name, with group separated by dash (`-`).
@@ -273,23 +278,36 @@ class EventDispatcher:
                 elif self.on_send_buffered:
                     self.on_send_buffered()
             else:
-                return self.publish(
-                    type, fields, self.producer, blind=blind, Event=Event, retry=retry, retry_policy=retry_policy
-                )
+                clock = None if blind else self.clock.forward()
+                event = Event(type, hostname=self.hostname, utcoffset=utcoffset(), pid=self.pid, clock=clock, **fields)
+                with self.mutex:
+                    if self._closed:
+                        return None
+                    return self._publish(
+                        event, self.producer, routing_key=type.replace("-", "."), retry=retry, retry_policy=retry_policy
+                    )
 
     def flush(self, errors=True, groups=True):
-        """Flush the outbound buffer."""
+        """Flush the outbound buffer.
+
+        A closed dispatcher keeps its buffers, for :meth:`enable` or a
+        successor's :meth:`extend_buffer` to pick up.
+        """
         if errors:
-            buf = list(self._outbound_buffer)
-            # Clear before republishing, not after: a failing _publish appends
-            # the entry back, and clearing afterwards threw that away again
-            # (upstream 10f24ce07).
-            self._outbound_buffer.clear()
             with self.mutex:
+                if self._closed:
+                    return
+                buf = list(self._outbound_buffer)
+                # Clear before republishing, not after: a failing _publish appends
+                # the entry back, and clearing afterwards threw that away again
+                # (upstream 10f24ce07).
+                self._outbound_buffer.clear()
                 for event, routing_key in buf:
                     self._publish(event, self.producer, routing_key)
         if groups:
             with self.mutex:
+                if self._closed:
+                    return
                 for group, events in self._group_buffer.items():
                     if not events:
                         continue
@@ -329,9 +347,7 @@ class EventDispatcher:
         return self._pending_publishes.copy()
 
     def close(self):
-        """Close the event dispatcher."""
-        try:
-            self.mutex.release()
-        except RuntimeError:
-            pass
-        self.producer = None
+        """Close the event dispatcher, after any publish or flush in progress."""
+        with self.mutex:
+            self._closed = True
+            self.producer = None

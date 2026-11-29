@@ -4,10 +4,12 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from dateutil import tz as dateutil_tz
 
 from celery.utils.time import (
     LocalTimezone,
     _is_imaginary,
+    add_seconds_to_datetime,
     delta_resolution,
     ffwd,
     get_exponential_backoff_interval,
@@ -19,9 +21,12 @@ from celery.utils.time import (
     maybe_timedelta,
     rate,
     remaining,
+    subtract_datetimes,
     timezone,
     utcoffset,
 )
+
+NEW_YORK = ZoneInfo("America/New_York")
 
 
 class test_LocalTimezone:
@@ -223,6 +228,160 @@ def test_remaining():
     next_run_edt = next_run_utc.astimezone(eastern_tz)
     assert next_run_utc == next_actual_time
     assert next_run_edt == next_actual_time
+
+
+def test_remaining_across_fall_back():
+    # 02:59:55 CEST to 02:00:05 CET is 10 seconds, not minus 59 minutes.
+    paris = ZoneInfo("Europe/Paris")
+    start = datetime(2020, 10, 25, 2, 59, 55, tzinfo=paris, fold=0)
+    now = datetime(2020, 10, 25, 2, 0, 5, tzinfo=paris, fold=1)
+    assert now.astimezone(UTC) - start.astimezone(UTC) == timedelta(seconds=10)
+
+    assert remaining(start, timedelta(seconds=10), now) == timedelta(0)
+
+
+def test_delta_resolution_keeps_the_occurrence_of_a_repeated_hour():
+    second = datetime(2026, 11, 1, 1, 45, tzinfo=NEW_YORK, fold=1)
+
+    rounded = delta_resolution(second, timedelta(hours=1))
+
+    assert rounded.isoformat() == "2026-11-01T01:00:00-05:00"
+
+
+class test_add_seconds_to_datetime:
+    @pytest.mark.parametrize(
+        ("now", "seconds", "expected"),
+        [
+            pytest.param(
+                datetime(2026, 3, 8, 1, 30, tzinfo=NEW_YORK),
+                90 * 60,
+                "2026-03-08T04:00:00-04:00",
+                id="spring-forward",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=0),
+                90 * 60,
+                "2026-11-01T02:00:00-05:00",
+                id="fall-back",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=1),
+                15 * 60,
+                "2026-11-01T01:45:00-05:00",
+                id="second-occurrence-of-repeated-hour",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 1, 30, tzinfo=dateutil_tz.gettz("America/New_York")),
+                90 * 60,
+                "2026-03-08T04:00:00-04:00",
+                id="dateutil-spring-forward",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 1, 30, tzinfo=_timezone(timedelta(hours=-5))),
+                90 * 60,
+                "2026-03-08T03:00:00-05:00",
+                id="fixed-offset",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 6, 30, tzinfo=UTC),
+                90 * 60,
+                "2026-03-08T08:00:00+00:00",
+                id="utc",
+            ),
+        ],
+    )
+    def test_adds_elapsed_time(self, now, seconds, expected):
+        result = add_seconds_to_datetime(now, seconds)
+
+        assert result.isoformat() == expected
+        assert result.astimezone(UTC) - now.astimezone(UTC) == timedelta(seconds=seconds)
+
+    def test_naive_datetime_stays_naive(self):
+        assert add_seconds_to_datetime(datetime(2026, 3, 8, 1, 30), 90 * 60) == datetime(2026, 3, 8, 3, 0)
+
+    def test_local_timezone(self):
+        local_timezone = LocalTimezone()
+        now = datetime(2026, 6, 15, 1, 30, tzinfo=local_timezone)
+
+        result = add_seconds_to_datetime(now, 90 * 60)
+
+        assert result.utcoffset() == local_timezone.utcoffset(result)
+        assert result.astimezone(UTC) - now.astimezone(UTC) == timedelta(minutes=90)
+
+
+class NoOffsetZone(tzinfo):
+    def utcoffset(self, dt):
+        return None
+
+
+class test_subtract_datetimes:
+    @pytest.mark.parametrize(
+        ("end", "start", "expected"),
+        [
+            pytest.param(
+                datetime(2026, 3, 8, 4, 0, tzinfo=NEW_YORK),
+                datetime(2026, 3, 8, 1, 30, tzinfo=NEW_YORK),
+                timedelta(minutes=90),
+                id="spring-forward",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=1),
+                datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=0),
+                timedelta(hours=1),
+                id="fall-back",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=0),
+                datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK, fold=1),
+                timedelta(hours=-1),
+                id="negative",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 1, 30, tzinfo=dateutil_tz.gettz("America/New_York"), fold=1),
+                datetime(2026, 11, 1, 1, 30, tzinfo=dateutil_tz.gettz("America/New_York"), fold=0),
+                timedelta(hours=1),
+                id="dateutil-fall-back",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 8, 0, tzinfo=UTC),
+                datetime(2026, 3, 8, 1, 30, tzinfo=NEW_YORK),
+                timedelta(minutes=90),
+                id="different-zones",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 4, 0, tzinfo=_timezone(timedelta(hours=-4))),
+                datetime(2026, 3, 8, 1, 30, tzinfo=_timezone(timedelta(hours=-5))),
+                timedelta(minutes=90),
+                id="fixed-offsets",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 4, 0),
+                datetime(2026, 3, 8, 1, 30),
+                timedelta(minutes=150),
+                id="both-naive",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 8, 0),
+                datetime(2026, 3, 8, 1, 30, tzinfo=NEW_YORK),
+                timedelta(minutes=90),
+                id="naive-end-is-utc",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 1, 30, tzinfo=NEW_YORK),
+                datetime(2026, 3, 8, 8, 0),
+                timedelta(minutes=-90),
+                id="naive-start-is-utc",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 4, 0, tzinfo=NEW_YORK),
+                datetime(2026, 3, 8, 6, 30, tzinfo=NoOffsetZone()),
+                timedelta(minutes=90),
+                id="start-without-offset-is-utc",
+            ),
+        ],
+    )
+    def test_elapsed_time(self, end, start, expected):
+        assert subtract_datetimes(end, start) == expected
 
 
 class test_timezone:

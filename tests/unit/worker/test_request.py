@@ -5,6 +5,7 @@ import socket
 from datetime import UTC, datetime, timedelta
 from time import monotonic, time
 from unittest.mock import ANY, Mock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from kombu.utils.encoding import safe_repr, safe_str
@@ -281,6 +282,50 @@ class test_Request(RequestCase):
     def test_maybe_expire_when_expires_is_None(self):
         req = self.get_request(self.add.s(2, 2))
         assert not req.maybe_expire()
+
+    @pytest.mark.parametrize(
+        ("now", "expires", "should_expire"),
+        [
+            pytest.param(
+                datetime(2026, 11, 1, 5, 45, tzinfo=UTC),
+                datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+                False,
+                id="valid-until-second-occurrence",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 6, 15, tzinfo=UTC),
+                datetime(2026, 11, 1, 5, 45, tzinfo=UTC),
+                True,
+                id="expired-in-first-occurrence",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+                datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+                False,
+                id="exact-expiration",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 6, 30, microsecond=1, tzinfo=UTC),
+                datetime(2026, 11, 1, 6, 30, tzinfo=UTC),
+                True,
+                id="just-after-expiration",
+            ),
+        ],
+    )
+    def test_maybe_expire_across_dst(self, now, expires, should_expire):
+        # 05:45 and 06:30 UTC are both 01:xx in New York, in the first and the
+        # second occurrence of the repeated hour.
+        new_york = ZoneInfo("America/New_York")
+        job = self.xRequest(expires=expires.astimezone(new_york))
+
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz) if tz else now.astimezone().replace(tzinfo=None)
+
+        with patch.object(module, "datetime", FrozenDatetime):
+            assert bool(job.maybe_expire()) is should_expire
+        assert (job.id in revoked) is should_expire
 
     def test_on_retry_acks_if_late(self):
         self.add.acks_late = True

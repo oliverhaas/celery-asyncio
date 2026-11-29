@@ -1400,6 +1400,47 @@ class test_App:
         except TypeError as e:
             pytest.fail(f"raise unexcepted error {e}")
 
+    @pytest.mark.parametrize("as_string", [False, True], ids=["datetime", "string"])
+    @pytest.mark.parametrize(
+        ("now", "expires", "expected_expiration"),
+        [
+            pytest.param(
+                datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo("America/New_York")),
+                datetime(2026, 3, 8, 4, 0, tzinfo=ZoneInfo("America/New_York")),
+                90 * 60,
+                id="spring-forward",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=0),
+                datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=1),
+                60 * 60,
+                id="fall-back",
+            ),
+            pytest.param(
+                datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo("America/New_York"), fold=1),
+                datetime(2026, 11, 1, 1, 45, tzinfo=ZoneInfo("America/New_York"), fold=0),
+                0,
+                id="past-during-fall-back",
+            ),
+            pytest.param(
+                datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo("America/New_York")),
+                datetime(2026, 3, 8, 8, 0),
+                90 * 60,
+                id="naive-expiration-is-utc",
+            ),
+        ],
+    )
+    def test_send_task_expiration_across_dst(self, as_string, now, expires, expected_expiration):
+        # The expiration becomes the AMQP message TTL, so it has to be elapsed time.
+        self.app.amqp = Mock(name="amqp")
+        self.app.amqp.router.route.return_value = {}
+        self.app.now = Mock(return_value=now)
+
+        with patch.object(self.app, "_send_task_message") as send_message:
+            self.app.send_task("foo", (1, 2), expires=expires.isoformat() if as_string else expires)
+
+        assert send_message.call_args.kwargs["expiration"] == expected_expiration
+
 
 class test_duplicate_task_names:
     """Two callables under one task name collapsed into one task unnoticed."""

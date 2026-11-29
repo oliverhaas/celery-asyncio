@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 import time
 from unittest.mock import Mock, call
 
@@ -210,6 +211,87 @@ class test_EventDispatcher:
     def test_flush_no_groups_no_errors(self):
         eventer = self.app.events.Dispatcher(Mock())
         eventer.flush(errors=False, groups=False)
+
+    @pytest.mark.parametrize("flush_kwargs", [{"groups": False}, {"errors": False}])
+    def test_flush_after_close_keeps_the_buffered_events(self, flush_kwargs):
+        # A reconnect closes the dispatcher, and its successor takes the buffers over.
+        eventer = self.app.events.Dispatcher(Mock(), enabled=False)
+        error_event, group_event = Event("worker-heartbeat"), Event("task-received", uuid="t1")
+        eventer._outbound_buffer.append((error_event, "worker.heartbeat"))
+        eventer._group_buffer["task"].append(group_event)
+
+        eventer.close()
+        eventer.flush(**flush_kwargs)
+
+        assert list(eventer._outbound_buffer) == [(error_event, "worker.heartbeat")]
+        assert eventer._group_buffer["task"] == [group_event]
+
+    @pytest.mark.parametrize("explicit_producer", [False, True])
+    def test_close_waits_for_a_publish_in_progress(self, explicit_producer):
+        publishing, finish = threading.Event(), threading.Event()
+        sent, errors = [], []
+
+        class BlockingProducer:
+            def publish(self, event, **kwargs):
+                publishing.set()
+                finish.wait(5)
+                sent.append(event["type"])
+
+        producer = BlockingProducer()
+        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=False)
+        eventer.producer = producer
+        eventer.enabled = True
+
+        def send():
+            try:
+                if explicit_producer:
+                    eventer.publish("task-sent", {}, producer)
+                else:
+                    eventer.send("task-sent")
+            except Exception as exc:
+                errors.append(exc)
+
+        publisher = threading.Thread(target=send)
+        publisher.start()
+        assert publishing.wait(5)
+        closer = threading.Thread(target=eventer.close)
+        closer.start()
+        closer.join(0.1)
+        close_was_blocked = closer.is_alive()
+        finish.set()
+        publisher.join(5)
+        closer.join(5)
+
+        assert close_was_blocked
+        assert not errors
+        assert sent == ["task-sent"]
+        assert eventer.producer is None
+
+    def test_close_drops_a_send_that_was_still_building_its_event(self):
+        building, finish = threading.Event(), threading.Event()
+        sent = []
+
+        class RecordingProducer:
+            def publish(self, event, **kwargs):
+                sent.append(event)
+
+        def slow_event(*args, **kwargs):
+            building.set()
+            finish.wait(5)
+            return Event(*args, **kwargs)
+
+        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=False)
+        eventer.producer = RecordingProducer()
+        eventer.enabled = True
+        publisher = threading.Thread(target=eventer.send, args=("task-sent",), kwargs={"Event": slow_event})
+        publisher.start()
+        assert building.wait(5)
+
+        eventer.close()
+        finish.set()
+        publisher.join(5)
+
+        assert sent == []
 
     def test_extend_buffer_takes_over_the_events_buffered_by_group(self):
         # A reconnect replaces the worker's dispatcher, and the task events

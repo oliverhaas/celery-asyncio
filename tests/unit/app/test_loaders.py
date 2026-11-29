@@ -97,6 +97,18 @@ class test_LoaderBase:
         with pytest.raises(ValueError):
             self.loader.cmdline_config_parser(["broker.heartbeat=foobar"])
 
+    def test_cmdline_config_cast_error_names_the_setting(self):
+        with pytest.raises(ValueError, match=r"^'worker_prefetch_multiplier': "):
+            self.loader.cmdline_config_parser(["worker.prefetch_multiplier=(int)abc"])
+
+    @pytest.mark.parametrize("arg", ["broker.port=5672", "nosuchns.key=1"])
+    def test_cmdline_config_unknown_setting_names_it(self, arg):
+        with pytest.raises(ValueError, match=r"no such setting"):
+            self.loader.cmdline_config_parser([arg])
+
+    def test_cmdline_config_unknown_setting_with_a_type_is_kept(self):
+        assert self.loader.cmdline_config_parser(["broker.port=(int)5672"]) == {"broker_port": 5672}
+
 
 class test_DefaultLoader:
     @patch("celery.loaders.base.find_module")

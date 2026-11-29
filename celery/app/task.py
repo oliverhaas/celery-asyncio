@@ -622,6 +622,7 @@ class Task:
 
             countdown (float): Number of seconds into the future that the
                 task should execute.  Defaults to immediate execution.
+                The seconds are elapsed time, also across a DST change.
 
             eta (~datetime.datetime): Absolute time and date of when the task
                 should be executed.  May not be specified if `countdown`
@@ -630,6 +631,7 @@ class Task:
             expires (float, ~datetime.datetime): Datetime or
                 seconds in the future for the task should expire.
                 The task won't be executed after the expiration time.
+                Seconds are elapsed time, also across a DST change.
 
             shadow (str): Override task name used in logs/monitoring.
                 Default is retrieved from :meth:`shadow_name`.

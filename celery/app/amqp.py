@@ -5,7 +5,7 @@
 import numbers
 from collections import namedtuple
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from kombu import Connection, Consumer, Exchange, Producer, Queue
@@ -18,7 +18,7 @@ from celery import signals
 from celery.utils.nodenames import anon_nodename
 from celery.utils.saferepr import saferepr
 from celery.utils.text import indent as textindent
-from celery.utils.time import maybe_make_aware
+from celery.utils.time import add_seconds_to_datetime, maybe_make_aware
 
 from . import routes as _routes
 
@@ -400,7 +400,7 @@ class AMQP:
             now = now or self.app.now()
             timezone = timezone or self.app.timezone
             eta = maybe_make_aware(
-                now + timedelta(seconds=countdown),
+                add_seconds_to_datetime(now, countdown),
                 tz=timezone,
             )
         if isinstance(expires, numbers.Real):
@@ -408,7 +408,7 @@ class AMQP:
             now = now or self.app.now()
             timezone = timezone or self.app.timezone
             expires = maybe_make_aware(
-                now + timedelta(seconds=expires),
+                add_seconds_to_datetime(now, expires),
                 tz=timezone,
             )
         if not isinstance(eta, str):
@@ -515,11 +515,11 @@ class AMQP:
         if countdown:  # convert countdown to ETA
             self._verify_seconds(countdown, "countdown")
             now = now or self.app.now()
-            eta = now + timedelta(seconds=countdown)
+            eta = add_seconds_to_datetime(now, countdown)
         if isinstance(expires, numbers.Real):
             self._verify_seconds(expires, "expires")
             now = now or self.app.now()
-            expires = now + timedelta(seconds=expires)
+            expires = add_seconds_to_datetime(now, expires)
         eta = eta and eta.isoformat()
         expires = expires and expires.isoformat()
 

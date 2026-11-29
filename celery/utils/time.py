@@ -36,6 +36,8 @@ __all__ = (
     "humanize_seconds",
     "maybe_iso8601",
     "is_naive",
+    "add_seconds_to_datetime",
+    "subtract_datetimes",
     "make_aware",
     "localize",
     "to_utc",
@@ -210,18 +212,42 @@ def delta_resolution(dt: datetime, delta: timedelta) -> datetime:
     args = dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
     for res, predicate in resolutions:
         if predicate(secs) >= 1.0:
-            return datetime(*args[:res], tzinfo=dt.tzinfo)  # type: ignore[arg-type,misc]
+            # Keep the same occurrence when rounding a repeated local time.
+            return datetime(*args[:res], tzinfo=dt.tzinfo, fold=dt.fold)  # type: ignore[arg-type,misc]
     return dt
 
 
-def remaining(start: datetime, ends_in: timedelta, now: datetime | None = None, relative: bool = False) -> timedelta:
+def _relative_end_dates(dt: datetime, delta: timedelta) -> list[datetime]:
+    """Return the UTC occurrences of a rounded local deadline."""
+    rounded = delta_resolution(dt, delta).replace(microsecond=0)
+    dates = []
+    for fold in (0, 1):
+        candidate = rounded.replace(fold=fold)
+        if candidate.tzinfo is not None and _is_imaginary(candidate, candidate.tzinfo):
+            resolved = dateutil_tz.resolve_imaginary(candidate)
+            # Some tz implementations take a rollback for a gap. A real gap
+            # resolves forwards, never backwards.
+            candidate = max(candidate, resolved)
+        dates.append(candidate.astimezone(timezone.utc))
+    return dates
+
+
+def remaining(
+    start: datetime, ends_in: timedelta | ffwd, now: datetime | None = None, relative: bool = False
+) -> timedelta:
     """Calculate the real remaining time for a start date and a timedelta.
 
     For example, "how many seconds left for 30 seconds after start?"
 
+    A :class:`~datetime.timedelta` counts elapsed time, so across a DST change
+    a day is 24 hours, not the same wall clock time the next day. For relative
+    schedules the deadline is the last rounded local boundary at or before
+    ``start + ends_in`` in real time, never at or before ``start``; intervals
+    of a day or more count calendar days.
+
     Arguments:
         start (~datetime.datetime): Starting date.
-        ends_in (~datetime.timedelta): The end delta.
+        ends_in (~datetime.timedelta, ~celery.utils.time.ffwd): The end delta.
         relative (bool): If enabled the end time will be calculated
             using :func:`delta_resolution` (i.e., rounded to the
             resolution of `ends_in`).
@@ -232,9 +258,39 @@ def remaining(start: datetime, ends_in: timedelta, now: datetime | None = None, 
         ~datetime.timedelta: Remaining time.
     """
     now = now or datetime.now(UTC)
-    end_date = start + ends_in
+    if isinstance(ends_in, timedelta) and not (relative and ends_in >= timedelta(days=1)):
+        end_date = add_seconds_to_datetime(start, ends_in.total_seconds())
+    else:
+        # Day-resolution relative schedules advance by local calendar days:
+        # elapsed-time addition can land on the wrong date across DST.
+        end_date = start + ends_in
     if relative:
-        end_date = delta_resolution(end_date, ends_in).replace(microsecond=0)
+        if not isinstance(ends_in, timedelta):
+            raise TypeError(f"a relative deadline needs a timedelta, not {type(ends_in).__name__}")
+        candidates = _relative_end_dates(end_date, ends_in)
+        start_utc = start.astimezone(timezone.utc)
+        if ends_in >= timedelta(days=1):
+            # The first midnight after start, including a repeated midnight
+            # whose first occurrence has already passed.
+            future = [dt for dt in candidates if dt > start_utc]
+            end_date = min(future, default=end_date.astimezone(timezone.utc))
+        else:
+            end_utc = start_utc + ends_in
+            # Rounding can enter a repeated period even when the unrounded
+            # time is outside it, so choose by the UTC occurrence.
+            before_end = [dt for dt in candidates if dt <= end_utc]
+            rounded = max(before_end) if before_end else min(candidates)
+            if ends_in >= timedelta(minutes=1) and rounded <= start_utc:
+                # A partial-hour rollback can put the rounded boundary before
+                # start. Consider the next clock boundary and the calendar
+                # boundary too, both occurrences of each.
+                unit = timedelta(hours=1) if ends_in >= timedelta(hours=1) else timedelta(minutes=1)
+                candidates += _relative_end_dates(end_date + unit, ends_in)
+                candidates += _relative_end_dates(start + ends_in, ends_in)
+                future = [dt for dt in candidates if dt > start_utc]
+                before_end = [dt for dt in future if dt <= end_utc]
+                rounded = max(before_end) if before_end else min(future, default=end_utc)
+            end_date = rounded
 
     # Using UTC to calculate real time difference.
     # Python by default uses wall time in arithmetic between datetimes with
@@ -323,6 +379,19 @@ def maybe_iso8601(dt: datetime | str | None) -> datetime | None:
 def is_naive(dt: datetime) -> bool:
     """Return True if :class:`~datetime.datetime` is naive, meaning it doesn't have timezone info set."""
     return dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None
+
+
+def add_seconds_to_datetime(dt: datetime, seconds: float) -> datetime:
+    """Add elapsed seconds, so that a DST change in between does not shift the result."""
+    delta = timedelta(seconds=seconds)
+    if is_naive(dt):
+        return dt + delta
+    return (dt.astimezone(UTC) + delta).astimezone(dt.tzinfo)
+
+
+def subtract_datetimes(end: datetime, start: datetime) -> timedelta:
+    """Return the elapsed time between two datetimes, taking a naive one as UTC."""
+    return maybe_make_aware(end).astimezone(UTC) - maybe_make_aware(start).astimezone(UTC)
 
 
 def _can_detect_ambiguous(tz: tzinfo) -> bool:

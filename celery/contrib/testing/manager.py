@@ -38,6 +38,9 @@ class ManagerMixin:
     def remark(self, s, sep="-"):
         print(f"{sep}{s}", file=self.stdout)
 
+    def warn(self, s):
+        print(s, file=self.stderr)
+
     def missing_results(self, r):
         return [res.id for res in r if res.id not in res.backend._cache]
 
@@ -86,6 +89,7 @@ class ManagerMixin:
             max_retries=max_retries,
             interval_start=interval_start,
             interval_step=interval_step,
+            interval_max=interval_max,
             **options,
         )
 

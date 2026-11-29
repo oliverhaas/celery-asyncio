@@ -14,6 +14,7 @@ from kombu.utils.objects import cached_property
 
 from celery import _state, signals
 from celery.exceptions import FixupWarning, ImproperlyConfigured
+from celery.local import Proxy
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
     from celery.app.base import Celery
     from celery.app.task import Task
+    from celery.worker import WorkController
 
     class DjangoDBModule(Protocol):
         connections: ConnectionHandler
@@ -34,6 +36,11 @@ ERR_NOT_INSTALLED = """\
 Environment variable DJANGO_SETTINGS_MODULE is defined
 but Django isn't installed.  Won't apply Django fix-ups!
 """
+
+
+def _unwrap_app(app: Celery) -> Celery:
+    """Return the app behind a proxy such as ``current_app``."""
+    return app._get_current_object() if isinstance(app, Proxy) else app
 
 
 def _verify_django_version(django: ModuleType) -> None:
@@ -76,7 +83,8 @@ class DjangoFixup:
         if not self.app._custom_task_cls_used:
             self.app.task_cls = "celery.contrib.django.task:DjangoTask"
 
-        signals.import_modules.connect(self.on_import_modules)
+        # Several Django apps can share a process, and each fixup handles only its own app.
+        signals.import_modules.connect(self.on_import_modules, sender=self.app)
         signals.worker_init.connect(self.on_worker_init)
         return self
 
@@ -94,7 +102,11 @@ class DjangoFixup:
         # call django.setup() before task modules are imported
         self.worker_fixup.validate_models()
 
-    def on_worker_init(self, **kwargs: Any) -> None:
+    def on_worker_init(self, sender: WorkController | None = None, **kwargs: Any) -> None:
+        # The worker is the sender of worker_init, so the app is checked here and not in connect().
+        worker_app = getattr(sender, "app", None)
+        if worker_app is not None and _unwrap_app(worker_app) is not _unwrap_app(self.app):
+            return
         self.worker_fixup.install()
 
     def now(self, utc: bool = False) -> datetime:

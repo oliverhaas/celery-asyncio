@@ -644,6 +644,7 @@ class State:
                 except KeyError:
                     task = tasks[uuid] = Task(uuid, cluster_state=self)
                     task_created = True
+                prev_worker, prev_name = task.worker, task.name
                 if is_client_event:
                     task.client = hostname
                 else:
@@ -673,11 +674,16 @@ class State:
                     self.task_count += 1
                 task.event(subject, timestamp, local_received, event)
                 task_name = task.name
+                # WeakSet.add() allocates a weakref even for an item it holds, so touch the indexes only on change.
                 if task_name is not None:
                     add_type(task_name)
-                    if task_created:  # add to tasks_by_type index
+                    if task_name != prev_name:
                         get_task_by_type_set(task_name).add(task)
-                        get_task_by_worker_set(hostname).add(task)
+                if not is_client_event and task.worker is not prev_worker:
+                    # Like task.worker, this follows the last worker event processed, not the latest clock.
+                    if prev_worker is not None:
+                        get_task_by_worker_set(prev_worker.hostname).discard(task)
+                    get_task_by_worker_set(hostname).add(task)
                 if task.parent_id:
                     try:
                         parent_task = self.tasks[task.parent_id]

@@ -602,6 +602,46 @@ class test_State:
         assert [uuid for uuid, _ in s.tasks_by_worker("utest1")] == ["on-worker"]
         assert list(s.tasks_by_worker("client@host")) == []
 
+    def task_event(self, state, type_, hostname, clock, **fields):
+        state.event(
+            {
+                "type": type_,
+                "uuid": "t1",
+                "hostname": hostname,
+                "clock": clock,
+                "timestamp": time(),
+                "local_received": time(),
+                **fields,
+            }
+        )
+
+    def test_tasks_by_worker_indexes_the_worker_after_task_sent(self):
+        s = State()
+        self.task_event(s, "task-sent", "client@host", 1, name="task1")
+        self.task_event(s, "task-received", "worker1", 2, name="task1")
+        self.task_event(s, "task-started", "worker1", 3)
+
+        assert "client@host" not in s.tasks_by_worker
+        assert set(s.tasks_by_worker["worker1"]) == {s.tasks["t1"]}
+        assert set(s.tasks_by_type["task1"]) == {s.tasks["t1"]}
+
+    def test_tasks_by_type_indexes_a_task_whose_first_event_has_no_name(self):
+        s = State()
+        self.task_event(s, "task-started", "worker1", 1)
+        self.task_event(s, "task-received", "worker1", 2, name="task1")
+
+        assert set(s.tasks_by_type["task1"]) == {s.tasks["t1"]}
+        assert set(s.tasks_by_worker["worker1"]) == {s.tasks["t1"]}
+
+    def test_tasks_by_worker_moves_a_task_to_the_worker_of_the_last_event(self):
+        s = State()
+        self.task_event(s, "task-received", "worker1", 1, name="task1")
+        self.task_event(s, "task-retried", "worker1", 2)
+        self.task_event(s, "task-received", "worker2", 3, name="task1")
+
+        assert not s.tasks_by_worker["worker1"]
+        assert set(s.tasks_by_worker["worker2"]) == {s.tasks["t1"]}
+
     def test_survives_unknown_worker_event(self):
         s = State()
         s.event(

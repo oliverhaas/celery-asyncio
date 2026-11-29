@@ -227,6 +227,11 @@ commit it came from.
 - An async task that ran another one eagerly with `aapply()` counted as past its
   body when the eager call returned, so `revoke(terminate=True)` and a shutdown
   left it running and logged that it could no longer be stopped
+- The worker compared a task's expiry time with the current time on the wall
+  clock of the app's timezone, which cannot tell the two passes of the hour
+  repeated at the fall-back change apart. A task that had expired could run,
+  and one that had not could be dropped as expired. The comparison is now in
+  UTC (upstream 2fa4aa287)
 
 #### Beat and schedules
 
@@ -248,6 +253,42 @@ commit it came from.
   `PersistentScheduler` round-trips the schedule on every sync, so from the
   first sync after startup the crontab read the time from `app.now` instead.
   Unpickling now keeps those arguments (upstream 1c7a47132)
+- An interval schedule counted its interval on the wall clock, so at the
+  fall-back change of daylight saving time a schedule of 10 seconds, or of
+  any interval under an hour, paused for an hour, and `timedelta(days=1)` ran
+  after 23 or 25 real hours. Intervals are now elapsed time: a task last run
+  at noon with `timedelta(days=1)` is due at 13:00 the next day across
+  spring-forward and at 11:00 across fall-back. Use `crontab` to run at the
+  same local time every day (upstream c523c009b)
+- A relative schedule lost track of which occurrence of a repeated hour it last
+  ran in, so an hourly relative task last run at 02:15 in the first pass of the
+  hour skipped the next run and was due at 03:00 in the second pass. A relative
+  interval of a day or more now advances by local calendar days and is due at
+  the next midnight, even on a day of 23 or 25 hours. A relative task that ran
+  late, for example after a beat restart, was next checked a full interval
+  after the late run; it is now checked at the next rounded boundary
+  (upstream f8d52588e)
+- A solar schedule took the remaining time on the local wall clock, so on the
+  day of a daylight saving time change a sunrise task ran an hour late, or ran
+  on every tick of beat when the remaining time came out negative. The
+  remaining time is now elapsed time (upstream 451381d52)
+- `celery beat` exited when a solar event did not happen on a day, which is
+  every summer for astronomical dawn and dusk at latitudes around 49 to 60
+  degrees (London, Berlin, Stockholm) and every polar night for sunrise and
+  sunset. The schedule now runs on the first day the event happens, and checks
+  again after a year if the event never happens (upstream c13d6219a)
+- `celery beat` exited when the `is_due()` of one entry raised, for example in
+  a custom schedule class that reads from a database that is down. It now logs
+  the error with its traceback, tries that entry again after `max_interval`,
+  and keeps running the other entries (upstream c13d6219a)
+- A crontab for a date that never occurs, such as `day_of_month=30` with
+  `month_of_year=2`, was accepted and then made `celery beat` exit when it
+  calculated the next run. The crontab now raises `ValueError` when it is
+  created. A beat schedule database that still holds such an entry is reset
+  with a warning, and its entries are recreated from `beat_schedule`, losing
+  their last run times (upstream c13d6219a)
+- `PersistentScheduler.close()` left the schedule database open when saving
+  the schedule raised. It now closes the database in any case
 
 #### Chords
 
@@ -387,6 +428,24 @@ commit it came from.
   `AttributeError` of its own was skipped without a word, so its annotations
   never applied. The error now propagates; only an object without the method
   is skipped (upstream 9258b0bb0)
+- A command-line override of a setting that does not exist, such as
+  `broker.port=5672`, raised a bare `KeyError: 'port'`. It now raises a
+  `ValueError` that names the setting and says how to set an unknown one with an
+  explicit type
+- A command installed through the `celery.commands` entry point, such as
+  Flower, failed with `TypeError: ... got an unexpected keyword argument` when
+  the app declared a preload option, and so did the built-in `celery call`,
+  `celery result` and `celery list`. A command now only receives the preload
+  options it has a parameter for, and all of them reach the
+  `user_preload_options` signal (upstream be75e2cf1)
+- A command-line setting with a type cast, such as
+  `worker.prefetch_multiplier=(int)abc`, failed with an error that did not name
+  the setting. The error now starts with the setting name, as it does without a
+  cast (upstream f8dee9dab)
+- With two Django-enabled Celery apps in one process, the Django fixup of each
+  app also handled the `import_modules` and `worker_init` signals of the other,
+  so the Django checks ran twice and a worker installed the worker fixup twice.
+  Each fixup now handles only its own app (upstream e29d3294e)
 
 #### Tasks
 
@@ -421,6 +480,12 @@ commit it came from.
   After a receiver was disconnected and a weak one collected, receivers
   connected later went into the new list and the signal was never sent. The
   list is now cleaned up in place (upstream 36596d094)
+- `countdown` and a number of seconds in `expires` were counted on the wall
+  clock, so `apply_async(countdown=86400)` across a daylight saving time
+  change ran the task after 23 or 25 real hours, and the task expired an hour
+  early or late. `send_task` with an aware `expires` datetime in the app's
+  timezone set the AMQP message TTL an hour off the same way. The seconds are
+  now elapsed time, also across a DST change (upstream c523c009b, 357e629eb)
 
 #### Results
 
@@ -505,6 +570,19 @@ commit it came from.
   closes the connection, which also lets `worker-offline` arrive. On a local
   Redis, trivial async tasks with events on ran twice as fast, and 3000 tasks
   delivered all of their events where 400 had lost two thirds of them
+- `State.tasks_by_worker` filed a task under the host that sent the first event
+  for it. With `task_send_sent_event` that is the client's `task-sent`, so the
+  task was listed under the client and never under the worker that ran it, and
+  a task whose first event had no name never reached `State.tasks_by_type`. Both
+  indexes now follow the name and the worker as events report them, and a task
+  that moves to another worker moves with it (upstream 14115f05e)
+- Closing an event dispatcher released the lock of a thread that was still
+  publishing, which then failed with `RuntimeError: release unlocked lock`.
+  This can happen when the worker reconnects while a task sends an event.
+  Closing now waits for
+  the publish in progress, an event that is still being sent is dropped, and a
+  closed dispatcher keeps its buffered events for its successor instead of
+  discarding them on a flush (upstream 5e2dca76c)
 
 #### Utilities
 
@@ -569,6 +647,12 @@ commit it came from.
   to its backend, and with it the backend's connections, after the test ended.
   The fixture now lets go of the backend at teardown (upstream a7e0b3876,
   9f5d35872)
+- `Manager.wait_for` took `interval_max` but did not pass it on, so the wait
+  between retries grew to 30 seconds whatever the caller asked for
+- `Manager.wait_for(..., emit_warning=True)` from `celery.contrib.testing`
+  failed with `AttributeError: 'Manager' object has no attribute 'warn'` on its
+  first retry. The warning is now written to the manager's stderr
+  (upstream a5ca4c853)
 
 ### Changed
 
@@ -591,6 +675,9 @@ commit it came from.
   still executing, which could not release anything (upstream 2c42237d3)
 - `chord_unlock` builds its callback signature once instead of twice (upstream
   d7e81785b)
+- The `user_preload_options` signal is sent for every `celery` sub-command when
+  the app declares preload options, including `celery report` and commands
+  installed through the `celery.commands` entry point (upstream be75e2cf1)
 
 ## v6.0.0a6
 
