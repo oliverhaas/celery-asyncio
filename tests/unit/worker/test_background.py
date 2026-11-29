@@ -2,8 +2,9 @@ import asyncio
 import gc
 import logging
 import threading
+import time
 
-from celery.worker.background import _running, spawn, spawn_threadsafe
+from celery.worker.background import _running, call_blocking, spawn, spawn_threadsafe
 
 
 class test_spawn:
@@ -68,3 +69,33 @@ class test_spawn_threadsafe:
                 break
 
         assert ran == [threading.current_thread()]
+
+
+class test_call_blocking:
+    def test_a_call_queued_as_the_loop_ends_still_runs_before_it_returns(self):
+        loop_thread, written = [], []
+
+        def write():
+            time.sleep(0.05)
+            written.append(threading.current_thread())
+
+        async def main():
+            loop_thread.append(threading.current_thread())
+            call_blocking(write)
+
+        asyncio.run(main())
+
+        assert len(written) == 1
+        assert written[0] is not loop_thread[0]
+
+    async def test_reports_a_failure_instead_of_dropping_it(self, caplog):
+        def write():
+            raise ValueError("backend down")
+
+        with caplog.at_level(logging.ERROR):
+            call_blocking(write)
+            await asyncio.wait(tuple(_running))
+            await asyncio.sleep(0)
+
+        assert "backend down" in caplog.text
+        assert not _running

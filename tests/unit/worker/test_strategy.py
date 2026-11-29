@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import threading
 from contextlib import contextmanager
 from unittest.mock import ANY, Mock, patch
 
@@ -9,7 +11,7 @@ from celery import Task, signals
 from celery.app.trace import LOG_RECEIVED
 from celery.exceptions import InvalidTaskError
 from celery.utils.time import rate
-from celery.worker import state
+from celery.worker import background, state
 from celery.worker.request import Request
 from celery.worker.strategy import default as default_strategy
 from celery.worker.strategy import hybrid_to_proto2, proto1_to_proto2
@@ -264,6 +266,30 @@ class test_default_strategy_proto2:
             assert not C.consumer.timer.call_at.called
 
         assert self.app.AsyncResult(sig.id).state == "FAILURE"
+
+    @pytest.mark.parametrize(
+        ("options", "handler_kwargs", "write"),
+        [
+            (
+                {"countdown": 10},
+                {"to_timestamp": Mock(side_effect=OverflowError("date value out of range"))},
+                "mark_as_failure",
+            ),
+            ({"expires": -1}, {}, "mark_as_revoked"),
+        ],
+    )
+    async def test_a_message_settled_on_arrival_does_not_hold_the_loop_for_the_backend(
+        self, options, handler_kwargs, write, monkeypatch
+    ):
+        release, released = threading.Event(), []
+        monkeypatch.setattr(self.add.backend, write, lambda *args, **kwargs: released.append(release.wait(2)))
+
+        with self._context(self.add.s(2, 2).set(**options)) as C:
+            C(**handler_kwargs)
+            release.set()
+            await asyncio.gather(*tuple(background._running))
+
+        assert released == [True]
 
     def test_eta_task_utc_disabled(self):
         with self._context(self.add.s(2, 2).set(countdown=10), utc=False) as C:

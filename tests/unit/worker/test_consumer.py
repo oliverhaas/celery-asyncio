@@ -3,6 +3,7 @@ import errno
 import json
 import logging
 import socket
+import threading
 from uuid import uuid4
 from collections import deque
 from time import monotonic
@@ -1619,6 +1620,20 @@ class test_Consumer_undeliverable_messages(ConsumerTestCase):
             c.create_task_handler()(message)
             await self.settle()
 
+        assert message.rejected == 1
+
+    async def test_an_unknown_task_does_not_hold_the_loop_while_its_failure_is_stored(self):
+        c = self.get_consumer()
+        message = FakeMessage(headers={"id": "abc", "task": "tests.nonexistent"})
+        release, released = threading.Event(), []
+
+        with patch.object(type(c.app), "backend", Mock(name="backend")) as backend:
+            backend.mark_as_failure.side_effect = lambda *args, **kwargs: released.append(release.wait(2))
+            c.create_task_handler()(message)
+            release.set()
+            await self.settle()
+
+        assert released == [True]
         assert message.rejected == 1
 
     async def test_rejects_a_task_with_invalid_arguments(self):

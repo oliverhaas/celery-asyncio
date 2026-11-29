@@ -37,7 +37,7 @@ from celery.utils.objects import Bunch
 from celery.utils.text import truncate
 from celery.utils.time import humanize_seconds, rate
 from celery.worker import loops, state
-from celery.worker.background import spawn, spawn_threadsafe
+from celery.worker.background import call_blocking, spawn, spawn_threadsafe
 from celery.worker.state import (
     active_requests,
     maybe_shutdown,
@@ -691,16 +691,16 @@ class Consumer:
             delivery_info=message.delivery_info or {},
         )
         spawn(message.reject_log_error(logger, self.connection_errors))
-        try:
-            self.app.backend.mark_as_failure(
-                id_,
-                NotRegistered(name),
-                request=request,
-            )
-        except Exception:
-            # The message is rejected already: a backend error or malformed canvas
-            # options must not take the consumer down with it.
-            logger.exception("Could not store the failure of unknown task %s[%s]", name, id_)
+
+        def store_failure():
+            try:
+                self.app.backend.mark_as_failure(id_, NotRegistered(name), request=request)
+            except Exception:
+                # The message is rejected already: a backend error or malformed canvas
+                # options must not take the consumer down with it.
+                logger.exception("Could not store the failure of unknown task %s[%s]", name, id_)
+
+        call_blocking(store_failure)
         if self.event_dispatcher:
             self.event_dispatcher.send(
                 "task-failed",

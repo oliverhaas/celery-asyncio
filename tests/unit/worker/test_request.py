@@ -1,7 +1,9 @@
+import asyncio
 import numbers
 import os
 import signal
 import socket
+import threading
 from datetime import UTC, datetime, timedelta
 from time import monotonic, time
 from unittest.mock import ANY, Mock, patch
@@ -36,6 +38,7 @@ from celery.exceptions import (
     WorkerLostError,
 )
 from celery.signals import task_failure, task_retry, task_revoked
+from celery.worker import background
 from celery.worker import request as module
 from celery.worker import strategy
 from celery.worker.request import Request, create_request_cls
@@ -801,6 +804,21 @@ class test_Request(RequestCase):
         retried.assert_not_called()
         events = [c.args[0] for c in job.eventer.send.call_args_list]
         assert events == ["task-cancelled", "task-failed"]
+
+    async def test_cancel__does_not_hold_the_loop_while_the_failure_is_stored(self, monkeypatch):
+        release, released = threading.Event(), []
+        monkeypatch.setattr(
+            self.mytask.backend, "mark_as_failure", lambda *args, **kwargs: released.append(release.wait(2))
+        )
+        job = self.get_request(self.mytask.s(1, f="x"))
+        job.time_start = monotonic()
+        job.acknowledge()
+
+        job.cancel(Mock(name="pool"), signal="TERM")
+        release.set()
+        await asyncio.gather(*tuple(background._running))
+
+        assert released == [True]
 
     def test_cancel__an_unacknowledged_task_is_stored_as_retry(self):
         pool = Mock(name="pool")

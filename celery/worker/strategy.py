@@ -13,6 +13,7 @@ from celery.utils.saferepr import saferepr
 from celery.utils.scheduling import to_timestamp
 from celery.utils.time import timezone
 
+from .background import call_blocking
 from .request import create_request_cls
 from .state import task_reserved, task_scheduled
 
@@ -211,7 +212,8 @@ def default(
                 )
                 # Nothing runs the task after the reject, so without a stored
                 # failure its result would stay PENDING.
-                req.task.backend.mark_as_failure(
+                call_blocking(
+                    req.task.backend.mark_as_failure,
                     req.id,
                     exc,
                     request=req._context,

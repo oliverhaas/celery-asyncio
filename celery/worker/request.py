@@ -39,6 +39,7 @@ from celery.utils.serialization import get_pickled_exception
 from celery.utils.time import maybe_iso8601, maybe_make_aware, timezone
 
 from . import state
+from .background import call_blocking
 
 __all__ = ("Request",)
 
@@ -520,7 +521,7 @@ class Request:
         reason = "cancelled by Celery"
         if not self.acknowledged:
             exc = Retry(message=reason)
-            self.task.backend.mark_as_retry(self.id, exc, request=self._context)
+            call_blocking(self.task.backend.mark_as_retry, self.id, exc, request=self._context)
 
             self.task.on_retry(exc, self.id, self.args, self.kwargs, None)
             send_retry(self.task, request=self._context, einfo=None)
@@ -529,7 +530,8 @@ class Request:
         # Nothing runs an acknowledged task again, and RETRY would leave .get()
         # and a chord waiting on it forever.
         exc = WorkerLostError(reason)
-        self.task.backend.mark_as_failure(
+        call_blocking(
+            self.task.backend.mark_as_failure,
             self.id,
             exc,
             request=self._context,
@@ -556,7 +558,8 @@ class Request:
     def _announce_revoked(self, reason, terminated, signum, expired):
         task_ready(self)
         self.send_event("task-revoked", terminated=terminated, signum=signum, expired=expired)
-        self.task.backend.mark_as_revoked(
+        call_blocking(
+            self.task.backend.mark_as_revoked,
             self.id,
             reason,
             request=self._context,
