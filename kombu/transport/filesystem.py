@@ -44,7 +44,8 @@ Transport Options
 * ``processed_folder`` - directory where processed files are kept
   (default: 'processed').
 * ``control_folder`` - directory where exchange-queue bindings are stored
-  (default: 'control').
+  (default: 'control'). Each exchange gets a file named after it there, so an
+  exchange name may only use ASCII letters, digits, ``.``, ``-`` and ``_``.
 """
 
 import asyncio
@@ -66,7 +67,7 @@ from kombu.utils.json import loads as json_loads
 
 from .base import Channel as BaseChannel
 from .base import Transport as BaseTransport
-from .base import decode_envelope
+from .base import decode_envelope, topic_match
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -87,6 +88,10 @@ MESSAGE_SUFFIX = ".msg"
 
 #: Suffix of the file holding an exchange's bindings.
 CONTROL_SUFFIX = ".exchange"
+
+#: An exchange name becomes a file name in ``control_folder``, so it may only
+#: use characters that cannot lead out of it. The empty name is the default exchange.
+EXCHANGE_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]*\Z")
 
 #: Subdirectory of ``data_folder_in`` holding messages that have been handed to
 #: a consumer but not acknowledged yet.
@@ -207,10 +212,13 @@ class Channel(BaseChannel):
     # The control file is the only record of a binding, so other workers can see it.
 
     def _control_path(self, exchange: str) -> Path:
+        if not EXCHANGE_NAME_RE.match(exchange):
+            raise ChannelError(f"Invalid exchange name: {exchange!r}")
         return self._control_folder / f"{exchange}{CONTROL_SUFFIX}"
 
     def _control_lock_path(self, exchange: str) -> Path:
-        return self._control_folder / f"{exchange}{CONTROL_SUFFIX}.lock"
+        path = self._control_path(exchange)
+        return path.with_name(f"{path.name}.lock")
 
     def _delete_control_files(self, exchange: str) -> None:
         self._control_path(exchange).unlink(missing_ok=True)
@@ -326,7 +334,9 @@ class Channel(BaseChannel):
             entries = list(self._control_folder.iterdir())
         except FileNotFoundError:
             return []
-        return [entry.name[: -len(CONTROL_SUFFIX)] for entry in entries if entry.name.endswith(CONTROL_SUFFIX)]
+        names = [entry.name[: -len(CONTROL_SUFFIX)] for entry in entries if entry.name.endswith(CONTROL_SUFFIX)]
+        # A file no exchange of this transport can own is skipped, not raised over.
+        return [name for name in names if EXCHANGE_NAME_RE.match(name)]
 
     async def queue_purge(self, queue: str) -> int:
         """Purge all messages from a queue."""
@@ -430,23 +440,8 @@ class Channel(BaseChannel):
     ) -> None:
         """Publish to topic exchange with pattern matching."""
         for binding in await self._load_exchange_bindings(exchange):
-            if self._topic_match(routing_key, binding.routing_key):
+            if topic_match(routing_key, binding.routing_key):
                 await self._put_message(binding.queue, message)
-
-    def _topic_match(self, routing_key: str, pattern: str) -> bool:
-        """Match routing key against topic pattern.
-
-        Supports:
-        - * matches exactly one word
-        - # matches zero or more words (including zero)
-        """
-        regex_pattern = pattern.replace(".", r"\.")
-        regex_pattern = regex_pattern.replace("*", r"[^.]+")
-        regex_pattern = regex_pattern.replace(r"\.#", r"(\..*)?")  # dot-hash: zero or more words
-        regex_pattern = regex_pattern.replace(r"#\.", r"(.*\.)?")  # hash-dot: zero or more words
-        regex_pattern = regex_pattern.replace("#", r".*")  # standalone hash
-        regex_pattern = f"^{regex_pattern}$"
-        return bool(re.match(regex_pattern, routing_key))
 
     async def _put_message(self, queue: str, message: bytes) -> None:
         """Write a message to the filesystem."""

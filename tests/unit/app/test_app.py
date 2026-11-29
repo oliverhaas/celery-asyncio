@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from kombu import Connection, Exchange, Queue
+from kombu.exceptions import ConnectionError as KombuConnectionError
+from kombu.transport.memory import Transport as MemoryTransport
 
 pydantic = pytest.importorskip("pydantic")
 from pydantic import BaseModel, ValidationInfo, model_validator
@@ -1765,6 +1767,24 @@ class test_broker_connection_reuse:
 
         assert connected == [given]
         assert not app._async_connections
+
+    async def test_the_retry_policy_covers_the_first_connect(self):
+        app = self._app("t.reuse.down")
+        app.conf.task_publish_retry_policy = {"max_retries": 3, "interval_start": 0, "interval_step": 0}
+        failures = [KombuConnectionError("broker down"), KombuConnectionError("broker down")]
+        connect = MemoryTransport.connect
+
+        async def flaky_connect(transport):
+            if failures:
+                raise failures.pop()
+            return await connect(transport)
+
+        with patch.object(MemoryTransport, "connect", flaky_connect):
+            await app.asend_task("t.reuse.down")
+
+        assert not failures
+        channel = await app.async_connection.default_channel()
+        assert await channel.get("celery", no_ack=True) is not None
 
     def test_send_task_publishes_with_the_producer_it_is_given(self):
         app = self._app("t.reuse.producer")

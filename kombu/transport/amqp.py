@@ -76,6 +76,8 @@ if aio_pika is not None:
         TimeoutError,
         OSError,
         aiormq_exc.AMQPConnectionError,
+        # A publisher nack: transient, as py-amqp's MessageNacked, so a retry publish retries it.
+        aiormq_exc.DeliveryError,
     )
     _amqp_channel_errors: tuple[type[Exception], ...] = (
         aiormq_exc.AMQPChannelError,
@@ -948,6 +950,8 @@ class Transport(BaseTransport):
         # Weak: a channel the caller has dropped must not be kept alive just
         # so close() can walk it.
         self._channels: weakref.WeakSet[Channel] = weakref.WeakSet()
+        # Held by connect and close, so callers racing for the first channel share one connection.
+        self._lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Open a connection, or replace one the broker has taken away.
@@ -957,17 +961,18 @@ class Transport(BaseTransport):
         answers every request with "closed". Reconnecting here is what lets
         ``Connection.ensure_connection`` mean anything on this transport.
         """
-        if self.is_connected:
-            return
+        async with self._lock:
+            if self.is_connected:
+                return
 
-        if self._connection is not None:
-            self._discard_connection()
+            if self._connection is not None:
+                self._discard_connection()
 
-        url, kwargs = self._connect_arguments()
-        connection = await aio_pika.connect(url, **kwargs)
-        self._connection = connection
-        connection.close_callbacks.add(self._on_connection_closed)
-        logger.debug("Connected to AMQP broker at %s", maybe_sanitize_url(self._url))
+            url, kwargs = self._connect_arguments()
+            connection = await aio_pika.connect(url, **kwargs)
+            self._connection = connection
+            connection.close_callbacks.add(self._on_connection_closed)
+            logger.debug("Connected to AMQP broker at %s", maybe_sanitize_url(self._url))
 
     def _connect_arguments(self) -> tuple[str, dict[str, Any]]:
         """Return the URL and the keyword arguments to connect with.
@@ -1023,13 +1028,14 @@ class Transport(BaseTransport):
         self._connection = None
 
     async def close(self) -> None:
-        for channel in list(self._channels):
-            await channel.close()
-        self._channels.clear()
+        async with self._lock:
+            for channel in list(self._channels):
+                await channel.close()
+            self._channels.clear()
 
-        connection, self._connection = self._connection, None
-        if connection is not None and not connection.is_closed:
-            await connection.close()
+            connection, self._connection = self._connection, None
+            if connection is not None and not connection.is_closed:
+                await connection.close()
 
     async def new_aio_channel(self) -> aio_pika.abc.AbstractChannel:
         """Open an aio-pika channel with the transport's options applied."""

@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from kombu import Exchange, Queue
+from kombu import Connection, Exchange, Queue
 
 from celery import signals, uuid
 from celery.app.amqp import Queues, utf8dict
@@ -320,29 +320,30 @@ class test_AMQP(test_AMQP_Base):
         # A task sent before the worker ever ran went to a queue that did not
         # exist yet, and the broker dropped it.
         prod = self.producer()
-        channel = prod._ensure_channel.return_value
         await self.app.amqp.asend_task_message(
             prod,
             "foo",
             self.simple_message_no_sent_event,
             queue="foo",
         )
-        assert channel.declare_queue.await_args.args[0].name == "foo"
+        assert [entity.name for entity in prod.publish.await_args.kwargs["declare"]] == ["foo"]
 
     async def test_send_task_message__declares_the_queue_once_per_channel(self):
         # Declaring before every send cost two broker round trips per task on
         # Redis, and a queue.declare plus a queue.bind on AMQP.
-        prod = self.producer()
-        channel = prod._ensure_channel.return_value
-        for _ in range(3):
-            await self.app.amqp.asend_task_message(
-                prod,
-                "foo",
-                self.simple_message_no_sent_event,
-                queue="foo",
-            )
-        assert channel.declare_queue.await_count == 1
-        assert prod.publish.await_count == 3
+        async with Connection("memory://") as conn:
+            channel = await conn.default_channel()
+            channel.declare_queue = AsyncMock(wraps=channel.declare_queue)
+            producer = conn.Producer(auto_declare=False)
+            for _ in range(3):
+                await self.app.amqp.asend_task_message(
+                    producer,
+                    "foo",
+                    self.simple_message_no_sent_event,
+                    queue="foo",
+                )
+            assert channel.declare_queue.await_count == 1
+            assert [await channel.get("foo", no_ack=True) is not None for _ in range(3)] == [True] * 3
 
     async def test_send_task_message__broadcast_without_exchange(self):
         from kombu.common import Broadcast

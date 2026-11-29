@@ -163,7 +163,7 @@ class test_retry_over_time:
 
     def errback(self, exc, intervals, retries):
         interval = next(intervals)
-        sleepvals = (None, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 16.0)
+        sleepvals = (None, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 14.0, 14.0)
         self.index += 1
         assert interval == sleepvals[self.index]
         return interval
@@ -252,6 +252,38 @@ class test_retry_over_time:
 
         assert retry_over_time(fun, self.Predicate, max_retries=None, errback=None, interval_max=14) == 42
         assert fun.calls == 11
+
+    @pytest.mark.parametrize(
+        "errback",
+        [
+            lambda exc, intervals, retries: next(intervals),
+            lambda exc, intervals, retries: 20,
+            None,
+        ],
+        ids=["errback-takes-from-the-range", "errback-returns-more", "no-errback"],
+    )
+    def test_never_sleeps_longer_than_interval_max(self, errback):
+        waits = []
+
+        def fun():
+            waits.append(0.0)
+            raise self.Predicate
+
+        def sleep(seconds):
+            waits[-1] += seconds
+
+        with patch("kombu.utils.functional.sleep", sleep), pytest.raises(self.Predicate):
+            retry_over_time(
+                fun,
+                self.Predicate,
+                max_retries=10,
+                errback=errback,
+                interval_start=1,
+                interval_step=2,
+                interval_max=6,
+            )
+
+        assert max(waits) == 6
 
 
 @pytest.mark.parametrize(

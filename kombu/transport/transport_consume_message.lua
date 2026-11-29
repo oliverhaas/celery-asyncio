@@ -12,8 +12,9 @@
 --       [4] = messages_index_prefix, [5] = max messages to return,
 --       [6..5+N] = queue_name_1, queue_name_2, ... (raw names, in KEYS order)
 --       [6+N..5+2N] = no_ack flag ('1'/'0') per queue, same order as KEYS
--- Returns: a flat {queue_name, delivery_tag, payload, delivery_count, ...} of
--- up to `max messages` groups, or nil when nothing was available at all.
+-- Returns: a flat {queue_name, delivery_tag, payload, delivery_count, score, ...}
+-- of up to `max messages` groups, or nil when nothing was available at all. The
+-- score is the one the tag was popped at, so a restore puts it back in place.
 
 local global_keyprefix = ARGV[1]
 local message_key_prefix = ARGV[2]
@@ -78,6 +79,7 @@ for _attempt = 1, max_attempts do
         out[#out + 1] = tag
         out[#out + 1] = fields[1]
         out[#out + 1] = fields[2] or '0'
+        out[#out + 1] = result[2]
         found = found + 1
         if found >= wanted then
             break

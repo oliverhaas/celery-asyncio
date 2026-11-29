@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from kombu import Connection, Consumer, Exchange, Producer, Queue
-from kombu.common import Broadcast, maybe_declare
+from kombu.common import Broadcast
 from kombu.utils.eventloop import current_loop, default_loop_runner
 from kombu.utils.functional import maybe_list
 from kombu.utils.objects import cached_property
@@ -655,12 +655,6 @@ class AMQP:
                 # and every declare after the first cost broker round trips.
                 declare = [queue]
 
-            if declare:
-                channel = await producer._ensure_channel()
-                for entity in declare:
-                    if hasattr(entity, "declare"):
-                        await maybe_declare(entity, channel)
-
             if before_receivers:
                 send_before_publish(
                     sender=name,
@@ -683,6 +677,8 @@ class AMQP:
                 retry_policy=_rp,
                 delivery_mode=delivery_mode,
                 headers=headers2,
+                # Declared by the publish, so the retry policy covers them too.
+                declare=[entity for entity in declare or () if hasattr(entity, "declare")],
                 **properties,
             )
 

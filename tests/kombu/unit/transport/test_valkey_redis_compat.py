@@ -1,5 +1,7 @@
 """Tests for kombu.transport._valkey_redis_compat."""
 
+import importlib
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -114,3 +116,24 @@ class TestErrorTuples:
 
         errors = get_all_channel_errors()
         assert redis.exceptions.DataError in errors
+
+
+class TestInterruptedImport:
+    def test_the_transport_imports_after_redis_is_imported_again(self, monkeypatch):
+        import kombu.transport
+
+        for name in ("_valkey_redis_compat", "valkey_redis"):
+            monkeypatch.setattr(kombu.transport, name, importlib.import_module(f"kombu.transport.{name}"))
+        for name in ("redis", "kombu.transport._valkey_redis_compat", "kombu.transport.valkey_redis"):
+            monkeypatch.delitem(sys.modules, name)
+        reimported_redis = importlib.import_module("redis")
+        assert not hasattr(reimported_redis, "exceptions")
+
+        transport = importlib.import_module("kombu.transport.valkey_redis").Transport(
+            url="redis://localhost:6379",
+            credential_provider=object(),
+        )
+
+        assert sys.modules["redis.exceptions"].ConnectionError in transport.connection_errors
+        with pytest.raises(ValueError, match="credential_provider must be"):
+            transport._process_credential_provider()

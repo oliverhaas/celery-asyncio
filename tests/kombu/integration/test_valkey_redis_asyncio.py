@@ -363,13 +363,13 @@ class TestExchangeTypes:
 
     async def test_topic_exchange_pattern_matching(self, channel):
         """Test topic exchange pattern matching."""
-        from kombu.transport.valkey_redis import _topic_match
+        from kombu.transport.base import topic_match
 
-        assert _topic_match("user.created", "user.*") is True
-        assert _topic_match("user.created", "user.#") is True
-        assert _topic_match("user.profile.updated", "user.#") is True
-        assert _topic_match("user.created", "order.*") is False
-        assert _topic_match("user.profile.updated", "user.*") is False
+        assert topic_match("user.created", "user.*") is True
+        assert topic_match("user.created", "user.#") is True
+        assert topic_match("user.profile.updated", "user.#") is True
+        assert topic_match("user.created", "order.*") is False
+        assert topic_match("user.profile.updated", "user.*") is False
 
     async def test_a_fanout_bind_leaves_no_binding_table(self, channel):
         """PORT-PLAN feature 10.

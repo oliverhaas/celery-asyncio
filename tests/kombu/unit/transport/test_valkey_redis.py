@@ -11,6 +11,9 @@ from collections import deque
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import redis.exceptions
+import valkey.exceptions
+from redis.credentials import UsernamePasswordCredentialProvider
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
 
@@ -37,7 +40,6 @@ from kombu.transport.valkey_redis import (
     Transport,
     _parse_db_from_url,
     _queue_score,
-    _topic_match,
 )
 from kombu.utils.json import dumps as json_dumps
 
@@ -155,49 +157,6 @@ class TestQueueScore:
         score_high = _queue_score(999, 1000.0)
         score_max = _queue_score(255, 1000.0)
         assert score_high == score_max
-
-
-class TestTopicMatch:
-    def test_exact(self):
-        assert _topic_match("user.created", "user.created") is True
-
-    def test_star(self):
-        assert _topic_match("user.created", "user.*") is True
-        assert _topic_match("user.profile.updated", "user.*") is False
-
-    def test_hash(self):
-        assert _topic_match("user.profile.updated", "user.#") is True
-        assert _topic_match("user.created", "user.#") is True
-
-    def test_no_match(self):
-        assert _topic_match("user.created", "order.*") is False
-
-    def test_hash_alone_matches_every_key(self):
-        assert _topic_match("user.created", "#") is True
-        assert _topic_match("", "#") is True
-
-    def test_leading_hash_matches_zero_or_more_words(self):
-        assert _topic_match("created", "#.created") is True
-        assert _topic_match("user.created", "#.created") is True
-        assert _topic_match("a.b.created", "#.created") is True
-        assert _topic_match("a.b.deleted", "#.created") is False
-
-    def test_hash_between_words_matches_zero_or_more_words(self):
-        assert _topic_match("user.created", "user.#.created") is True
-        assert _topic_match("user.profile.created", "user.#.created") is True
-        assert _topic_match("user.profile.created.late", "user.#.created") is False
-
-    @pytest.mark.parametrize("key", ["a(b", "a+b", "a[b", "a|b", "a$b", "a.b?"])
-    def test_a_metacharacter_in_the_pattern_is_literal(self, key):
-        assert _topic_match(key, key) is True
-
-    def test_a_metacharacter_does_not_widen_the_pattern(self):
-        assert _topic_match("aab", "a+b") is False
-        assert _topic_match("ab", "a?b") is False
-
-    def test_a_metacharacter_in_the_routing_key_still_matches_a_wildcard(self):
-        assert _topic_match("user.a(b", "user.*") is True
-        assert _topic_match("user.a(b.c", "user.#") is True
 
 
 class TestParseDbFromUrl:
@@ -621,6 +580,7 @@ class TestFastSlowConsume:
                 b"delivery-tag-1",
                 b'{"body": "hello", "properties": {}, "headers": {}}',
                 b"0",
+                b"1000",
             ],
         )
         ch._consume_script = consume_script
@@ -710,6 +670,7 @@ class TestFastSlowConsume:
                 b"tag-1",
                 b'{"body": "hello", "properties": {}, "headers": {}}',
                 b"3",  # delivery_count = 3
+                b"1000",
             ],
         )
         ch._consume_script = consume_script
@@ -1015,6 +976,7 @@ class TestGet:
                 b"tag-1",
                 b'{"body": "hello", "properties": {}, "headers": {}}',
                 b"0",
+                b"1000",
             ],
         )
         ch._consume_script = consume_script
@@ -1033,6 +995,7 @@ class TestGet:
                 b"tag-1",
                 b'{"body": "hello", "properties": {}, "headers": {}}',
                 b"0",
+                b"1000",
             ],
         )
         ch._consume_script = consume_script
@@ -1049,6 +1012,7 @@ class TestGet:
                 b"tag-1",
                 b'{"body": "hello", "content-type": "application/x-python-serialize", "properties": {}, "headers": {}}',
                 b"0",
+                b"1000",
             ],
         )
 
@@ -1085,6 +1049,7 @@ class TestGet:
                 b"tag-1",
                 b'{"body": "hello", "properties": {}, "headers": {}}',
                 b"7",  # delivery_count=7
+                b"1000",
             ],
         )
         ch._consume_script = consume_script
@@ -1493,21 +1458,14 @@ class TestCredentialProvider:
         assert kw == {}
 
     def test_credential_provider_instance(self):
-        """Test with a mock credential provider instance."""
-        t = Transport(url="redis://localhost:6379")
+        provider = UsernamePasswordCredentialProvider("user", "secret")
+        t = Transport(url="redis://localhost:6379", credential_provider=provider)
+        assert t._process_credential_provider() == {"credential_provider": provider}
 
-        # Create a mock that satisfies the CredentialProvider check
-        mock_provider = MagicMock()
-
-        # Mock the _lib.credentials.CredentialProvider to accept our mock
-        mock_credentials = MagicMock()
-        mock_credentials.CredentialProvider = type(mock_provider)
-
-        with patch.dict(t._options, {"credential_provider": mock_provider}):
-            t._lib = MagicMock()
-            t._lib.credentials = mock_credentials
-            kw = t._process_credential_provider()
-            assert kw["credential_provider"] is mock_provider
+    def test_an_object_that_is_not_a_credential_provider_is_refused(self):
+        t = Transport(url="redis://localhost:6379", credential_provider=object())
+        with pytest.raises(ValueError, match="credential_provider must be"):
+            t._process_credential_provider()
 
     def test_credential_provider_none(self):
         t = Transport(url="redis://localhost:6379")
@@ -1560,25 +1518,26 @@ class TestDrainEvents:
 class TestParseConsumeResult:
     def test_bytes_result(self):
         ch = _make_channel()
-        result = [b"q1", b"tag1", b'{"body": "hi"}', b"5"]
-        q, tag, payload, rc = ch._parse_consume_result(result)
+        result = [b"q1", b"tag1", b'{"body": "hi"}', b"5", b"2461795972311600"]
+        q, tag, payload, rc, score = ch._parse_consume_result(result)
         assert q == "q1"
         assert tag == "tag1"
         assert payload == '{"body": "hi"}'
         assert rc == 5
+        assert score == 2461795972311600
 
     async def test_string_result(self):
         ch = _make_channel()
-        result = ["q1", "tag1", '{"body": "hi"}', "0"]
-        q, tag, payload, rc = ch._parse_consume_result(result)
+        result = ["q1", "tag1", '{"body": "hi"}', "0", "1000"]
+        q, tag, payload, rc, _ = ch._parse_consume_result(result)
         assert q == "q1"
         assert tag == "tag1"
         assert rc == 0
 
     async def test_none_delivery_count(self):
         ch = _make_channel()
-        result = [b"q1", b"tag1", b'{"body": "hi"}', None]
-        _, _, _, rc = ch._parse_consume_result(result)
+        result = [b"q1", b"tag1", b'{"body": "hi"}', None, b"1000"]
+        _, _, _, rc, _ = ch._parse_consume_result(result)
         assert rc == 0
 
 
@@ -3007,6 +2966,40 @@ class TestClosePeriodicTasks:
 # ---------------------------------------------------------------------------
 
 
+class TestReplicaFailover:
+    @pytest.mark.parametrize(
+        "error", [redis.exceptions.ReadOnlyError, valkey.exceptions.ReadOnlyError], ids=["redis", "valkey"]
+    )
+    def test_a_write_to_a_replica_is_a_connection_error(self, error):
+        assert issubclass(error, Transport.connection_errors)
+
+    async def test_an_unblocked_wait_is_a_connection_error(self):
+        ch = _make_channel()
+        ch._start_periodic_tasks = lambda: None
+        ch.client.bzmpop = AsyncMock(
+            side_effect=ResponseError(
+                "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)",
+            ),
+        )
+        await ch.basic_consume("q1", callback=lambda body, message: None)
+        ch._consume_fast_mode = False
+
+        with pytest.raises(Transport.connection_errors) as raised:
+            await ch.drain_events(timeout=1)
+
+        assert not isinstance(raised.value, Transport.channel_errors)
+
+    async def test_any_other_error_reply_is_still_a_channel_error(self):
+        ch = _make_channel()
+        ch._start_periodic_tasks = lambda: None
+        ch.client.bzmpop = AsyncMock(side_effect=ResponseError("ERR wrong number of arguments"))
+        await ch.basic_consume("q1", callback=lambda body, message: None)
+        ch._consume_fast_mode = False
+
+        with pytest.raises(ResponseError):
+            await ch.drain_events(timeout=1)
+
+
 class TestSlowConsumeErrors:
     async def test_slow_consume_bzmpop_error(self):
         ch = _make_channel()
@@ -3396,7 +3389,7 @@ class TestFailingCallback:
         ch = self._channel_with_a_broken_callback()
         payload = json.dumps({"body": "hi", "properties": {}, "headers": {}})
 
-        assert await ch._deliver_claimed("q1", "dtag1", payload, 0) is True
+        assert await ch._deliver_claimed("q1", "dtag1", payload, 0, 1000.0) is True
 
         ch._requeue_by_tag.assert_awaited_once_with("dtag1")
         ch.client.zadd.assert_not_called()
@@ -3413,10 +3406,10 @@ class TestFailingCallback:
         payload = json.dumps({"body": "hi", "properties": {}, "headers": {}})
 
         with pytest.raises(asyncio.CancelledError):
-            await ch._deliver_claimed("q1", "dtag1", payload, 0)
+            await ch._deliver_claimed("q1", "dtag1", payload, 0, 1000.0)
 
         ch._requeue_by_tag.assert_not_called()
-        ch.client.zadd.assert_awaited_once()
+        ch.client.zadd.assert_awaited_once_with(ch._queue_key("q1"), {"dtag1": 1000.0})
 
 
 # ---------------------------------------------------------------------------
@@ -3584,6 +3577,7 @@ class TestRestoreOnCancel:
                 b"tag-fast",
                 b'{"body": "x", "properties": {}, "headers": {}}',
                 b"0",
+                b"1000",
             ],
         )
         ch.client.zadd = AsyncMock()
@@ -3838,7 +3832,7 @@ class TestPrefetchWindow:
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
         ch._delivered = {f"t{i}": ("q1", MagicMock()) for i in range(prefetch_count)}
         ch._consume_script = AsyncMock(
-            return_value=[b"q1", b"t9", b'{"body": "hello", "properties": {}, "headers": {}}', b"0"],
+            return_value=[b"q1", b"t9", b'{"body": "hello", "properties": {}, "headers": {}}', b"0", b"1000"],
         )
         ch._ack_script = AsyncMock()
         return ch
@@ -3922,10 +3916,28 @@ class TestPrefetchWindow:
 
         assert await waiting is False
 
+    async def test_a_buffered_message_goes_back_at_its_own_priority_on_cancel(self):
+        ch = _make_channel()
+        ch._consumers["tag1"] = ("q1", MagicMock(), False)
+        first, second = _queue_score(9, 1000.0), _queue_score(9, 1000.001)
+        ch._consume_script = AsyncMock(
+            return_value=[
+                *(b"q1", b"t1", b'{"body": "a", "properties": {}, "headers": {}}', b"0", str(first).encode()),
+                *(b"q1", b"t2", b'{"body": "b", "properties": {}, "headers": {}}', b"0", str(second).encode()),
+            ],
+        )
+        ch.client.zadd = AsyncMock()
+        await ch.basic_qos(prefetch_count=2)
+        assert await ch.drain_events(timeout=1) is True
+
+        await ch.basic_cancel("tag1")
+
+        ch.client.zadd.assert_awaited_once_with(ch._queue_key("q1"), {"t2": second})
+
     async def test_extra_messages_are_buffered_then_drained(self):
         ch = self._channel()
         script = AsyncMock(
-            return_value=["q1", "t1", '{"a": 1}', "1", "q1", "t2", '{"a": 2}', "1"],
+            return_value=["q1", "t1", '{"a": 1}', "1", "1000", "q1", "t2", '{"a": 2}', "1", "1001"],
         )
         ch._get_consume_script.return_value = script
 
@@ -3944,14 +3956,14 @@ class TestPrefetchWindow:
     async def test_buffer_is_restored_for_the_cancelled_queue_only(self):
         ch = self._channel()
         ch._prefetch_buffer.extend(
-            [("q1", "t1", "{}", 1), ("q2", "t2", "{}", 1)],
+            [("q1", "t1", "{}", 1, 1000.0), ("q2", "t2", "{}", 1, 1001.0)],
         )
         ch._restore_to_queue = AsyncMock()
 
         await ch._restore_prefetch_buffer("q1")
 
-        ch._restore_to_queue.assert_awaited_once_with("q1", "t1")
-        assert list(ch._prefetch_buffer) == [("q2", "t2", "{}", 1)]
+        ch._restore_to_queue.assert_awaited_once_with("q1", "t1", 1000.0)
+        assert list(ch._prefetch_buffer) == [("q2", "t2", "{}", 1, 1001.0)]
 
     @pytest.mark.asyncio
     async def test_a_message_claimed_during_the_restore_survives(self):
@@ -3962,13 +3974,13 @@ class TestPrefetchWindow:
         for a no_ack queue.
         """
         ch = self._channel()
-        ch._prefetch_buffer.extend([("q1", "t1", "{}", 1)])
+        ch._prefetch_buffer.extend([("q1", "t1", "{}", 1, 1000.0)])
 
         async def restore(_queue, _tag, score=None):
-            ch._prefetch_buffer.append(("q2", "t9", "{}", 1))
+            ch._prefetch_buffer.append(("q2", "t9", "{}", 1, 1001.0))
 
         ch._restore_to_queue = AsyncMock(side_effect=restore)
 
         await ch._restore_prefetch_buffer("q1")
 
-        assert list(ch._prefetch_buffer) == [("q2", "t9", "{}", 1)]
+        assert list(ch._prefetch_buffer) == [("q2", "t9", "{}", 1, 1001.0)]

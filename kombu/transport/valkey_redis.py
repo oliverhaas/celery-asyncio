@@ -65,7 +65,6 @@ the two can no longer share it; the first bind converts an inherited set in plac
 import asyncio
 import base64
 import math
-import re
 import urllib.parse
 import uuid
 from collections import deque
@@ -74,7 +73,7 @@ from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kombu.exceptions import InconsistencyError
+from kombu.exceptions import ConnectionError, InconsistencyError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.transport._valkey_redis_compat import (
@@ -85,6 +84,7 @@ from kombu.transport._valkey_redis_compat import (
     resolve_lib,
 )
 from kombu.transport.base import Transport as BaseTransport
+from kombu.transport.base import topic_match
 from kombu.utils.json import dumps as json_dumps
 from kombu.utils.json import loads as json_loads
 
@@ -239,39 +239,6 @@ def _queue_score(priority: int, timestamp: float | None = None) -> float:
     return (MAX_PRIORITY - priority) * PRIORITY_SCORE_MULTIPLIER + int(timestamp * 1000)
 
 
-def _topic_match(routing_key: str, pattern: str) -> bool:
-    """Match a routing key against an AMQP topic pattern.
-
-    ``*`` stands for exactly one word and ``#`` for zero or more words. Every
-    other character is literal: a routing key or pattern may contain regex
-    metacharacters, so both are escaped word by word rather than substituted
-    into a regex whole.
-    """
-    words = pattern.split(".")
-    if words == ["#"]:
-        return True
-
-    parts: list[str] = []
-    separator_pending = False
-    for index, word in enumerate(words):
-        if word == "#":
-            if index == 0:
-                # Leading zero or more words, each followed by its separator.
-                parts.append(r"(?:[^.]+\.)*")
-                separator_pending = False
-            else:
-                # The hash swallows the separator in front of it, so the words
-                # it stands for may also be none at all.
-                parts.append(r"(?:\.[^.]+)*")
-                separator_pending = index < len(words) - 1
-            continue
-        if separator_pending:
-            parts.append(r"\.")
-        parts.append(r"[^.]+" if word == "*" else re.escape(word))
-        separator_pending = True
-    return re.fullmatch("".join(parts), routing_key) is not None
-
-
 def _parse_db_from_url(url: str) -> str:
     """Extract database number from Redis URL."""
     parsed = urllib.parse.urlparse(url)
@@ -346,7 +313,7 @@ class Channel:
         self._delivered: dict[str, tuple[str, Message]] = {}  # tag → (queue, msg)
         self._fanout_tags: set[str] = set()
         self._prefetch_count = 0
-        self._prefetch_buffer: deque[tuple[str, str, str, int]] = deque()
+        self._prefetch_buffer: deque[tuple[str, str, str, int, float]] = deque()
         # Messages a consume round-trip is fetching that are not in _delivered
         # or the buffer yet. They count against the prefetch window already.
         self._claims_in_flight = 0
@@ -932,8 +899,8 @@ class Channel:
         message: bytes,
     ) -> None:
         bindings = await self._load_bindings(exchange)
-        queues = [queue for queue, pattern in bindings if _topic_match(routing_key, pattern)]
-        queues += await self._restore_lost_bindings(exchange, queues, partial(_topic_match, routing_key))
+        queues = [queue for queue, pattern in bindings if topic_match(routing_key, pattern)]
+        queues += await self._restore_lost_bindings(exchange, queues, partial(topic_match, routing_key))
         for queue in queues:
             await self._put_message(queue, message)
 
@@ -1218,6 +1185,9 @@ class Channel:
                 # raised, so the other is reported here.
                 logger.warning("Consumer iteration failed.", exc_info=error)
         if failure is not None:
+            if isinstance(failure, _redis_channel_errors) and str(failure).startswith("UNBLOCKED"):
+                # The server ended the blocking read (the node became a replica, or CLIENT UNBLOCK ... ERROR).
+                raise ConnectionError(str(failure)) from failure
             raise failure
         return IterationOutcome(delivered=delivered, exhausted=exhausted)
 
@@ -1384,7 +1354,7 @@ class Channel:
             return False
 
         # Buffered before anything awaits, so the window never loses count.
-        self._prefetch_buffer.extend(self._parse_consume_result(result[i : i + 4]) for i in range(0, len(result), 4))
+        self._prefetch_buffer.extend(self._parse_consume_result(result[i : i + 5]) for i in range(0, len(result), 5))
         return await self._deliver_buffered()
 
     async def _deliver_buffered(self) -> bool:
@@ -1401,6 +1371,7 @@ class Channel:
         delivery_tag: str,
         payload_json: str,
         delivery_count: int,
+        score: float,
     ) -> bool:
         payload = json_loads(payload_json)
         message = self._create_message(queue_name, payload, delivery_tag, delivery_count)
@@ -1410,10 +1381,10 @@ class Channel:
             # The script already popped this tag, so a cancellation here would hide
             # the message until the visibility timeout. Put it back uncounted: nobody saw it.
             self._forget_delivery(delivery_tag)
-            await self._restore_to_queue(queue_name, delivery_tag)
+            await self._restore_to_queue(queue_name, delivery_tag, score)
             raise
         if not delivered:
-            await self._restore_undeliverable(queue_name, delivery_tag)
+            await self._restore_undeliverable(queue_name, delivery_tag, score)
         return delivered
 
     async def _restore_to_queue(
@@ -1565,16 +1536,16 @@ class Channel:
             await self._restore_undeliverable(queue, delivery_tag, original_score)
         return delivered
 
-    def _parse_consume_result(self, result: list) -> tuple[str, str, str, int]:
+    def _parse_consume_result(self, result: list) -> tuple[str, str, str, int, float]:
         """Parse the result from consume_message Lua script.
 
-        Returns (queue_name, delivery_tag, payload_json, delivery_count).
+        Returns (queue_name, delivery_tag, payload_json, delivery_count, score).
         """
         queue_name = result[0].decode() if isinstance(result[0], bytes) else result[0]
         delivery_tag = result[1].decode() if isinstance(result[1], bytes) else result[1]
         payload_json = result[2].decode() if isinstance(result[2], bytes) else result[2]
         delivery_count = int(result[3] or 0)
-        return queue_name, delivery_tag, payload_json, delivery_count
+        return queue_name, delivery_tag, payload_json, delivery_count, float(result[4])
 
     async def _drain_expired_and_deliver(self, queue: str) -> bool:
         """Pop tags until one still has its message, or the queue runs dry.
@@ -1922,13 +1893,13 @@ class Channel:
         that finishes during one of the restores has its claim picked up here
         too instead of being dropped by the final assignment.
         """
-        keep: deque[tuple[str, str, str, int]] = deque()
+        keep: deque[tuple[str, str, str, int, float]] = deque()
         while self._prefetch_buffer:
             claimed = self._prefetch_buffer.popleft()
             if queue is not None and claimed[0] != queue:
                 keep.append(claimed)
                 continue
-            await self._restore_to_queue(claimed[0], claimed[1])
+            await self._restore_to_queue(claimed[0], claimed[1], claimed[4])
         self._prefetch_buffer = keep
         self._slot_freed.set()
 
@@ -2229,7 +2200,7 @@ class Channel:
         if not result:
             return None
 
-        queue_name, delivery_tag, payload_json, delivery_count = self._parse_consume_result(result)
+        queue_name, delivery_tag, payload_json, delivery_count, _ = self._parse_consume_result(result)
         payload = json_loads(payload_json)
         message = self._create_message(queue_name, payload, delivery_tag, delivery_count, accept)
         if not no_ack:
@@ -2445,7 +2416,7 @@ class Transport(BaseTransport):
 
         # Validate using the resolved library's CredentialProvider
         try:
-            CredentialProvider = self._lib.credentials.CredentialProvider
+            CredentialProvider = self._lib.CredentialProvider
         except (AttributeError, ImportError):  # fmt: skip
             CredentialProvider = None
 

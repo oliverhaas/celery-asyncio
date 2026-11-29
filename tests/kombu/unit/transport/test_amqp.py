@@ -18,8 +18,11 @@ import pytest
 aio_pika = pytest.importorskip("aio_pika")
 
 from aiormq import exceptions as aiormq_exc
+from aiormq import spec as aiormq_spec
+
 
 from kombu.compression import compress
+from kombu.connection import Connection
 from kombu.entity import Exchange, Queue
 from kombu.exceptions import ContentDisallowed
 from kombu.message import Message
@@ -1706,6 +1709,26 @@ class TestTransport:
         assert aiormq_exc.AMQPChannelError in Transport.channel_errors
 
     @patch("kombu.transport.amqp.aio_pika")
+    async def test_a_publish_the_broker_nacks_is_retried(self, mock_aio_pika):
+        nacking = _make_aio_channel()
+        nacking.default_exchange.publish.side_effect = aiormq_exc.DeliveryError(None, aiormq_spec.Basic.Nack())
+        accepting = _make_aio_channel()
+        mock_conn = _make_aio_connection(channel=AsyncMock(side_effect=[nacking, accepting]))
+        mock_aio_pika.connect = AsyncMock(return_value=mock_conn)
+        mock_aio_pika.Message = aio_pika.Message
+
+        conn = Connection("amqp://guest:guest@rabbit:5672/")
+        await conn.Producer(auto_declare=False).publish(
+            {"a": 1},
+            routing_key="q",
+            retry=True,
+            retry_policy={"max_retries": 1, "interval_start": 0},
+        )
+
+        accepting.default_exchange.publish.assert_awaited_once()
+        await conn.close()
+
+    @patch("kombu.transport.amqp.aio_pika")
     async def test_connect(self, mock_aio_pika):
         mock_conn = _make_aio_connection()
         mock_aio_pika.connect = AsyncMock(return_value=mock_conn)
@@ -1732,6 +1755,22 @@ class TestTransport:
         await t.connect()
 
         assert mock_aio_pika.connect.await_count == 1
+
+    @patch("kombu.transport.amqp.aio_pika")
+    async def test_concurrent_connects_open_one_connection(self, mock_aio_pika):
+        opened = []
+
+        async def connect(url, **kwargs):
+            await asyncio.sleep(0)
+            opened.append(_make_aio_connection())
+            return opened[-1]
+
+        mock_aio_pika.connect = connect
+
+        t = Transport(url="amqp://localhost/")
+        await asyncio.gather(*(t.connect() for _ in range(10)))
+
+        assert opened == [t._connection]
 
     @patch("kombu.transport.amqp.aio_pika")
     async def test_connect_with_heartbeat(self, mock_aio_pika):
@@ -2054,8 +2093,6 @@ class TestConnectionRegistration:
         assert cls is Transport
 
     def test_connection_object(self):
-        from kombu import Connection
-
         conn = Connection("amqp://guest:guest@localhost/")
         info = conn.info()
         assert info["transport"] == "amqp"

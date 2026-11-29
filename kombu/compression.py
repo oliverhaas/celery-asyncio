@@ -7,6 +7,8 @@ import lzma
 import zlib
 from collections.abc import Callable
 from compression import zstd
+from importlib import import_module
+from importlib.util import find_spec
 
 from kombu.utils.encoding import ensure_bytes
 
@@ -86,12 +88,14 @@ register(zlib.compress, zlib.decompress, "application/x-gzip", aliases=["gzip", 
 
 register(bz2.compress, bz2.decompress, "application/x-bz2", aliases=["bzip2", "bzip"])
 
-try:
-    import brotli
-except ImportError:  # pragma: no cover
-    pass
-else:
-    register(brotli.compress, brotli.decompress, "application/x-brotli", aliases=["brotli"])
+# Imported on first use, since importing _brotli turns the GIL back on for a 3.14t process.
+if find_spec("brotli") is not None:
+    register(
+        lambda body: import_module("brotli").compress(body),
+        lambda body: import_module("brotli").decompress(body),
+        "application/x-brotli",
+        aliases=["brotli"],
+    )
 
 register(lzma.compress, lzma.decompress, "application/x-lzma", aliases=["lzma", "xz"])
 

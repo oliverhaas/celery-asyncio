@@ -1,4 +1,6 @@
 import base64
+import subprocess
+import sys
 import zlib
 
 import pytest
@@ -20,6 +22,18 @@ class test_compression:
         pytest.importorskip("brotli")
 
         assert "application/x-brotli" in compression.encoders()
+
+    def test_importing_kombu_does_not_load_brotli(self):
+        pytest.importorskip("brotli")
+
+        result = subprocess.run(
+            [sys.executable, "-c", "import sys, kombu; print('brotli' in sys.modules)"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        assert result.stdout.strip() == "False"
 
     def test_encoders__lzma(self):
         pytest.importorskip("lzma")

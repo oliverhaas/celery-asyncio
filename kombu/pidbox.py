@@ -6,7 +6,6 @@ import asyncio
 import socket
 from collections import defaultdict, deque
 from copy import copy
-from itertools import count
 from time import time
 from typing import TYPE_CHECKING, Any
 
@@ -466,7 +465,7 @@ class Mailbox:
         consumer.register_callback(on_message)
 
         async def drain():
-            for _i in (limit and range(limit)) or count():
+            while not limit or len(responses) < limit:
                 # Drain `channel`, not the connection: the connection would
                 # drain its default channel, where no reply arrives.
                 if not await channel.drain_events(timeout=timeout):

@@ -1150,12 +1150,8 @@ class Celery:
             # Entered by whoever opened it, and theirs to close.
             context = nullcontext(producer)
         else:
-            if connection is None:
-                # This loop's shared connection, opened by the first send.
-                connection = await self.ensure_async_connection()
-            else:
-                await connection.connect()
-            context = connection.Producer()
+            # Connected by the publish, so the task's retry policy covers the connect.
+            context = (connection or self.async_connection).Producer()
 
         async with context as producer:
             if not ignore_result:

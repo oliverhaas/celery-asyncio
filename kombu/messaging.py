@@ -169,9 +169,13 @@ class Producer:
         recoverable = self._connection.connection_errors + self._connection.channel_errors
         retries = 0
         interval = interval_start
+        reconnect = False
 
         while True:
             try:
+                # Inside the try, so a redial that fails counts as one more retry.
+                if reconnect:
+                    await self.revive()
                 await attempt()
                 return
             except recoverable as exc:
@@ -186,7 +190,7 @@ class Producer:
 
                 retries += 1
                 interval = min(interval + interval_step, interval_max)
-                await self.revive()
+                reconnect = True
 
     async def revive(self) -> None:
         """Reconnect and start over on a new channel.
@@ -296,10 +300,11 @@ class Producer:
         # Channel is managed by connection, don't close it
 
     async def __aenter__(self) -> Producer:
-        """Async context manager entry."""
-        await self._ensure_channel()
-        if self.auto_declare:
-            await self.declare()
+        """Async context manager entry.
+
+        The channel opens and the exchange is declared on the first publish,
+        so that a ``retry`` publish also covers them.
+        """
         return self
 
     async def __aexit__(

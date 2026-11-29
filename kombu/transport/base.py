@@ -5,6 +5,7 @@ the async methods for their specific backend.
 """
 
 import base64
+import re
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
     from kombu.entity import Exchange, Queue
     from kombu.message import Message
 
-__all__ = ("Channel", "Envelope", "Transport", "decode_envelope")
+__all__ = ("Channel", "Envelope", "Transport", "decode_envelope", "topic_match")
 
 logger = get_logger(__name__)
 
@@ -85,6 +86,39 @@ def decode_envelope(data: bytes, queue: str) -> Envelope:
         return _opaque(data)
 
     return Envelope(body, content_type, content_encoding, properties, headers)
+
+
+def topic_match(routing_key: str, pattern: str) -> bool:
+    """Match a routing key against an AMQP topic pattern.
+
+    ``*`` stands for exactly one word and ``#`` for zero or more words. Every
+    other character is literal: a routing key or pattern may contain regex
+    metacharacters, so both are escaped word by word rather than substituted
+    into a regex whole.
+    """
+    words = pattern.split(".")
+    if words == ["#"]:
+        return True
+
+    parts: list[str] = []
+    separator_pending = False
+    for index, word in enumerate(words):
+        if word == "#":
+            if index == 0:
+                # Leading zero or more words, each followed by its separator.
+                parts.append(r"(?:[^.]+\.)*")
+                separator_pending = False
+            else:
+                # The hash swallows the separator in front of it, so the words
+                # it stands for may also be none at all.
+                parts.append(r"(?:\.[^.]+)*")
+                separator_pending = index < len(words) - 1
+            continue
+        if separator_pending:
+            parts.append(r"\.")
+        parts.append(r"[^.]+" if word == "*" else re.escape(word))
+        separator_pending = True
+    return re.fullmatch("".join(parts), routing_key) is not None
 
 
 class Channel(ABC):

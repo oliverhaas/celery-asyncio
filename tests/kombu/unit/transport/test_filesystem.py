@@ -92,6 +92,20 @@ class test_publish_and_get:
         assert (await channel.get("star")).body == b"one"
         assert await channel.get("star") is None
 
+    async def test_a_regex_metacharacter_in_a_topic_pattern_is_literal(self, options):
+        channel = await make_channel(options)
+        await channel.declare_exchange(Exchange("meta", type="topic"))
+        await channel.queue_bind("alternation", "meta", "a|b")
+        await channel.queue_bind("repetition", "meta", "a+b")
+        await channel.queue_bind("group", "meta", "a(b")
+
+        for key in ("b", "aab", "a(b"):
+            await channel.publish(envelope(key), "meta", key)
+
+        assert await channel.get("alternation") is None
+        assert await channel.get("repetition") is None
+        assert (await channel.get("group")).body == b"a(b"
+
     async def test_payload_that_is_not_an_envelope_is_delivered_raw(self, options, caplog):
         channel = await make_channel(options)
         await channel.publish(b"[1, 2, 3]", "", "q")
@@ -183,6 +197,27 @@ class test_bindings:
 
         assert await channel.get("one") is None
         assert (await channel.get("two")).body == b"hi"
+
+    @pytest.mark.parametrize("name", ["../escaped", "a/b", "a b"])
+    async def test_an_exchange_name_that_is_not_a_plain_file_name_is_refused(self, options, tmp_path, name):
+        channel = await make_channel(options)
+        await channel.declare_exchange(Exchange(name, type="fanout"))
+
+        with pytest.raises(ChannelError, match="Invalid exchange name"):
+            await channel.queue_bind("q", name)
+        with pytest.raises(ChannelError, match="Invalid exchange name"):
+            await channel.publish(envelope("hi"), name, "")
+        assert not list(tmp_path.glob("*.exchange*"))
+
+    async def test_deleting_a_queue_skips_a_control_file_no_exchange_can_own(self, options, control_folder):
+        channel = await make_channel(options)
+        await channel.declare_exchange(Exchange("fan", type="fanout"))
+        await channel.queue_bind("one", "fan")
+        (control_folder / "a b.exchange").write_text("[]")
+
+        await channel.queue_delete("one")
+
+        assert json_loads((control_folder / "fan.exchange").read_text()) == []
 
 
 class test_queue_management:

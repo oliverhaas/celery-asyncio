@@ -16,26 +16,31 @@ _REDIS_AVAILABLE = False
 
 # The _AVAILABLE flags are the runtime gate; type checkers see the unguarded
 # imports so the module attributes below resolve without a None in every union.
+# From the submodule: a package re-imported after an interrupted first import lacks it as an attribute.
 if TYPE_CHECKING:
     import redis
     import valkey
+    from redis import exceptions as redis_exceptions
+    from valkey import exceptions as valkey_exceptions
 
     _VALKEY_AVAILABLE = True
     _REDIS_AVAILABLE = True
 else:
     try:
         import valkey
+        from valkey import exceptions as valkey_exceptions
 
         _VALKEY_AVAILABLE = True
     except ImportError:
-        valkey = None
+        valkey = valkey_exceptions = None
 
     try:
         import redis
+        from redis import exceptions as redis_exceptions
 
         _REDIS_AVAILABLE = True
     except ImportError:
-        redis = None
+        redis = redis_exceptions = None
 
 
 def resolve_lib(url: str = "") -> types.ModuleType:
@@ -97,17 +102,20 @@ def get_all_connection_errors() -> tuple[type[Exception], ...]:
     if _REDIS_AVAILABLE:
         errors.extend(
             [
-                redis.exceptions.ConnectionError,
-                redis.exceptions.BusyLoadingError,
-                redis.exceptions.TimeoutError,
+                redis_exceptions.ConnectionError,
+                redis_exceptions.BusyLoadingError,
+                redis_exceptions.TimeoutError,
+                # The node became a replica: no write works on this connection any more.
+                redis_exceptions.ReadOnlyError,
             ],
         )
     if _VALKEY_AVAILABLE:
         errors.extend(
             [
-                valkey.exceptions.ConnectionError,
-                valkey.exceptions.BusyLoadingError,
-                valkey.exceptions.TimeoutError,
+                valkey_exceptions.ConnectionError,
+                valkey_exceptions.BusyLoadingError,
+                valkey_exceptions.TimeoutError,
+                valkey_exceptions.ReadOnlyError,
             ],
         )
     return tuple(errors)
@@ -119,15 +127,15 @@ def get_all_channel_errors() -> tuple[type[Exception], ...]:
     if _REDIS_AVAILABLE:
         errors.extend(
             [
-                redis.exceptions.DataError,
-                redis.exceptions.ResponseError,
+                redis_exceptions.DataError,
+                redis_exceptions.ResponseError,
             ],
         )
     if _VALKEY_AVAILABLE:
         errors.extend(
             [
-                valkey.exceptions.DataError,
-                valkey.exceptions.ResponseError,
+                valkey_exceptions.DataError,
+                valkey_exceptions.ResponseError,
             ],
         )
     return tuple(errors)

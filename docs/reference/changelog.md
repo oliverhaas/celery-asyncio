@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-A sweep of upstream Celery's main branch for fixes that still apply here. The
-two packages parted ways, but the parts that came from the same place drifted
-the same way, and each entry that came out of the sweep names the upstream
-commit it came from.
+Sweeps of the main branches of upstream Celery and Kombu for fixes that still
+apply here. The packages parted ways, but the parts that came from the same
+place drifted the same way, and each entry that came out of a sweep names the
+upstream commit it came from.
 
 ### Added
 
@@ -603,6 +603,66 @@ commit it came from.
   running, so revoking a task that had already finished logged a "Dropped
   duplicate result write" error on Valkey and Redis once per worker. The
   stored outcome still stands, and such a write is now logged at debug level
+
+#### Transports and connections
+
+- A task sent while the broker could not be reached failed at once with the
+  connection error, whatever its retry policy said: the connection, the channel
+  and the queue declarations were set up before the retried publish began. A
+  redial that failed during the retries also ended them with its error, however
+  many were left. All of it now happens inside the retried publish, so
+  `retry_policy` covers the first connection too and a failed redial counts as
+  one more retry. A declaration the broker refuses, such as a queue declared
+  again with other arguments, now goes through the retries as well before it
+  raises (upstream ae0c086d)
+- On AMQP a publish the broker nacked raised `aiormq.exceptions.DeliveryError`
+  at once, even with `retry=True`, because the transport did not count it as a
+  connection error. It is retried now, as upstream retries py-amqp's
+  `MessageNacked` (upstream 9378c31ed)
+- A broadcast control command that waits for a set number of replies, such as
+  `inspect(destination=[...]).ping()`, could return no replies at all: a late
+  reply to an earlier command that had timed out used up one of the slots, and
+  the reply the call waited for was left unread. Only replies to the call's own
+  ticket count toward the limit now (upstream 1acad929)
+- A `TokenBucket` that sat full for a while admitted more than its capacity once
+  drained, because the time it spent full was counted as refill time. A
+  rate-limited task type therefore ran tasks back to back after an idle spell.
+  The bucket's timestamp now moves on while it is full (upstream 6170fb81)
+- `retry_over_time`, which the connection and publish retries use, could wait
+  longer than `interval_max` between two attempts: the intervals ran up to
+  `interval_max` plus `interval_start`, and a time an errback returned was not
+  capped. No wait is longer than `interval_max` now (upstream a16dd843)
+- On the filesystem transport an exchange name went into the path of its control
+  file unchecked, so a name such as `../escaped` wrote outside `control_folder`.
+  An exchange name may now only use ASCII letters, digits, `.`, `-` and `_`; any
+  other name raises `ChannelError`, and a file in `control_folder` that no
+  exchange can own is skipped (upstream b43c9c8c)
+- On the memory and filesystem transports a topic binding read regex
+  metacharacters in its pattern as regex, so `a|b` matched the routing key `b`
+  and `a+b` matched `ab`. They match literally now, as on Valkey and Redis
+- On Valkey and Redis a worker whose node became a replica, after a failover
+  that kept the old primary running, exited: the node answered every write with
+  `READONLY` and ended a blocked read with `UNBLOCKED`, and both were channel
+  errors, which the worker treats as fatal unless `broker_channel_error_retry`
+  is set. Both are connection errors now, so the worker reconnects. Other error
+  replies stay channel errors (upstream 93957999)
+- The Valkey and Redis transports raised `AttributeError` on every import for
+  the rest of the process when the first import of `redis` or `valkey` had been
+  interrupted: the package was imported again without its `exceptions` and
+  `credentials` attributes. The transport now imports from the submodules
+  (upstream 9799a6d6)
+- On Valkey and Redis a message the worker had claimed but not handed out yet
+  went back to its queue at priority 0 and at the tail when its consumer was
+  cancelled, the channel closed or the delivery was cancelled, so a priority 9
+  task waited behind everything else. It now goes back at the priority and place
+  it was claimed from
+- On AMQP several coroutines that needed the first channel at the same time each
+  opened a connection, and all but one were left open and unused. They share one
+  connection now
+- `import kombu` turned the GIL back on for the whole process on a free-threaded
+  3.14t build when brotli was installed, with a `RuntimeWarning`, because the
+  compression registry imported brotli at once. Brotli is now imported the first
+  time something compresses or decompresses with it
 
 #### Events
 

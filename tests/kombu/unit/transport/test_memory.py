@@ -70,6 +70,20 @@ class test_publish_and_get:
         assert (await channel.get("hash")).body == b"one"
         assert (await channel.get("hash")).body == b"two"
 
+    async def test_a_regex_metacharacter_in_a_topic_pattern_is_literal(self):
+        channel = await make_channel()
+        await channel.declare_exchange(Exchange("meta", type="topic"))
+        await channel.queue_bind("alternation", "meta", "a|b")
+        await channel.queue_bind("repetition", "meta", "a+b")
+        await channel.queue_bind("group", "meta", "a(b")
+
+        for key in ("b", "aab", "a(b"):
+            await channel.publish(envelope(key), "meta", key)
+
+        assert await channel.get("alternation") is None
+        assert await channel.get("repetition") is None
+        assert (await channel.get("group")).body == b"a(b"
+
     async def test_unbind_stops_delivery(self):
         channel = await make_channel()
         await channel.declare_exchange(Exchange("fan.ex", type="fanout"))

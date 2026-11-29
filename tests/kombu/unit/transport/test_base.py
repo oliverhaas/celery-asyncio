@@ -3,7 +3,9 @@
 import base64
 import logging
 
-from kombu.transport.base import Envelope, decode_envelope
+import pytest
+
+from kombu.transport.base import Envelope, decode_envelope, topic_match
 from kombu.utils.json import dumps as json_dumps
 
 
@@ -79,3 +81,46 @@ class test_decode_envelope:
         data = json_dumps({"content-type": "application/json"}).encode()
 
         assert decode_envelope(data, "q").body == data
+
+
+class test_topic_match:
+    def test_exact(self):
+        assert topic_match("user.created", "user.created") is True
+
+    def test_star(self):
+        assert topic_match("user.created", "user.*") is True
+        assert topic_match("user.profile.updated", "user.*") is False
+
+    def test_hash(self):
+        assert topic_match("user.profile.updated", "user.#") is True
+        assert topic_match("user.created", "user.#") is True
+
+    def test_no_match(self):
+        assert topic_match("user.created", "order.*") is False
+
+    def test_hash_alone_matches_every_key(self):
+        assert topic_match("user.created", "#") is True
+        assert topic_match("", "#") is True
+
+    def test_leading_hash_matches_zero_or_more_words(self):
+        assert topic_match("created", "#.created") is True
+        assert topic_match("user.created", "#.created") is True
+        assert topic_match("a.b.created", "#.created") is True
+        assert topic_match("a.b.deleted", "#.created") is False
+
+    def test_hash_between_words_matches_zero_or_more_words(self):
+        assert topic_match("user.created", "user.#.created") is True
+        assert topic_match("user.profile.created", "user.#.created") is True
+        assert topic_match("user.profile.created.late", "user.#.created") is False
+
+    @pytest.mark.parametrize("key", ["a(b", "a+b", "a[b", "a|b", "a$b", "a.b?"])
+    def test_a_metacharacter_in_the_pattern_is_literal(self, key):
+        assert topic_match(key, key) is True
+
+    def test_a_metacharacter_does_not_widen_the_pattern(self):
+        assert topic_match("aab", "a+b") is False
+        assert topic_match("ab", "a?b") is False
+
+    def test_a_metacharacter_in_the_routing_key_still_matches_a_wildcard(self):
+        assert topic_match("user.a(b", "user.*") is True
+        assert topic_match("user.a(b.c", "user.#") is True

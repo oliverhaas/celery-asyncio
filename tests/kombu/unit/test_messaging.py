@@ -537,6 +537,56 @@ class test_Producer_retry:
         assert reported == [("attempt 0", 1.0), ("attempt 1", 3.0), ("attempt 2", 4.0)]
         assert sleeps == [1.0, 3.0, 4.0]
 
+    async def test_a_redial_that_fails_is_retried_too(self):
+        conn, attempts = await self._flaky_connection([ConnectionError("broker went away")])
+        connect = conn.connect
+        redials = []
+
+        async def flaky_connect():
+            redials.append(1)
+            if len(redials) <= 2:
+                raise ConnectionError("still down")
+            return await connect()
+
+        conn.connect = flaky_connect
+        producer = conn.Producer(auto_declare=False)
+        await producer.publish(
+            {"a": 1},
+            routing_key="retry_q",
+            retry=True,
+            retry_policy={"max_retries": 5, "interval_start": 0, "interval_step": 0},
+        )
+
+        assert len(redials) == 3
+        assert len(attempts) == 2
+        channel = await conn.default_channel()
+        message = await channel.get("retry_q", no_ack=True)
+        assert message.decode() == {"a": 1}
+        await conn.close()
+
+    async def test_the_retry_policy_covers_the_first_connect(self):
+        conn = Connection("memory://")
+        connect = conn.connect
+        dials = []
+
+        async def flaky_connect():
+            dials.append(1)
+            if len(dials) <= 2:
+                raise ConnectionError("broker down")
+            return await connect()
+
+        conn.connect = flaky_connect
+        async with conn.Producer(exchange=Exchange("ex", type="direct")) as producer:
+            await producer.publish(
+                {"a": 1},
+                routing_key="retry_q",
+                retry=True,
+                retry_policy={"max_retries": 3, "interval_start": 0, "interval_step": 0},
+            )
+
+        assert len(dials) == 3
+        await conn.close()
+
     async def test_without_retry_the_first_failure_reaches_the_caller(self):
         conn, attempts = await self._flaky_connection([ConnectionError("broker went away")])
         async with conn:

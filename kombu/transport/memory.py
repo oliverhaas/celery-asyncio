@@ -22,7 +22,6 @@ Connection String
 """
 
 import asyncio
-import re
 import threading
 import uuid
 from collections import defaultdict, deque
@@ -34,7 +33,7 @@ from kombu.message import Message
 
 from .base import Channel as BaseChannel
 from .base import Transport as BaseTransport
-from .base import decode_envelope
+from .base import decode_envelope, topic_match
 
 if TYPE_CHECKING:
     from asyncio import AbstractEventLoop, Future
@@ -298,23 +297,8 @@ class Channel(BaseChannel):
     ) -> None:
         """Publish to topic exchange with pattern matching."""
         for queue, pattern in self._bindings.get(exchange, ()):
-            if self._topic_match(routing_key, pattern):
+            if topic_match(routing_key, pattern):
                 self._put(queue, message)
-
-    def _topic_match(self, routing_key: str, pattern: str) -> bool:
-        """Match routing key against topic pattern.
-
-        Supports:
-        - * matches exactly one word
-        - # matches zero or more words (including zero)
-        """
-        regex_pattern = pattern.replace(".", r"\.")
-        regex_pattern = regex_pattern.replace("*", r"[^.]+")
-        regex_pattern = regex_pattern.replace(r"\.#", r"(\..*)?")  # dot-hash: zero or more words
-        regex_pattern = regex_pattern.replace(r"#\.", r"(.*\.)?")  # hash-dot: zero or more words
-        regex_pattern = regex_pattern.replace("#", r".*")  # standalone hash
-        regex_pattern = f"^{regex_pattern}$"
-        return bool(re.match(regex_pattern, routing_key))
 
     async def get(
         self,

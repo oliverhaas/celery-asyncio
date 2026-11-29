@@ -204,6 +204,21 @@ async def test_collect_consumes_on_the_channel_it_was_given():
     assert consumed == [mailbox.reply_queue.name]
 
 
+async def test_collect_counts_only_replies_to_its_own_ticket_toward_the_limit():
+    async with Connection("memory://") as conn:
+        channel = await conn.channel()
+        mailbox = Mailbox("testns")(conn)
+        await mailbox.reply_queue.declare(channel)
+        exchange = mailbox.reply_exchange.name
+        await mailbox._publish_reply({"old": "reply"}, exchange, mailbox.oid, "old-ticket", channel=channel)
+        await mailbox._publish_reply({"current": "reply"}, exchange, mailbox.oid, "ticket", channel=channel)
+
+        responses = await mailbox._collect("ticket", limit=1, timeout=1, channel=channel)
+
+    assert responses == [{"current": "reply"}]
+    assert list(mailbox.unclaimed["old-ticket"]) == [{"old": "reply"}]
+
+
 async def test_a_reply_arrives_on_a_caller_supplied_channel():
     # Collecting through the connection drained its default channel, where
     # no reply arrives.

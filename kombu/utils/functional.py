@@ -303,7 +303,10 @@ def retry_over_time(
     """
     kwargs = {} if not kwargs else kwargs
     args = [] if not args else args
-    interval_range = fxrange(interval_start, interval_max + interval_start, interval_step, repeatlast=True)
+    interval_range = (
+        min(value, float(interval_max))
+        for value in fxrange(interval_start, interval_max + interval_start, interval_step, repeatlast=True)
+    )
     end = time() + timeout if timeout else None
     retries = 0
     while True:
@@ -317,6 +320,8 @@ def retry_over_time(
             if callback:
                 callback()
             tts = float(errback(exc, interval_range, retries) if errback else next(interval_range))
+            # An errback may return more than the range offers; the ceiling holds for it too.
+            tts = min(tts, float(interval_max))
             if tts:
                 for _ in range(int(tts)):
                     if callback:
