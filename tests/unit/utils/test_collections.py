@@ -387,6 +387,57 @@ class test_LimitedSet:
         [s.add("foo") for i in range(1000)]
         assert len(s._heap) < 1150
 
+    def test_add_orders_items_within_the_clock_resolution(self):
+        s = LimitedSet(maxlen=10)
+        s.add("b", now=1.0)
+        s.add(1, now=1.0)
+        s.add("a", now=1.0)
+        assert list(s) == ["b", 1, "a"]
+        assert s.pop() == "b"
+
+    def test_add_at_time_zero(self):
+        s = LimitedSet(maxlen=10, expires=1)
+        s.add("foo", now=0)
+        assert s.as_dict()["foo"] == 0
+        assert pickle.loads(pickle.dumps(s)) == s
+        s.purge(now=2)
+        assert "foo" not in s
+
+    def test_add_after_update_from_limited_set(self):
+        other = LimitedSet()
+        other.add("x", now=5.0)
+        s = LimitedSet()
+        s.update(other)
+        s.add(1, now=5.0)
+        assert list(s) == ["x", 1]
+        assert s.pop() == "x"
+        assert s.pop() == 1
+
+    def test_update_from_limited_set_into_non_empty_set(self):
+        other = LimitedSet()
+        other.add("x", now=5.0)
+        s = LimitedSet()
+        s.add(1, now=5.0)
+        s.update(other)
+        assert list(s) == [1, "x"]
+
+    def test_init_from_limited_set(self):
+        other = LimitedSet()
+        other.add("x", now=5.0)
+        s = LimitedSet(data=other)
+        s.add(1, now=5.0)
+        assert list(s) == ["x", 1]
+
+    def test_update_from_limited_set_keeps_its_order(self):
+        other = LimitedSet()
+        for item in ("c", "b", "a"):
+            other.add(item, now=1.0)
+        s = LimitedSet(maxlen=2)
+        s.update(other)
+        assert list(s) == ["b", "a"]
+        assert len(s._heap) == len(s)
+        assert other.as_dict() == {"c": 1.0, "b": 1.0, "a": 1.0}
+
 
 class test_AttributeDict:
     def test_getattr__setattr(self):

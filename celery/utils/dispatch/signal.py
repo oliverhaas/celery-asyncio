@@ -29,8 +29,8 @@ def _make_id(target):  # pragma: no cover
         return target
     if hasattr(target, "__func__"):
         # bound methods of two instances share a function, so the instance
-        # has to be part of the key or the second connect() is dropped.
-        return (id(target.__self__), id(target.__func__))
+        # has to be part of the key or the second connect() is dropped (a staticmethod has none).
+        return (id(getattr(target, "__self__", None)), id(target.__func__))
     return id(target)
 
 
@@ -327,7 +327,8 @@ class Signal:  # pragma: no cover
                 if isinstance(r[1], weakref.ReferenceType) and r[1]() is None:
                     continue
                 new_receivers.append(r)
-            self.receivers = new_receivers
+            # In place: the tracer and the publisher keep a reference to this list to skip sends.
+            self.receivers[:] = new_receivers
 
     def _live_receivers(self, sender):
         """Filter sequence of receivers to get resolved, live receivers.

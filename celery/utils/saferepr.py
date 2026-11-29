@@ -151,6 +151,13 @@ def _saferepr(o, maxlen=None, maxlevels=3, seen=None):
     closers: list[_literal] = []
     for token, _ in reprstream(stack, seen=seen, maxlevels=maxlevels, closers=closers):
         if maxlen is not None and maxlen <= 0:
+            if isinstance(token, _literal) and token.direction < 0:
+                # The truncated value was the last in its container: nothing was left out, so close it.
+                yield token.value
+                continue
+            if isinstance(token, _literal) and token.direction > 0:
+                # A container opened past the limit isn't shown, so neither is its closer.
+                closers.pop()
             yield ", ..."
             # maxlen exceeded: close the containers still open, innermost
             # first. Walking the rest of the stream to find those tokens made
@@ -254,7 +261,8 @@ def reprstream(
                     continue
 
                 if maxlevels and level >= maxlevels:
-                    yield f"{lit_start.value}...{lit_end.value}", it
+                    # A literal, so that maxlen can't cut it and leave an unbalanced bracket.
+                    yield _literal(f"{lit_start.value}...{lit_end.value}", False, 0), it
                     continue
 
                 objid = id(orig)

@@ -156,8 +156,11 @@ def remove_repeating_from_task(task_name: str, s: str) -> str:
     """
     # This is used by e.g. repr(chain), to remove repeating module names.
     #  - extract the module part of the task name
-    module = str(task_name).rpartition(".")[0] + "."
-    return remove_repeating(module, s)
+    module = str(task_name).rpartition(".")[0]
+    if not module:
+        # Task name has no module part, there is nothing to shorten.
+        return s
+    return remove_repeating(module + ".", s)
 
 
 def remove_repeating(substr: str, s: str) -> str:
@@ -178,16 +181,20 @@ def remove_repeating(substr: str, s: str) -> str:
     """
     # find the first occurrence of substr in the string.
     index = s.find(substr)
-    if index >= 0:
-        return "".join(
-            [
-                # leave the first occurrence of substr untouched.
-                s[: index + len(substr)],
-                # strip seen substr from the rest of the string.
-                s[index + len(substr) :].replace(substr, ""),
-            ]
-        )
-    return s
+    if index < 0:
+        return s
+    # leave the first occurrence of substr untouched.
+    head, rest = s[: index + len(substr)], s[index + len(substr) :]
+    if substr not in rest:
+        return s
+    # strip seen substr only where it starts a name: ``app.`` stays in ``webapp.`` and ``my-app.``.
+    parts = rest.split(substr)
+    out = [parts[0]]
+    for i, part in enumerate(parts[1:]):
+        # the character before this occurrence in ``rest``, none when ``rest`` starts with it.
+        before = parts[i][-1:] or (substr[-1:] if i else "")
+        out.append(substr + part if before.isalnum() or before in ("_", ".", "-") else part)
+    return head + "".join(out)
 
 
 StringIO = io.StringIO

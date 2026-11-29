@@ -1,6 +1,6 @@
 import pytest
 
-from celery.utils.text import abbr, abbrtask, ensure_newlines, indent, pretty, truncate
+from celery.utils.text import abbr, abbrtask, ensure_newlines, indent, pretty, remove_repeating_from_task, truncate
 
 RANDTEXT = """\
 The quick brown
@@ -85,3 +85,17 @@ def test_abbrtask(s, maxsize, expected):
 
 def test_pretty():
     assert pretty(("a", "b", "c"))
+
+
+@pytest.mark.parametrize(
+    ("task_name", "s", "expected"),
+    [
+        ("tasks.add", "tasks.add(2, 2), tasks.mul(3), tasks.div(4)", "tasks.add(2, 2), mul(3), div(4)"),
+        ("x.tasks.add", "x.tasks.add(2, 2) | x.tasks.add(4) | x.tasks.mul(8)", "x.tasks.add(2, 2) | add(4) | mul(8)"),
+        ("app.tasks.add", "app.tasks.add(2, 2) | webapp.tasks.mul(3)", "app.tasks.add(2, 2) | webapp.tasks.mul(3)"),
+        ("app.tasks.add", "app.tasks.add(2, 2) | my-app.tasks.mul(3)", "app.tasks.add(2, 2) | my-app.tasks.mul(3)"),
+        ("add", "add(1.5) | proj.tasks.mul(2.5)", "add(1.5) | proj.tasks.mul(2.5)"),
+    ],
+)
+def test_remove_repeating_from_task(task_name, s, expected):
+    assert remove_repeating_from_task(task_name, s) == expected

@@ -1,3 +1,4 @@
+import gc
 from unittest.mock import ANY, AsyncMock, Mock, PropertyMock, patch
 from uuid import uuid4
 
@@ -185,6 +186,33 @@ class test_trace(TraceCase):
         finally:
             signals.task_success.disconnect(on_success)
         assert received == [ret.runtime]
+
+    @pytest.mark.parametrize(
+        "signal",
+        [signals.task_prerun, signals.task_postrun, signals.task_success],
+        ids=lambda signal: signal.name,
+    )
+    def test_trace_sends_after_receivers_disconnect_and_connect(self, signal):
+        received_senders = []
+
+        def temporary_receiver(**kwargs):
+            pass
+
+        def receiver(sender, **kwargs):
+            received_senders.append(sender)
+
+        signal.connect(temporary_receiver)
+        try:
+            tracer = build_tracer(self.add.name, self.add, app=self.app)
+            signal.disconnect(temporary_receiver)
+            del temporary_receiver
+            gc.collect()
+            signal.connect(receiver)
+            tracer("id-1", (2, 2), {})
+        finally:
+            signal.disconnect(receiver)
+
+        assert received_senders == [self.add]
 
     def test_when_chord_part(self):
         @self.app.task(shared=False)

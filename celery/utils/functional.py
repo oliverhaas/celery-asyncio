@@ -117,12 +117,11 @@ def firstmethod(method, on_call=None):
         for obj in it:
             try:
                 meth = getattr(maybe_evaluate(obj), method)
-                reply = on_call(meth, *args, **kwargs) if on_call else meth(*args, **kwargs)
             except AttributeError:
-                pass
-            else:
-                if reply is not None:
-                    return reply
+                continue
+            reply = on_call(meth, *args, **kwargs) if on_call else meth(*args, **kwargs)
+            if reply is not None:
+                return reply
 
     return _matcher
 
@@ -216,9 +215,27 @@ class _regen(UserList, list):  # type: ignore[misc]
         self.__it = iter(it)
         self.__consumed = []
         self.__done = False
+        self.__error = None
+        self.__error_tb = None
 
     def __reduce__(self):
         return list, (self.data,)
+
+    def __pull(self, it):
+        # Remember a source error so replays re-raise it instead of passing off the cached prefix as complete.
+        try:
+            return next(it)
+        except StopIteration:
+            self.__done = True
+            raise
+        except Exception as exc:
+            self.__error, self.__error_tb = exc, exc.__traceback__
+            raise
+
+    def __raise_if_errored(self):
+        if self.__error is not None:
+            # Restore the recorded traceback so each replay doesn't add frames to it.
+            raise self.__error.with_traceback(self.__error_tb)
 
     def map(self, func):
         self.__consumed = [func(el) for el in self.__consumed]
@@ -229,21 +246,20 @@ class _regen(UserList, list):  # type: ignore[misc]
 
     def __lookahead_consume(self, limit=None):
         if not self.__done and (limit is None or limit > 0):
+            self.__raise_if_errored()
             it = self.__it
             try:
-                now = next(it)
+                now = self.__pull(it)
             except StopIteration:
-                self.__done = True
                 return
             self.__consumed.append(now)
             # Maintain a single look-ahead to ensure we set `__done` when the
             # underlying iterator gets exhausted
             while not self.__done:
                 try:
-                    next_ = next(it)
+                    next_ = self.__pull(it)
                     self.__consumed.append(next_)
                 except StopIteration:
-                    self.__done = True
                     break
                 finally:
                     yield now
@@ -255,8 +271,36 @@ class _regen(UserList, list):  # type: ignore[misc]
                         break
 
     def __iter__(self):
-        yield from self.__consumed
-        yield from self.__lookahead_consume()
+        # Own position in `__consumed`: `len()`, indexing or a nested loop may exhaust the source mid-loop.
+        it = None
+        index = 0
+        # Look ahead only once this loop pulls from the source, so a replay stays lazy (chord headers need it).
+        pulling = False
+        while True:
+            if index >= len(self.__consumed):
+                if self.__done:
+                    return
+                self.__raise_if_errored()
+                if it is None:
+                    # Bind late: map() may replace the source while we replay cached items.
+                    it = self.__it
+                try:
+                    self.__consumed.append(self.__pull(it))
+                except StopIteration:
+                    return
+                pulling = True
+            if not pulling or self.__done or index + 1 < len(self.__consumed):
+                yield self.__consumed[index]
+            else:
+                # Maintain a single look-ahead to ensure we set `__done` when
+                # the underlying iterator gets exhausted
+                try:
+                    self.__consumed.append(self.__pull(it))
+                except StopIteration:
+                    pass
+                finally:
+                    yield self.__consumed[index]
+            index += 1
 
     def __getitem__(self, index):
         if isinstance(index, slice):
@@ -288,7 +332,12 @@ class _regen(UserList, list):  # type: ignore[misc]
     @property
     def data(self):
         if not self.__done:
-            self.__consumed.extend(self.__it)
+            self.__raise_if_errored()
+            try:
+                self.__consumed.extend(self.__it)
+            except Exception as exc:
+                self.__error, self.__error_tb = exc, exc.__traceback__
+                raise
             self.__done = True
         return self.__consumed
 

@@ -6,7 +6,7 @@ import time
 from collections import OrderedDict as _OrderedDict
 from collections.abc import Callable, Mapping, MutableMapping, MutableSet
 from heapq import heapify, heappop, heappush
-from itertools import chain
+from itertools import chain, count
 from typing import Any
 
 from .functional import first, uniq
@@ -436,8 +436,10 @@ class LimitedSet:
         self.maxlen = 0 if maxlen is None else maxlen
         self.minlen = 0 if minlen is None else minlen
         self.expires = 0 if expires is None else expires
-        self._data = {}
+        self._data = {}  # item -> (inserted, sequence number, item)
         self._heap = []
+        # Orders the items inserted within the clock resolution and keeps the heap from comparing the items.
+        self._seq = count()
 
         if data:
             # import items from data
@@ -464,10 +466,11 @@ class LimitedSet:
 
     def add(self, item, now=None):
         """Add a new item, or reset the expiry time of an existing item."""
-        now = now or time.monotonic()
+        # A float, whatever is given: update(dict), which unpickling goes through, takes nothing else.
+        now = time.monotonic() if now is None else float(now)
         if item in self._data:
             self.discard(item)
-        entry = (now, item)
+        entry = (now, next(self._seq), item)
         self._data[item] = entry
         heappush(self._heap, entry)
         if self.maxlen and len(self._data) >= self.maxlen:
@@ -478,7 +481,9 @@ class LimitedSet:
         if not other:
             return
         if isinstance(other, LimitedSet):
-            self._data.update(other._data)
+            # Renumber in the other set's order: its sequence numbers can tie with ours and make the heap compare items.
+            for inserted, _other_seq, item in sorted(other._data.values(), key=lambda entry: entry[:2]):
+                self._data[item] = (inserted, next(self._seq), item)
             self._refresh_heap()
             self.purge()
         elif isinstance(other, dict):
@@ -510,7 +515,7 @@ class LimitedSet:
             now (float): Time of purging -- by default right now.
                 This can be useful for unit testing.
         """
-        now = now or time.monotonic()
+        now = time.monotonic() if now is None else now
         now = now() if isinstance(now, Callable) else now
         if self.maxlen:
             while len(self._data) > self.maxlen:
@@ -518,12 +523,12 @@ class LimitedSet:
         # time based expiring:
         if self.expires:
             while len(self._data) > self.minlen >= 0:
-                # Discard and re-add leave stale (timestamp, item) entries behind.
-                while self._heap and self._data.get(self._heap[0][1]) != self._heap[0]:
+                # Discard and re-add leave stale (timestamp, seq, item) entries behind.
+                while self._heap and self._data.get(self._heap[0][2]) != self._heap[0]:
                     heappop(self._heap)
                 if not self._heap:
                     break
-                inserted_time, _ = self._heap[0]
+                inserted_time = self._heap[0][0]
                 if inserted_time + self.expires > now:
                     break  # oldest item hasn't expired yet
                 self.pop()
@@ -532,7 +537,7 @@ class LimitedSet:
         """Remove and return the oldest item, or :const:`None` when empty."""
         while self._heap:
             entry = heappop(self._heap)
-            item = entry[1]
+            item = entry[2]
             if self._data.get(item) != entry:
                 continue  # stale entry, the item was discarded or re-added
             del self._data[item]
@@ -552,11 +557,11 @@ class LimitedSet:
             >>> r == s
             True
         """
-        return {key: inserted for inserted, key in self._data.values()}
+        return {key: inserted for inserted, _, key in self._data.values()}
 
     def __eq__(self, other):
         if isinstance(other, LimitedSet):
-            return self._data == other._data
+            return self.as_dict() == other.as_dict()
         return NotImplemented
 
     def __repr__(self):
@@ -567,7 +572,7 @@ class LimitedSet:
         )
 
     def __iter__(self):
-        return (i for _, i in sorted(self._data.values()))
+        return (i for _, _, i in sorted(self._data.values()))
 
     def __len__(self):
         return len(self._data)

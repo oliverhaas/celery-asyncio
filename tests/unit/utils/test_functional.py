@@ -1,5 +1,6 @@
 import collections
 import functools
+import traceback
 
 import pytest
 from kombu.utils.functional import lazy
@@ -57,6 +58,14 @@ class test_firstmethod:
 
         assert firstmethod("m")([A(), A(), A(), A("four"), A("five")]) == "four"
         assert firstmethod("m")([A(), A(), A(), lazy(lambda: A("four")), A("five")]) == "four"
+
+    def test_propagates_method_attribute_error(self):
+        class A:
+            def m(self):
+                return self.missing_attribute
+
+        with pytest.raises(AttributeError, match="missing_attribute"):
+            firstmethod("m")([A()])
 
 
 def test_first():
@@ -217,9 +226,47 @@ class test_regen:
         iter_g = iter(g)
         for e in original_list:
             assert next(iter_g) == e
-        with pytest.raises(StopIteration):
+        with pytest.raises(AssertionError, match="Iterator errored"):
             next(iter_g)
-        assert g._regen__done is True
+        assert g._regen__done is False
+
+    def test_replayed_error_traceback_does_not_grow(self):
+        def gen():
+            yield 1
+            raise ValueError("boom")
+
+        g = regen(gen())
+        lengths = []
+        for _ in range(3):
+            with pytest.raises(ValueError, match="boom") as exc_info:
+                list(g)
+            lengths.append(len(traceback.extract_tb(exc_info.value.__traceback__)))
+
+        assert lengths[1] == lengths[2]
+
+    def test_getitem_after_mid_iteration_error(self):
+        def gen():
+            yield from [1, 2, 3]
+            raise AssertionError("Iterator errored")
+
+        g = regen(gen())
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g[5]
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g[5]
+        assert g._regen__consumed == [1, 2, 3]
+
+    def test_data_after_mid_iteration_error(self):
+        def gen():
+            yield from [1, 2, 3]
+            raise AssertionError("Iterator errored")
+
+        g = regen(gen())
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g.data
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g.data
+        assert g._regen__consumed == [1, 2, 3]
 
     def test_length_hint_passthrough(self, g):
         assert g.__length_hint__() == 10
@@ -245,6 +292,41 @@ class test_regen:
             assert g._regen__done is (i == len_g - 1)
         # Just for sanity, check against a specific `bool` here
         assert g._regen__done is True
+
+    def test_iter_does_not_look_ahead_over_concretised_items(self):
+        pulled = []
+
+        def build_generator():
+            for i in range(5):
+                pulled.append(i)
+                yield i
+
+        g = regen(build_generator())
+        assert g[0] == 0
+        assert pulled == [0, 1]
+        it = iter(g)
+        assert next(it) == 0
+        assert next(it) == 1
+        assert pulled == [0, 1]
+        assert next(it) == 2
+        assert pulled == [0, 1, 2, 3]
+
+    def test_iter_survives_len_during_iteration(self, g):
+        assert [(x, len(g)) for x in g] == [(i, 10) for i in range(10)]
+
+    def test_iter_survives_getitem_during_iteration(self, g):
+        assert [(x, g[-1]) for x in g] == [(i, 9) for i in range(10)]
+
+    def test_nested_iter(self, g):
+        assert [(a, b) for a in g for b in g] == [(a, b) for a in range(10) for b in range(10)]
+
+    def test_map_during_cached_iteration(self):
+        g = regen(i for i in range(4))
+        if g:
+            for value in g:
+                if value == 0:
+                    g.map(lambda x: x + 10)
+        assert list(g) == [10, 11, 12, 13]
 
     def test_lookahead_consume(self, subtests):
         """

@@ -153,6 +153,65 @@ class test_saferepr:
         assert saferepr(counting(range(100_000)), 20) == "[0, 1, 2, 3, 4, 5, 6..., ...]"
         assert pulled < 20
 
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (["v" * 100], "['V...']"),
+            (("v" * 100,), "('V...',)"),
+            ({"v" * 100}, "{'V...'}"),
+            ({"k": "v" * 100}, "{'k': 'V...'}"),
+            ({"a": ["v" * 100]}, "{'a': ['V...']}"),
+            (["v" * 100, 1, 2], "['V...', ...]"),
+            ([["v" * 100], 1, 2], "[['V...'], ...]"),
+            ({"a": ["v" * 100], "b": 2}, "{'a': ['V...'], ...}"),
+        ],
+    )
+    def test_maxlen_keeps_closing_parens(self, value, expected):
+        result = saferepr(value, maxlen=30)
+        assert result == expected.replace("V", "v" * result.count("v"))
+        assert result.count("v") < 100
+
+    @pytest.mark.parametrize(
+        ("value", "maxlen", "expected"),
+        [
+            ([1, [2]], 4, "[1, , ...]"),
+            ([[1, 2]], 1, "[, ...]"),
+            ([({"a": 1},)], 1, "[, ...]"),
+            ({"k": [1]}, 6, "{'k': , ...}"),
+            ([[[(5,)]]], 4, "[[[(...,)]]]"),
+            ([[[[5], 6]]], 4, "[[[[...], ...]]]"),
+        ],
+    )
+    def test_maxlen_skips_parens_of_omitted_container(self, value, maxlen, expected):
+        assert saferepr(value, maxlen=maxlen) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [],
+            {},
+            [[]],
+            [()],
+            [{}],
+            [1, [2]],
+            [[1, 2], [3, [4, (5,)]]],
+            {"a": [1, {"b": (2, 3)}], "c": {4}},
+            ([1, 2], {"k": ["v", ("w",)]}, [[[]]]),
+            [1, {"a": ()}, [[2], 3], "text"],
+        ],
+    )
+    def test_maxlen_parens_are_balanced(self, value):
+        closing = {")": "(", "]": "[", "}": "{"}
+        for maxlen in range(1, len(repr(value)) + 2):
+            result = saferepr(value, maxlen=maxlen)
+            opened = []
+            for char in result:
+                if char in closing.values():
+                    opened.append(char)
+                elif char in closing:
+                    assert opened and opened.pop() == closing[char], (maxlen, result)
+            assert not opened, (maxlen, result)
+
     def test_maxlevels(self):
         saferepr(D_ALL, maxlevels=1)
 

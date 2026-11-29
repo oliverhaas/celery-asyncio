@@ -297,6 +297,13 @@ commit it came from.
   them, and an empty chain in a group or a chord header raised `IndexError`.
   The arguments now reach the first task, and a group leaves an empty chain out
   (upstream ff6e7b972)
+- The repr of a chain or a group shortened the names of tasks from other
+  modules and changed argument values. With `app.tasks.add` first,
+  `webapp.tasks.mul` showed as `webmul` and `my-app.tasks.b` as `my-b`, and
+  with a first task name that has no module, such as `add`, every later dot
+  was removed, so `proj.tasks.mul(2.5)` showed as `projtasksmul(25)`. Only a
+  whole module prefix at the start of a name is removed now, and nothing when
+  the first task name has no module (upstream 0120a9ec1)
 
 #### App and configuration
 
@@ -376,6 +383,10 @@ commit it came from.
   `add_defaults`, `add_periodic_task`, `config_from_cmdline` and pickling the
   app raised `AttributeError`. The settings are now only replaced once the new
   source has loaded (upstream 1a3ea2eb8)
+- A `task_annotations` object whose `annotate()` method raised an
+  `AttributeError` of its own was skipped without a word, so its annotations
+  never applied. The error now propagates; only an object without the method
+  is skipped (upstream 9258b0bb0)
 
 #### Tasks
 
@@ -402,6 +413,14 @@ commit it came from.
   channel declared binds it again and delivers. On Redis a send is back to a
   single round trip, and `delay()` and `adelay()` take about a quarter and a
   third less time
+- The `task_prerun`, `task_postrun`, `task_success`, `before_task_publish` and
+  `after_task_publish` signals could stop reaching their receivers for good.
+  The worker's tracer and the task publisher hold on to the signal's list of
+  receivers and skip the send while it is empty, and the signal replaced that
+  list with a new one whenever it removed a garbage-collected weak receiver.
+  After a receiver was disconnected and a weak one collected, receivers
+  connected later went into the new list and the signal was never sent. The
+  list is now cleaned up in place (upstream 36596d094)
 
 #### Results
 
@@ -517,6 +536,32 @@ commit it came from.
   builds, and a task sent with a million-item list spent 95 ms printing the
   first 1024 characters of it. The brackets still open are now tracked as they
   open, and the output is the same
+- Looping over a generator group's `tasks`, or any `regen`, stopped after the
+  first items when something in the loop consumed the rest of the generator:
+  `len()`, indexing or a nested loop over the same object. With
+  `g = group(add.s(i, i) for i in range(4))`,
+  `[(t.args, len(g.tasks)) for t in g.tasks]` returned one entry instead of
+  four. Each loop now keeps its own position. When the generator raised
+  partway, a second pass returned the items read so far as if they were all
+  there and marked the `regen` complete; it now replays them and raises the
+  same error again, as do indexing past them and `.data` (upstream 0d8514c69,
+  a49e5092a, 6b3b7cbaf)
+- `saferepr` with `maxlen`, which builds `argsrepr`, `kwargsrepr` and the
+  result reprs in the worker log, dropped the closing bracket when the value it
+  cut was the last one in its container (`['vvv...', ...` for a list of one long
+  string), showed only the closing bracket of a container that began past the
+  limit, and could cut the `[...]` placeholder of a container below
+  `maxlevels` in half. The brackets now always balance (upstream 933183fc3)
+- `LimitedSet` raised `TypeError` when two items that cannot be compared, such
+  as a string and an int, were added with the same timestamp, or when
+  `update()` with another `LimitedSet` copied in an entry with the same
+  timestamp as one already there. Items with the same timestamp now leave the
+  set in the order they were added, and `add(item, now=0)` uses 0 instead of
+  the current time (upstream 263584bab, 37624e97d)
+- Connecting a `staticmethod` object as a signal receiver, as
+  `@signal.connect(weak=False)` or `@signal.connect(retry=True)` placed above
+  `@staticmethod` in a class body does, raised `AttributeError`. The regression
+  came with 6.0.0a6
 
 #### Testing
 
