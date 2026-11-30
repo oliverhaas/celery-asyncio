@@ -177,6 +177,19 @@ def test_cases_shortcuts(request, app, patching, celery_config):
 
 
 @pytest.fixture(autouse=True)
+def clear_active_requests():
+    """Drop the requests a test accepted and never finished.
+
+    The set is process-global and holds them weakly, so a leftover lingers
+    until the next garbage collection and is counted by the next test.
+    """
+    yield
+    from celery.worker import state as worker_state
+
+    worker_state.active_requests.clear()
+
+
+@pytest.fixture(autouse=True)
 def sanity_no_shutdown_flags_set():
     yield
 
