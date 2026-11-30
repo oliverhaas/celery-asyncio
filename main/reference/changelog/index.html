@@ -2251,6 +2251,36 @@ upstream commit it came from.</p>
   raises the new <code>Replaced</code>, a subclass of <code>Ignore</code>, and sends no such event,
   because the replacement keeps the task's id and sends the last one (upstream
   bffee14b2)</li>
+<li>A <code>pydantic=True</code> task can be called with its models, not only with dicts:
+  <code>delay()</code>, <code>apply_async()</code>, their async twins, signatures and eager mode
+  send each model as its <code>model_dump()</code> with the task's <code>pydantic_dump_kwargs</code>.
+  Before, the serializer raised <code>EncodeError</code>. A model is dumped only if
+  validating the dump the way the worker does gives back an equal model, so a
+  <code>SecretStr</code> field, a subclass passed for its base class or a <code>datetime</code>
+  field under <code>pydantic_strict=True</code> still raises <code>EncodeError</code> instead of
+  reaching the task changed. Models inside lists or dicts, in later chain
+  steps or chord bodies, and those sent with <code>send_task()</code> or the pickle
+  serializer go out as they are (upstream f5dbef350)</li>
+<li><code>add_to_chord()</code> and <code>aadd_to_chord()</code> work in a chord that runs eagerly,
+  with <code>task_always_eager</code> or <code>chord.apply()</code>. They raised "Current task is
+  not member of any chord". The added signature runs at once, and its result
+  goes to the body after the header's results. A task added this way, and a
+  header task run again by <code>retry()</code>, can add more. <code>lazy=True</code> raises
+  <code>NotImplementedError</code> there, as the eager chord cannot wait for a later
+  <code>sig.delay()</code> (upstream 22be744ff)</li>
+<li>A liveness probe can check beat with <code>celery inspect ping</code>: with
+  <code>beat_enable_remote_control</code> or <code>celery beat --enable-remote-control</code>, beat
+  answers ping as <code>celerybeat@&lt;hostname&gt;</code>, or the name given with <code>-n</code>. It
+  answers nothing else, and stops answering once its scheduler has not ticked
+  for <code>beat_remote_control_max_tick_age</code> seconds, by default twice the loop
+  interval and at least 60. A beat embedded with <code>-B</code> does not answer (upstream
+  debd39c54)</li>
+<li>With <code>task_reject_on_worker_lost</code>, a task that kept failing with
+  <code>WorkerLostError</code> was requeued without end. <code>task_retry_on_worker_lost</code>, or
+  the task attribute <code>retry_on_worker_lost</code>, sends such a task again the way
+  <code>retry()</code> does, so <code>max_retries</code> and <code>default_retry_delay</code> apply, and the task
+  fails once its retries run out. If the retry cannot be sent,
+  <code>task_reject_on_worker_lost</code> applies as before (upstream c09b6ff37)</li>
 </ul>
 <h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
 <h4 id="worker">Worker<a class="headerlink" href="#worker" title="Permanent link">&para;</a></h4>
@@ -3036,6 +3066,11 @@ upstream commit it came from.</p>
   at once, even with <code>retry=True</code>, because the transport did not count it as a
   connection error. It is retried now, as upstream retries py-amqp's
   <code>MessageNacked</code> (upstream 9378c31ed)</li>
+<li>On Valkey/Redis, a message claimed into a channel's prefetch buffer and not
+  handed out within <code>visibility_timeout</code> could run twice: the visibility
+  heartbeat refreshed only the delivered messages, so the sweep put the
+  buffered one back on the queue while the channel could still deliver it. The
+  heartbeat now refreshes the buffered messages too</li>
 <li>A broadcast control command that waits for a set number of replies, such as
   <code>inspect(destination=[...]).ping()</code>, could return no replies at all: a late
   reply to an earlier command that had timed out used up one of the slots, and

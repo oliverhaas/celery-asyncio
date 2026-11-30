@@ -688,6 +688,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Acknowledgement">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#worker-loss" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Worker loss
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -706,6 +723,17 @@
     <span class="md-ellipsis">
       
         Connection loss
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#beat-remote-control" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Beat remote control
       
     </span>
   </a>
@@ -1398,6 +1426,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Acknowledgement">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#worker-loss" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Worker loss
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1416,6 +1461,17 @@
     <span class="md-ellipsis">
       
         Connection loss
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#beat-remote-control" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Beat remote control
       
     </span>
   </a>
@@ -1703,6 +1759,34 @@ kind of outcome redelivered instead. All three only apply to tasks that are
 acknowledged late; without <code>task_acks_late</code> the message is already gone by the
 time the task runs. The per-task attributes <code>acks_on_failure</code> and
 <code>acks_on_timeout</code> override the app setting.</p>
+<h3 id="worker-loss">Worker loss<a class="headerlink" href="#worker-loss" title="Permanent link">&para;</a></h3>
+<p>A task that raises <code>SystemExit</code> or <code>KeyboardInterrupt</code> fails with
+<code>WorkerLostError</code>, as a task that ends its worker process does upstream.</p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>task_reject_on_worker_lost</code></td>
+<td>None</td>
+<td>With <code>task_acks_late</code>, requeue the message instead of storing the failure</td>
+</tr>
+<tr>
+<td><code>task_retry_on_worker_lost</code></td>
+<td>False</td>
+<td>Send the task again as <code>retry()</code> does, so <code>max_retries</code> and <code>default_retry_delay</code> apply. When the retries run out, the task fails</td>
+</tr>
+</tbody>
+</table>
+<p><code>task_reject_on_worker_lost</code> requeues such a task each time, with no limit. <code>task_retry_on_worker_lost</code> sets a limit. It takes precedence,
+and <code>task_reject_on_worker_lost</code> applies only when the retry cannot be sent.
+The task attributes <code>reject_on_worker_lost</code> and <code>retry_on_worker_lost</code> override
+the settings.</p>
 <h2 id="prefetch">Prefetch<a class="headerlink" href="#prefetch" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -1766,6 +1850,37 @@ the broker redelivers it and the work is done twice. Turning this on cancels
 those tasks instead and lets the redelivery be the only run. It is off by
 default, and leaving it off logs a pending-deprecation warning on every
 reconnect.</p>
+<h2 id="beat-remote-control">Beat remote control<a class="headerlink" href="#beat-remote-control" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>CLI flag</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>beat_enable_remote_control</code></td>
+<td><code>--enable-remote-control</code></td>
+<td>False</td>
+<td>Beat answers <code>celery inspect ping</code> as <code>celerybeat@&lt;hostname&gt;</code>. <code>-n</code> sets another name</td>
+</tr>
+<tr>
+<td><code>beat_remote_control_max_tick_age</code></td>
+<td></td>
+<td>None</td>
+<td>Seconds beat can go without a scheduler pass before it stops answering. None means twice the loop interval, at least 60 seconds. 0 turns the check off</td>
+</tr>
+</tbody>
+</table>
+<p>Beat answers only <code>ping</code>. It does not reply to other commands, so the output of
+<code>celery inspect active</code> and similar commands lists only the workers. A beat
+whose scheduler hangs stops answering, so a liveness probe can run
+<code>celery inspect ping -d celerybeat@&lt;hostname&gt;</code> and use its exit code. A beat
+embedded in a worker (<code>-B</code>) does not answer, because the worker answers for the
+process.</p>
 <h2 id="serialization">Serialization<a class="headerlink" href="#serialization" title="Permanent link">&para;</a></h2>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="s2">"task_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>       <span class="c1"># json, pickle, msgpack, yaml</span>
