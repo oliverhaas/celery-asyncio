@@ -17,10 +17,11 @@ from zoneinfo import ZoneInfo
 import pytest
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import ConnectionError as KombuConnectionError
+from kombu.exceptions import EncodeError
 from kombu.transport.memory import Transport as MemoryTransport
 
 pydantic = pytest.importorskip("pydantic")
-from pydantic import BaseModel, ValidationInfo, model_validator
+from pydantic import BaseModel, SecretStr, ValidationInfo, model_validator
 
 from celery import Celery, Task, _state, current_app, group, shared_task
 from celery import app as _app
@@ -38,6 +39,22 @@ from celery.utils.time import LocalTimezone, localize, timezone, to_utc
 from tests.unit import conftest
 
 THIS_IS_A_KEY = "this is a value"
+
+
+class PydanticArgModel(BaseModel):
+    value: int
+
+
+class PydanticSubModel(PydanticArgModel):
+    extra: int = 0
+
+
+class PydanticSecretModel(BaseModel):
+    secret: SecretStr
+
+
+class PydanticDatetimeModel(BaseModel):
+    value: datetime
 
 
 class ObjectConfig:
@@ -812,6 +829,96 @@ class test_App:
             assert await task.arun({"value": 1}) == {"value": 2}
             assert await task({"value": 2}) == {"value": 3}
             assert check.call_args_list == [call(ArgModel(value=1)), call(ArgModel(value=2))]
+
+    def test_task_with_pydantic_sends_models_passed_by_the_caller_as_dicts(self):
+        with self.Celery() as app:
+
+            @app.task(pydantic=True)
+            def task(arg: PydanticArgModel, kwarg: PydanticDatetimeModel | None = None):
+                pass
+
+            with patch.object(app, "send_task") as send_task:
+                task.delay(
+                    PydanticArgModel(value=1), kwarg=PydanticDatetimeModel(value=datetime(2024, 5, 14, tzinfo=UTC))
+                )
+                task.apply_async((PydanticArgModel(value=2),), {"kwarg": None})
+                task.s(PydanticArgModel(value=3)).delay()
+
+            assert [sent.args[1:3] for sent in send_task.call_args_list] == [
+                (({"value": 1},), {"kwarg": {"value": "2024-05-14T00:00:00Z"}}),
+                (({"value": 2},), {"kwarg": None}),
+                (({"value": 3},), {}),
+            ]
+
+    @pytest.mark.parametrize("bind", [False, True])
+    def test_task_with_pydantic_runs_with_models_passed_by_the_caller(self, bind):
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            if bind:
+
+                @app.task(pydantic=True, bind=True)
+                def task(self, arg: PydanticArgModel, kwarg: PydanticArgModel | None = None):
+                    check(arg, kwarg)
+
+            else:
+
+                @app.task(pydantic=True)
+                def task(arg: PydanticArgModel, kwarg: PydanticArgModel | None = None):
+                    check(arg, kwarg)
+
+            task.delay(PydanticArgModel(value=1), kwarg=PydanticArgModel(value=2)).get()
+
+            check.assert_called_once_with(PydanticArgModel(value=1), PydanticArgModel(value=2))
+
+    async def test_task_with_pydantic_runs_an_async_task_with_models_passed_by_the_caller(self):
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            @app.task(pydantic=True)
+            async def task(arg: PydanticArgModel):
+                check(arg)
+
+            (await task.adelay(PydanticArgModel(value=1))).get()
+
+            check.assert_called_once_with(PydanticArgModel(value=1))
+
+    @pytest.mark.parametrize(
+        ("annotation", "arg", "strict"),
+        [
+            (PydanticSecretModel, PydanticSecretModel(secret="hunter2"), False),
+            (PydanticArgModel, PydanticSubModel(value=1, extra=5), False),
+            (PydanticDatetimeModel, PydanticDatetimeModel(value=datetime(2024, 5, 14, tzinfo=UTC)), True),
+        ],
+        ids=["masked-field", "subclass", "strict-validation"],
+    )
+    def test_task_with_pydantic_leaves_a_model_it_would_not_rebuild_to_the_serializer(self, annotation, arg, strict):
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            @app.task(pydantic=True, pydantic_strict=strict)
+            def task(arg: annotation):  # type: ignore[valid-type]
+                check(arg)
+
+            with pytest.raises(EncodeError):
+                task.delay(arg)
+            check.assert_not_called()
+
+    def test_task_with_pydantic_sends_models_as_they_are_with_pickle(self):
+        with self.Celery() as app:
+
+            @app.task(pydantic=True, serializer="pickle")
+            def task(arg: PydanticArgModel):
+                pass
+
+            arg = PydanticArgModel(value=1)
+            with patch.object(app, "send_task") as send_task:
+                task.delay(arg)
+
+            assert send_task.call_args.args[1][0] is arg
 
     def test_task_with_pydantic_with_pydantic_not_installed(self):
         """Test configuring a task with Pydantic when pydantic is not installed."""

@@ -14,6 +14,7 @@ from celery.worker import state as worker_state
 
 from .conftest import TEST_BACKEND, get_active_redis_channels, get_redis_connection
 from .tasks import (
+    AddParameterModel,
     ClassBasedAutoRetryTask,
     ExpectedException,
     add,
@@ -136,6 +137,18 @@ class test_tasks:
             assert result.status == "SUCCESS"
             assert result.ready() is True
             assert result.successful() is True
+
+    @flaky
+    def test_pydantic_model_arguments(self, manager):
+        """A caller can pass the models a pydantic task takes."""
+        results = [
+            (2, add_pydantic.delay(AddParameterModel(x=1, y=1))),
+            (4, add_pydantic.apply_async(kwargs={"data": AddParameterModel(x=2, y=2)})),
+            (6, add_pydantic.s(AddParameterModel(x=3, y=3)).delay()),
+            (8, add_pydantic_string_annotations.delay(AddParameterModel(x=4, y=4))),
+        ]
+        for expected, result in results:
+            assert result.get(timeout=10) == {"result": expected}
 
     @flaky
     def test_timeout(self, manager):

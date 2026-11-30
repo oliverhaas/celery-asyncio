@@ -435,6 +435,10 @@ class Task:
 
     _exec_options = None
 
+    #: Set for tasks created with ``pydantic=True``: dumps the models passed
+    #: by the caller that the task gets back as equal models.
+    _dump_pydantic_arguments = None
+
     __bound__ = False
 
     from_config = (
@@ -793,6 +797,10 @@ class Task:
             shadow = shadow or self.shadow_name(args, kwargs, options)
 
         options = dict(self._get_exec_options(), **options)
+
+        # Pickle sends models as they are.
+        if self._dump_pydantic_arguments is not None and options.get("serializer") != "pickle":
+            args, kwargs = self._dump_pydantic_arguments(args, kwargs)
 
         options.setdefault("ignore_result", self.ignore_result)
         if self.priority:

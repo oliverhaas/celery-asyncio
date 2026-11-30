@@ -14,6 +14,7 @@ import typing
 import warnings
 import weakref
 from collections import UserDict, defaultdict, deque
+from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from operator import attrgetter
@@ -233,25 +234,35 @@ def pydantic_wrapper(
         # Fall back to raw annotations from inspect if get_type_hints fails
         type_hints = None
 
+    def argument_model(arg_name, arg_value):
+        """Return the model the wrapper validates this argument with, or ``None``."""
+        if type_hints and arg_name in type_hints:
+            arg_annotation = type_hints[arg_name]
+        else:
+            arg_annotation = task_signature.parameters[arg_name].annotation
+
+        optional_arg = _get_optional_arg(arg_annotation)
+        if optional_arg is not None and arg_value is not None:
+            arg_annotation = optional_arg
+
+        if _annotation_issubclass(arg_annotation, BaseModel):
+            return arg_annotation
+        return None
+
+    def validate_argument(arg_model, arg_value):
+        return arg_model.model_validate(
+            arg_value,
+            strict=strict,
+            context={**context, "celery_app": app, "celery_task_name": task_name},
+        )
+
     def validate(task_args, task_kwargs):
         """Convert the arguments type hinted as a BaseModel into one."""
         bound_args = task_signature.bind(*task_args, **task_kwargs)
         for arg_name, arg_value in bound_args.arguments.items():
-            if type_hints and arg_name in type_hints:
-                arg_annotation = type_hints[arg_name]
-            else:
-                arg_annotation = task_signature.parameters[arg_name].annotation
-
-            optional_arg = _get_optional_arg(arg_annotation)
-            if optional_arg is not None and arg_value is not None:
-                arg_annotation = optional_arg
-
-            if _annotation_issubclass(arg_annotation, BaseModel):
-                bound_args.arguments[arg_name] = arg_annotation.model_validate(
-                    arg_value,
-                    strict=strict,
-                    context={**context, "celery_app": app, "celery_task_name": task_name},
-                )
+            arg_model = argument_model(arg_name, arg_value)
+            if arg_model is not None:
+                bound_args.arguments[arg_name] = validate_argument(arg_model, arg_value)
         return bound_args
 
     def dump(returned_value):
@@ -288,6 +299,75 @@ def pydantic_wrapper(
             bound_args = validate(task_args, task_kwargs)
             return dump(task_fun(*bound_args.args, **bound_args.kwargs))
 
+    # The parameters that positional and keyword arguments bind to. The rest go
+    # to *args or **kwargs, which the wrapper doesn't validate.
+    positional_names = [
+        name
+        for name, param in task_signature.parameters.items()
+        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+    ]
+    keyword_names = {
+        name
+        for name, param in task_signature.parameters.items()
+        if param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+    }
+
+    def dump_argument(arg_name, arg_value):
+        # Only a model the wrapper rebuilds as an equal model is dumped. The serializer
+        # gets the others as they are, and usually raises EncodeError, as without pydantic=True.
+        if (
+            arg_name is None
+            or not isinstance(arg_value, BaseModel)
+            # A model with kombu's __json__ hook serializes itself.
+            or hasattr(type(arg_value), "__json__")
+        ):
+            return arg_value
+        arg_model = argument_model(arg_name, arg_value)
+        if arg_model is None:
+            return arg_value
+        try:
+            dumped = arg_value.model_dump(**dump_kwargs)
+            # Equality includes the class, so a subclass passed for its base class stays a model.
+            if validate_argument(arg_model, dumped) == arg_value:
+                return dumped
+        except Exception:
+            # A serializer or validator can need something that only a worker sets up.
+            pass
+        return arg_value
+
+    def dump_arguments(args, kwargs, bound=False):
+        """Dump the models passed by a caller that the wrapper rebuilds as equal models.
+
+        ``args`` and ``kwargs`` come back as they are when no model is dumped.
+        """
+        task_args = () if args is None else args
+        task_kwargs = {} if kwargs is None else kwargs
+        if not isinstance(task_args, (list, tuple)) or not isinstance(task_kwargs, Mapping):
+            # send_task() rejects these, as for other tasks.
+            return args, kwargs
+        if not any(isinstance(value, BaseModel) for value in (*task_args, *task_kwargs.values())):
+            return args, kwargs
+        try:
+            # A bound task gets the task itself as its first argument.
+            task_signature.bind(*([None] if bound else []), *task_args, **task_kwargs)
+        except TypeError:
+            # The wrapper can't bind these arguments either.
+            return args, kwargs
+
+        names = positional_names[1:] if bound else positional_names
+        dumped_args = [
+            dump_argument(names[index] if index < len(names) else None, value) for index, value in enumerate(task_args)
+        ]
+        dumped_kwargs = {
+            key: dump_argument(key if key in keyword_names else None, value) for key, value in task_kwargs.items()
+        }
+        if any(new is not old for new, old in zip(dumped_args, task_args, strict=True)):
+            args = dumped_args if isinstance(task_args, list) else tuple(dumped_args)
+        if any(dumped_kwargs[key] is not value for key, value in task_kwargs.items()):
+            kwargs = dumped_kwargs
+        return args, kwargs
+
+    wrapper.dump_arguments = dump_arguments  # type: ignore[attr-defined]
     return wrapper
 
 
@@ -719,8 +799,10 @@ class Celery:
             # Kept as passed for the duplicate check: `__wrapped__` reads back
             # as a bound method under `bind` and as the pydantic wrapper.
             decorated_fun = fun
+            dump_pydantic_arguments = None
             if pydantic is True:
                 fun = pydantic_wrapper(self, fun, name, pydantic_strict, pydantic_context, pydantic_dump_kwargs)
+                dump_pydantic_arguments = staticmethod(functools.partial(fun.dump_arguments, bound=bind))
 
             run = fun if bind else staticmethod(fun)
             task = type(
@@ -732,6 +814,7 @@ class Celery:
                         "name": name,
                         "run": run,
                         "_decorated": True,
+                        "_dump_pydantic_arguments": dump_pydantic_arguments,
                         "__doc__": fun.__doc__,
                         "__module__": fun.__module__,
                         "__annotations__": _get_annotations(fun),

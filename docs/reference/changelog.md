@@ -64,6 +64,16 @@ upstream commit it came from.
   raises the new `Replaced`, a subclass of `Ignore`, and sends no such event,
   because the replacement keeps the task's id and sends the last one (upstream
   bffee14b2)
+- A `pydantic=True` task can be called with its models, not only with dicts:
+  `delay()`, `apply_async()`, their async twins, signatures and eager mode
+  send each model as its `model_dump()` with the task's `pydantic_dump_kwargs`.
+  Before, the serializer raised `EncodeError`. A model is dumped only if
+  validating the dump the way the worker does gives back an equal model, so a
+  `SecretStr` field, a subclass passed for its base class or a `datetime`
+  field under `pydantic_strict=True` still raises `EncodeError` instead of
+  reaching the task changed. Models inside lists or dicts, in later chain
+  steps or chord bodies, and those sent with `send_task()` or the pickle
+  serializer go out as they are (upstream f5dbef350)
 
 ### Fixed
 
