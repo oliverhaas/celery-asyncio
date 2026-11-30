@@ -81,6 +81,13 @@ upstream commit it came from.
   header task run again by `retry()`, can add more. `lazy=True` raises
   `NotImplementedError` there, as the eager chord cannot wait for a later
   `sig.delay()` (upstream 22be744ff)
+- A liveness probe can check beat with `celery inspect ping`: with
+  `beat_enable_remote_control` or `celery beat --enable-remote-control`, beat
+  answers ping as `celerybeat@<hostname>`, or the name given with `-n`. It
+  answers nothing else, and stops answering once its scheduler has not ticked
+  for `beat_remote_control_max_tick_age` seconds, by default twice the loop
+  interval and at least 60. A beat embedded with `-B` does not answer (upstream
+  debd39c54)
 
 ### Fixed
 

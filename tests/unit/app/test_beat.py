@@ -3,6 +3,8 @@ import errno
 import heapq
 import operator
 import pickle
+import threading
+import time
 import warnings
 from datetime import UTC, datetime, timedelta
 from pickle import dumps, loads
@@ -14,6 +16,7 @@ import pytest
 from celery import __version__, beat, uuid
 from celery.beat import BeatLazyFunc, event_t
 from celery.schedules import crontab, schedule, solar
+from celery.utils.nodenames import gethostname
 from celery.utils.objects import Bunch
 
 
@@ -1189,6 +1192,106 @@ class test_Service:
             s.start()
         assert s._is_stopped.is_set()
         assert sh.closed
+
+
+NODENAME = "celerybeat@unit-test"
+
+
+@pytest.mark.parametrize(
+    ("hostname", "expected"),
+    [
+        (None, f"celerybeat@{gethostname()}"),
+        ("example.com", "celerybeat@example.com"),
+        ("beat1@%h", f"beat1@{gethostname()}"),
+    ],
+)
+def test_beat_nodename(hostname, expected):
+    assert beat.beat_nodename(hostname) == expected
+
+
+class test_BeatPidbox:
+    @pytest.fixture
+    def start_beat(self):
+        """Run beat in a thread. Its scheduler blocks in its first tick until the beat is stopped."""
+        released, ticked, stops = threading.Event(), threading.Event(), []
+
+        class BlockingScheduler(beat.Scheduler):
+            def tick(self, *args, **kwargs):
+                ticked.set()
+                released.wait()
+                return 0.0
+
+        def start(make_service=beat.Service):
+            service = make_service(self.app, scheduler_cls=BlockingScheduler, hostname=NODENAME)
+            thread = threading.Thread(target=service.start, daemon=True)
+            thread.start()
+            assert ticked.wait(10)
+
+            def stop():
+                service.stop()
+                released.set()
+                thread.join(10)
+                assert not thread.is_alive()
+
+            stops.append(stop)
+            return stop
+
+        self.app.conf.beat_enable_remote_control = True
+        yield start
+        for stop in stops:
+            stop()
+
+    def ping(self, timeout=0.5):
+        return self.app.control.ping(destination=[NODENAME], timeout=timeout)
+
+    def wait_for_pong(self):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if replies := self.ping(timeout=0.2):
+                return replies
+        pytest.fail(f"{NODENAME} did not answer ping")
+
+    def test_answers_ping(self, start_beat):
+        start_beat()
+        assert self.wait_for_pong() == [{NODENAME: {"ok": "pong"}}]
+
+    def test_ignores_commands_other_than_ping(self, start_beat):
+        start_beat()
+        self.wait_for_pong()
+        assert self.app.control.inspect(destination=[NODENAME], timeout=0.5).active() is None
+
+    @pytest.mark.parametrize(("max_tick_age", "answers"), [(0.001, False), (0, True)])
+    def test_stops_answering_while_the_scheduler_hangs(self, start_beat, max_tick_age, answers):
+        start_beat()
+        self.wait_for_pong()
+        self.app.conf.beat_remote_control_max_tick_age = max_tick_age
+        assert bool(self.ping()) is answers
+
+    def test_stops_answering_once_beat_stops(self, start_beat):
+        stop = start_beat()
+        self.wait_for_pong()
+        stop()
+        assert self.ping() == []
+
+    def test_embedded_beat_leaves_remote_control_to_the_worker(self, start_beat):
+        start_beat(lambda app, **kwargs: beat.EmbeddedService(app, **kwargs).service)
+        assert self.ping(timeout=1.0) == []
+
+    def test_pickled_service_keeps_remote_control(self):
+        service = beat.Service(app=self.app, scheduler_cls=Mock, remote_control=True, hostname=NODENAME)
+        clone = loads(dumps(service))
+        assert (clone.remote_control, clone.hostname) == (True, NODENAME)
+
+    @pytest.mark.celery(broker_url="amqp://guest:guest@127.0.0.1:1//", broker_connection_retry_on_startup=False)
+    def test_gives_up_when_the_broker_is_down_and_retry_is_off(self, caplog):
+        pidbox = beat.BeatPidbox(beat.Service(app=self.app, scheduler_cls=Mock, hostname=NODENAME))
+        pidbox.start()
+        try:
+            pidbox.thread.join(10)
+            assert not pidbox.thread.is_alive()
+        finally:
+            pidbox.stop()
+        assert "could not connect to the broker" in caplog.text
 
 
 class test_EmbeddedService:

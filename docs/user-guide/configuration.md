@@ -156,6 +156,20 @@ those tasks instead and lets the redelivery be the only run. It is off by
 default, and leaving it off logs a pending-deprecation warning on every
 reconnect.
 
+## Beat remote control
+
+| Setting | CLI flag | Default | Description |
+|---------|----------|---------|-------------|
+| `beat_enable_remote_control` | `--enable-remote-control` | False | Beat answers `celery inspect ping` as `celerybeat@<hostname>`. `-n` sets another name |
+| `beat_remote_control_max_tick_age` | | None | Seconds beat can go without a scheduler pass before it stops answering. None means twice the loop interval, at least 60 seconds. 0 turns the check off |
+
+Beat answers only `ping`. It does not reply to other commands, so the output of
+`celery inspect active` and similar commands lists only the workers. A beat
+whose scheduler hangs stops answering, so a liveness probe can run
+`celery inspect ping -d celerybeat@<hostname>` and use its exit code. A beat
+embedded in a worker (`-B`) does not answer, because the worker answers for the
+process.
+
 ## Serialization
 
 ```python

@@ -1,10 +1,13 @@
 import os
 import re
+import threading
 from datetime import UTC, datetime, timedelta
-from time import sleep
+from time import monotonic, sleep
 from unittest.mock import ANY
 
 import pytest
+
+from celery import beat, uuid
 
 from .tasks import add, sleeping
 
@@ -181,3 +184,25 @@ class test_Inspect:
         assert ret[nodename]["broker_heartbeat"] == ANY
         assert ret[nodename]["deprecated_settings"] == ANY
         assert ret[nodename]["include"] == ANY
+
+
+class test_BeatRemoteControl:
+    @flaky
+    def test_beat_answers_ping(self, manager):
+        app = manager.app
+        nodename = f"celerybeat@{uuid()}"
+        service = beat.Service(
+            app, scheduler_cls="celery.beat:Scheduler", max_interval=1, remote_control=True, hostname=nodename
+        )
+        thread = threading.Thread(target=service.start, daemon=True)
+        thread.start()
+        replies = []
+        try:
+            deadline = monotonic() + 30
+            while not replies and monotonic() < deadline:
+                replies = app.control.ping(destination=[nodename], timeout=0.5)
+        finally:
+            service.stop()
+            thread.join(10)
+        assert replies == [{nodename: {"ok": "pong"}}]
+        assert not thread.is_alive()

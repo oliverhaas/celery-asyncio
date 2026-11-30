@@ -76,10 +76,13 @@ def nodesplit(name: str) -> tuple[None, str] | list[str]:
     return parts
 
 
-def default_nodename(hostname: str | None) -> str:
-    """Return the default nodename for this process."""
+def default_nodename(hostname: str | None, default_name: str = NODENAME_DEFAULT) -> str:
+    """Return the default nodename for this process.
+
+    ``default_name`` is the name half for a ``hostname`` with only a host.
+    """
     name, host = nodesplit(hostname or "")
-    return nodename(name or NODENAME_DEFAULT, host or gethostname())
+    return nodename(name or default_name, host or gethostname())
 
 
 def node_format(s: str, name: str, **extra: Any) -> str:
