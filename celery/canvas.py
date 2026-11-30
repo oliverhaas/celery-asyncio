@@ -2920,9 +2920,11 @@ class _chord(Signature):
 
     def apply(self, args=None, kwargs=None, propagate=True, body=None, **options):
         args, kwargs, body, tasks = self._prepare_apply(args=args, kwargs=kwargs, body=body, **options)
-        return body.apply(
-            args=(tasks.apply(args, kwargs).get(propagate=propagate),),
-        )
+        # Header tasks that call Task.add_to_chord() put the results of the tasks they add here.
+        added = []
+        results = tasks.apply(args, kwargs, _eager_chord_added=added).get(propagate=propagate)
+        results += [result.get(propagate=propagate) for result in added]
+        return body.apply(args=(results,))
 
     async def aapply_async(
         self,
@@ -2960,9 +2962,11 @@ class _chord(Signature):
         Arguments and return value are the same as :meth:`apply`.
         """
         args, kwargs, body, tasks = self._prepare_apply(args=args, kwargs=kwargs, body=body, **options)
-        task_result = await tasks.aapply(args, kwargs)
-        result_value = await task_result.aget(propagate=propagate)
-        return await body.aapply(args=(result_value,))
+        added = []
+        task_result = await tasks.aapply(args, kwargs, _eager_chord_added=added)
+        results = await task_result.aget(propagate=propagate)
+        results += [await result.aget(propagate=propagate) for result in added]
+        return await body.aapply(args=(results,))
 
     @classmethod
     def _descend(cls, sig_obj):

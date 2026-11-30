@@ -74,6 +74,13 @@ upstream commit it came from.
   reaching the task changed. Models inside lists or dicts, in later chain
   steps or chord bodies, and those sent with `send_task()` or the pickle
   serializer go out as they are (upstream f5dbef350)
+- `add_to_chord()` and `aadd_to_chord()` work in a chord that runs eagerly,
+  with `task_always_eager` or `chord.apply()`. They raised "Current task is
+  not member of any chord". The added signature runs at once, and its result
+  goes to the body after the header's results. A task added this way, and a
+  header task run again by `retry()`, can add more. `lazy=True` raises
+  `NotImplementedError` there, as the eager chord cannot wait for a later
+  `sig.delay()` (upstream 22be744ff)
 
 ### Fixed
 

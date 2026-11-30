@@ -439,6 +439,94 @@ class test_add_to_chord:
 
         self.adds = adds
 
+        @self.app.task(shared=False, bind=True)
+        def add_to_all(self, nums, val):
+            for num in nums:
+                self.add_to_chord(add.s(num, val))
+            return 0
+
+        self.add_to_all = add_to_all
+
+        @self.app.task(shared=False)
+        def identity(x):
+            return x
+
+        self.identity = identity
+
+    def test_add_to_chord_in_an_eager_chord(self):
+        self.app.conf.task_always_eager = True
+        c = canvas.chord([self.add_to_all.s([1, 2], 4), self.add.si(10, 10)], self.identity.s())
+
+        assert c.delay().get() == [0, 20, 5, 6]
+
+    async def test_aadd_to_chord_in_an_eager_chord(self):
+        add = self.add
+
+        @self.app.task(shared=False, bind=True)
+        async def aadd_to_all(self, nums, val):
+            for num in nums:
+                await self.aadd_to_chord(add.s(num, val))
+            return 0
+
+        c = canvas.chord([aadd_to_all.s([1, 2], 4), self.add.si(10, 10)], self.identity.s())
+
+        assert (await c.aapply()).get() == [0, 20, 5, 6]
+
+    def test_add_to_chord_lazy_in_an_eager_chord_is_refused(self):
+        add = self.add
+
+        @self.app.task(shared=False, bind=True)
+        def add_lazy(self):
+            self.add_to_chord(add.s(1, 2), lazy=True)
+            return 0
+
+        with pytest.raises(NotImplementedError):
+            canvas.chord([add_lazy.s()], self.identity.s()).apply().get()
+
+    def test_add_to_chord_from_a_task_added_to_an_eager_chord(self):
+        add_to_all = self.add_to_all
+
+        @self.app.task(shared=False, bind=True)
+        def add_one_that_adds(self):
+            self.add_to_chord(add_to_all.s([1], 4))
+            return "outer"
+
+        c = canvas.chord([add_one_that_adds.s()], self.identity.s())
+
+        assert sorted(c.apply().get(), key=str) == [0, 5, "outer"]
+
+    def test_add_to_chord_after_a_retry_in_an_eager_chord(self):
+        add = self.add
+
+        @self.app.task(shared=False, bind=True, max_retries=1)
+        def add_then_retry(self):
+            if self.request.retries < 1:
+                raise self.retry(countdown=0)
+            self.add_to_chord(add.s(1, 2))
+            return "retried"
+
+        c = canvas.chord([add_then_retry.s()], self.identity.s())
+
+        assert c.apply().get() == ["retried", 3]
+
+    def test_a_failed_task_added_to_an_eager_chord_fails_it_like_a_header_task(self):
+        @self.app.task(shared=False)
+        def fail():
+            raise KeyError("added")
+
+        @self.app.task(shared=False, bind=True)
+        def add_failing(self):
+            self.add_to_chord(fail.s())
+            return 0
+
+        c = canvas.chord([add_failing.s()], self.identity.s())
+
+        with pytest.raises(KeyError):
+            c.apply().get()
+        first, second = c.apply(propagate=False).get()
+        assert first == 0
+        assert isinstance(second, KeyError)
+
     @patch("celery.Celery.backend", new=PropertyMock(name="backend"))
     def test_add_to_chord(self):
         sig = self.add.s(2, 2)

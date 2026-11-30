@@ -130,6 +130,7 @@ class Context:
     """Task request variables (Task.request)."""
 
     _children = None  # see property
+    _eager_chord_added = None  # see Task.add_to_chord
     _protected = 0
     args = None
     callbacks = None
@@ -1216,6 +1217,8 @@ class Task:
         if "stamped_headers" in options:
             request["stamped_headers"] = maybe_list(options["stamped_headers"])
             request["stamps"] = {header: maybe_list(options.get(header, [])) for header in request["stamped_headers"]}
+        if "_eager_chord_added" in options:
+            request["_eager_chord_added"] = options["_eager_chord_added"]
 
         tracer = build_tracer(
             task.name,
@@ -1225,6 +1228,14 @@ class Task:
             app=self._get_app(),
         )
         return task, args, kwargs, task_id, retries, throw, request, tracer
+
+    @staticmethod
+    def _eager_retry_options(retries, options):
+        retry_options = {"retries": retries + 1}
+        if "_eager_chord_added" in options:
+            # The retried run is still a member of the eager chord.
+            retry_options["_eager_chord_added"] = options["_eager_chord_added"]
+        return retry_options
 
     def _process_apply_result(self, ret, retries, task_id):
         """Process result from tracer execution.
@@ -1287,7 +1298,7 @@ class Task:
         retval, tb, state, retry_sig = self._process_apply_result(ret, retries, task_id)
 
         if retry_sig is not None:
-            return retry_sig.apply(retries=retries + 1)
+            return retry_sig.apply(**self._eager_retry_options(retries, options))
         return EagerResult(task_id, retval, state, traceback=tb, name=self.name)
 
     async def aapply(
@@ -1342,7 +1353,7 @@ class Task:
         retval, tb, state, retry_sig = self._process_apply_result(ret, retries, task_id)
 
         if retry_sig is not None:
-            return await retry_sig.aapply(retries=retries + 1)
+            return await retry_sig.aapply(**self._eager_retry_options(retries, options))
         return EagerResult(task_id, retval, state, traceback=tb, name=self.name)
 
     def AsyncResult(self, task_id, **kwargs):
@@ -1529,18 +1540,33 @@ class Task:
 
         .. versionadded:: 4.0
 
-        Currently only supported by the Redis result backend.
+        Supported by the Valkey/Redis result backend, and by chords run
+        eagerly (:setting:`task_always_eager` or ``chord.apply()``). There the
+        signature is applied at once and its result goes to the chord body
+        after the results of the header. On a worker the results can come in
+        any order, so the body shouldn't rely on their order.
 
         Arguments:
             sig (Signature): Signature to extend chord with.
             lazy (bool): If enabled the new task won't actually be called,
                 and ``sig.delay()`` must be called manually.
 
+        Raises:
+            ValueError: If the current task isn't a member of any chord.
+            NotImplementedError: If ``lazy`` is enabled in a chord that
+                runs eagerly.
+
         Note:
             From an ``async def`` task body this stalls the loop the body runs
             on while the signature is published. :meth:`aadd_to_chord` does the
             same without stalling it.
         """
+        added = self._eager_chord_added(lazy)
+        if added is not None:
+            # The added task is a member of the eager chord too.
+            result = sig.apply(_eager_chord_added=added)
+            added.append(result)
+            return result
         result = self._prepare_add_to_chord(sig)
         self.backend.add_to_chord(self.request.group, result)
         return sig if lazy else _publish_from_any_context(sig)
@@ -1550,9 +1576,22 @@ class Task:
 
         Arguments and return value are the same as :meth:`add_to_chord`.
         """
+        added = self._eager_chord_added(lazy)
+        if added is not None:
+            result = await sig.aapply(_eager_chord_added=added)
+            added.append(result)
+            return result
         result = self._prepare_add_to_chord(sig)
         self.backend.add_to_chord(self.request.group, result)
         return sig if lazy else await sig.aapply_async()
+
+    def _eager_chord_added(self, lazy):
+        """Return the list an eager chord keeps the added tasks' results in, if any."""
+        added = self.request._eager_chord_added
+        if added is not None and lazy:
+            # The result of a later sig.delay() can't reach the body.
+            raise NotImplementedError("add_to_chord(lazy=True) is not supported in a chord that runs eagerly")
+        return added
 
     def _prepare_add_to_chord(self, sig):
         """Stamp `sig` with the current chord and freeze it."""
