@@ -88,6 +88,12 @@ upstream commit it came from.
   for `beat_remote_control_max_tick_age` seconds, by default twice the loop
   interval and at least 60. A beat embedded with `-B` does not answer (upstream
   debd39c54)
+- With `task_reject_on_worker_lost`, a task that kept failing with
+  `WorkerLostError` was requeued without end. `task_retry_on_worker_lost`, or
+  the task attribute `retry_on_worker_lost`, sends such a task again the way
+  `retry()` does, so `max_retries` and `default_retry_delay` apply, and the task
+  fails once its retries run out. If the retry cannot be sent,
+  `task_reject_on_worker_lost` applies as before (upstream c09b6ff37)
 
 ### Fixed
 

@@ -407,6 +407,13 @@ class Task:
     #: what you're doing.
     reject_on_worker_lost = None
 
+    #: Send a task that raised :exc:`SystemExit` or :exc:`KeyboardInterrupt`
+    #: again the way :meth:`retry` does, so :attr:`max_retries` and
+    #: :attr:`default_retry_delay` apply. After the retries run out, it fails.
+    #: Takes precedence over :attr:`reject_on_worker_lost`, which applies only
+    #: if the retry cannot be sent. Default: :setting:`task_retry_on_worker_lost`.
+    retry_on_worker_lost = None
+
     #: Tuple of expected exceptions.
     #:
     #: These are errors that are expected in normal operation
@@ -454,6 +461,7 @@ class Task:
         ("acks_on_failure", "task_acks_on_failure"),
         ("acks_on_timeout", "task_acks_on_timeout"),
         ("reject_on_worker_lost", "task_reject_on_worker_lost"),
+        ("retry_on_worker_lost", "task_retry_on_worker_lost"),
         ("ignore_result", "task_ignore_result"),
         ("store_eager_result", "task_store_eager_result"),
         ("store_errors_even_if_ignored", "task_store_errors_even_if_ignored"),

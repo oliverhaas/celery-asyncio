@@ -37,7 +37,7 @@ from celery.exceptions import (
     TimeLimitExceeded,
     WorkerLostError,
 )
-from celery.signals import task_failure, task_retry, task_revoked
+from celery.signals import before_task_publish, task_failure, task_retry, task_revoked
 from celery.worker import background
 from celery.worker import request as module
 from celery.worker import strategy
@@ -489,6 +489,94 @@ class test_Request(RequestCase):
 
         req.on_reject.assert_called_with(req_logger, req.connection_errors, True)
         req.task.backend.mark_as_failure.assert_not_called()
+
+    def _lost_worker(self, retries=0):
+        try:
+            raise WorkerLostError()
+        except WorkerLostError:
+            einfo = ExceptionInfo(internal=True)
+
+        message = self.task_message_from_sig(self.app, self.add.s(2, 2).set(retries=retries))
+        message.properties, message.delivery_info = {}, {}
+        req = Request(
+            message,
+            on_ack=Mock(name="on_ack"),
+            on_reject=Mock(name="on_reject"),
+            app=self.app,
+            connection_errors=(socket.error,),
+            task=self.add,
+        )
+        req.task.acks_late = True
+        req.task.reject_on_worker_lost = True
+        req.task.max_retries = 3
+        return req, einfo
+
+    def _sent_retries(self, act):
+        sent = []
+
+        def on_publish(headers=None, **kwargs):
+            sent.append(headers["retries"])
+
+        before_task_publish.connect(on_publish)
+        try:
+            act()
+        finally:
+            before_task_publish.disconnect(on_publish)
+        return sent
+
+    @pytest.mark.celery(task_retry_on_worker_lost=True)
+    def test_on_failure_WorkerLostError_retry_on_worker_lost_sends_a_retry(self):
+        req, einfo = self._lost_worker(retries=1)
+        reasons = []
+
+        def on_retry(reason=None, **kwargs):
+            reasons.append(reason)
+
+        task_retry.connect(on_retry)
+        try:
+            sent = self._sent_retries(lambda: req.on_failure(einfo))
+        finally:
+            task_retry.disconnect(on_retry)
+
+        assert sent == [2]
+        assert self.app.AsyncResult(req.id).state == states.RETRY
+        req.on_ack.assert_called_once()
+        req.on_reject.assert_not_called()
+        assert isinstance(reasons[0].exc, WorkerLostError)
+
+    @pytest.mark.celery(task_retry_on_worker_lost=True)
+    async def test_on_failure_WorkerLostError_retry_on_worker_lost_from_an_async_task(self):
+        req, einfo = self._lost_worker()
+
+        sent = self._sent_retries(lambda: req.on_failure(einfo))
+
+        assert sent == [1]
+        req.on_reject.assert_not_called()
+
+    @pytest.mark.celery(task_retry_on_worker_lost=True)
+    def test_on_failure_WorkerLostError_retry_on_worker_lost_exhausted(self):
+        req, einfo = self._lost_worker(retries=3)
+
+        sent = self._sent_retries(lambda: req.on_failure(einfo))
+
+        assert sent == []
+        assert self.app.AsyncResult(req.id).state == states.FAILURE
+        req.on_reject.assert_not_called()
+        req.on_ack.assert_called_once()
+
+    @pytest.mark.celery(task_retry_on_worker_lost=True)
+    @pytest.mark.parametrize(
+        ("reject_on_worker_lost", "requeued", "state"), [(True, True, states.PENDING), (False, False, states.FAILURE)]
+    )
+    def test_on_failure_WorkerLostError_retry_on_worker_lost_send_fails(self, reject_on_worker_lost, requeued, state):
+        req, einfo = self._lost_worker()
+        req.task.reject_on_worker_lost = reject_on_worker_lost
+
+        with patch("celery.canvas.Signature.apply_async", side_effect=ConnectionError("broker down")):
+            req.on_failure(einfo)
+
+        assert self.app.AsyncResult(req.id).state == state
+        assert (req.on_reject.call_args == ((req_logger, req.connection_errors, True),)) is requeued
 
     def test_on_failure_WorkerLostError_redelivered_None(self):
         try:

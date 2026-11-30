@@ -15,7 +15,7 @@ from kombu.utils.encoding import safe_repr, safe_str
 from kombu.utils.objects import cached_property
 
 from celery import current_app, signals, states
-from celery.app.task import Context
+from celery.app.task import Context, _publish_from_any_context
 from celery.app.trace import fast_trace_task, task_has_custom, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
 from celery.exceptions import (
@@ -772,13 +772,24 @@ class Request:
         elif isinstance(exc, Retry):
             return self.on_retry(exc_info)
 
+        is_worker_lost = isinstance(exc, WorkerLostError)
+        max_retries_exceeded = False
+        if is_worker_lost and self.task.retry_on_worker_lost:
+            max_retries = self.task.max_retries
+            max_retries_exceeded = max_retries is not None and self._context.retries >= max_retries
+            # A retry that could not be sent falls through to the handling
+            # the task would get without the setting.
+            if not max_retries_exceeded and self._retry_worker_lost(exc, exc_info):
+                return None
+
         # (acks_late) acknowledge after result stored.
         requeue = False
-        is_worker_lost = isinstance(exc, WorkerLostError)
         if self.task.acks_late:
             is_timeout = isinstance(exc, TimeLimitExceeded)
             ack_flag = self.task.acks_on_timeout if is_timeout else self.task.acks_on_failure
-            reject = (self.task.reject_on_worker_lost and is_worker_lost) or (is_timeout and not ack_flag)
+            reject = (self.task.reject_on_worker_lost and is_worker_lost and not max_retries_exceeded) or (
+                is_timeout and not ack_flag
+            )
             if reject:
                 requeue = True
                 self.reject(requeue=requeue)
@@ -819,6 +830,39 @@ class Request:
 
         if not return_ok:
             error("Task handler raised error: %r", exc, exc_info=exc_info.exc_info)
+
+    def _retry_worker_lost(self, exc, exc_info):
+        """Send the task again after it took its worker down. Return False if it was not sent."""
+        task, request = self.task, self._context
+        countdown = task.default_retry_delay
+        try:
+            _publish_from_any_context(
+                task.signature_from_request(request, countdown=countdown, retries=request.retries + 1)
+            )
+        except Exception as send_exc:
+            error(
+                "Failed to retry task %s[%s] after its worker was lost: %r",
+                self.task_name,
+                self.id,
+                send_exc,
+                exc_info=True,
+            )
+            return False
+
+        task.backend.mark_as_retry(self.id, exc, exc_info.traceback, request=request)
+        if task.acks_late:
+            self.acknowledge()
+        self.send_event("task-retried", exception=safe_repr(exc), traceback=safe_str(exc_info.traceback))
+
+        reason = Retry(exc=exc, when=countdown)
+        task.request_stack.push(request)
+        try:
+            task.on_retry(exc, self.id, self.args, self.kwargs, exc_info)
+            send_retry(task, request=request, reason=reason, einfo=exc_info)
+        finally:
+            task.request_stack.pop()
+        info("Task %s[%s] retry: %s", self.task_name, self.id, reason)
+        return True
 
     def _send_task_failure(self, exc, traceback, einfo):
         # Receivers read the request off sender.request, and outside the

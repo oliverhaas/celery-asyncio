@@ -118,6 +118,21 @@ acknowledged late; without `task_acks_late` the message is already gone by the
 time the task runs. The per-task attributes `acks_on_failure` and
 `acks_on_timeout` override the app setting.
 
+### Worker loss
+
+A task that raises `SystemExit` or `KeyboardInterrupt` fails with
+`WorkerLostError`, as a task that ends its worker process does upstream.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `task_reject_on_worker_lost` | None | With `task_acks_late`, requeue the message instead of storing the failure |
+| `task_retry_on_worker_lost` | False | Send the task again as `retry()` does, so `max_retries` and `default_retry_delay` apply. When the retries run out, the task fails |
+
+`task_reject_on_worker_lost` requeues such a task each time, with no limit. `task_retry_on_worker_lost` sets a limit. It takes precedence,
+and `task_reject_on_worker_lost` applies only when the retry cannot be sent.
+The task attributes `reject_on_worker_lost` and `retry_on_worker_lost` override
+the settings.
+
 ## Prefetch
 
 | Setting | CLI flag | Default | Description |

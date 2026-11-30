@@ -34,6 +34,7 @@ held by a task of another app, as in a registry shared through
         - typing
         - acks_late
         - reject_on_worker_lost
+        - retry_on_worker_lost
         - bind
         - apply_async
         - delay
