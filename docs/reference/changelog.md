@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v6.0.0a7
 
 Sweeps of the main branches of upstream Celery and Kombu for fixes that still
 apply here. The packages parted ways, but the parts that came from the same
