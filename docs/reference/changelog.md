@@ -880,6 +880,11 @@ upstream commit it came from.
   at once, even with `retry=True`, because the transport did not count it as a
   connection error. It is retried now, as upstream retries py-amqp's
   `MessageNacked` (upstream 9378c31ed)
+- On Valkey/Redis, a message claimed into a channel's prefetch buffer and not
+  handed out within `visibility_timeout` could run twice: the visibility
+  heartbeat refreshed only the delivered messages, so the sweep put the
+  buffered one back on the queue while the channel could still deliver it. The
+  heartbeat now refreshes the buffered messages too
 - A broadcast control command that waits for a set number of replies, such as
   `inspect(destination=[...]).ping()`, could return no replies at all: a late
   reply to an earlier command that had timed out used up one of the slots, and

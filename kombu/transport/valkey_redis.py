@@ -2127,16 +2127,19 @@ class Channel:
         return "<undecodable message>"
 
     async def _update_messages_index(self) -> None:
-        """Update scores of delivered messages to prevent premature requeue."""
-        if not self._delivered:
+        """Push back the requeue deadline of the delivered and the buffered messages.
+
+        A buffered message the sweep put back would run twice.
+        """
+        held = [(queue, tag) for tag, (queue, _) in self._delivered.items() if tag not in self._fanout_tags]
+        held += [(claimed[0], claimed[1]) for claimed in self._prefetch_buffer]
+        if not held:
             return
         queue_at = time() + self._visibility_timeout + self._requeue_check_interval
         async with self.client.pipeline(transaction=False) as pipe:
-            for tag, (queue, _) in list(self._delivered.items()):
-                if tag not in self._fanout_tags:
-                    index_key = self._messages_index_key(queue)
-                    # XX = only update if member already exists
-                    await pipe.zadd(index_key, {tag: queue_at}, xx=True)
+            for queue, tag in held:
+                # XX = only update if member already exists
+                await pipe.zadd(self._messages_index_key(queue), {tag: queue_at}, xx=True)
             await pipe.execute()
 
     async def _refresh_queue_expires(self) -> None:

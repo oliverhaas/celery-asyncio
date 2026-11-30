@@ -1017,6 +1017,21 @@ class TestPrefetchWindow:
         assert not channel._prefetch_buffer
         assert await channel.client.zcard(channel._queue_key(queue_name)) == 3
 
+    async def test_the_heartbeat_keeps_the_sweep_off_buffered_messages(self, channel):
+        queue_name = "test_prefetch_heartbeat"
+        await self._publish(channel, queue_name, 3)
+        await channel.basic_consume(queue_name, no_ack=False, callback=lambda body, message: None)
+        await channel.basic_qos(prefetch_count=3)
+        assert await channel._fast_consume([queue_name])
+        assert len(channel._prefetch_buffer) == 2
+        for tag in await channel.client.zrange(channel._messages_index_key(queue_name), 0, -1):
+            await expire_visibility(channel, queue_name, tag)
+
+        await channel._update_messages_index()
+        await run_sweep(channel, queue_name)
+
+        assert await channel.client.zcard(channel._queue_key(queue_name)) == 0
+
     async def test_polls_stop_once_the_window_is_full(self, channel):
         """What the window has no room for stays in Redis, as it would on AMQP."""
         queue_name = "test_prefetch_window"
