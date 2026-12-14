@@ -616,6 +616,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Broker">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#postgresql" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PostgreSQL
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1354,6 +1371,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Broker">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#postgresql" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PostgreSQL
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1556,12 +1590,131 @@
 </span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="c1"># RabbitMQ (AMQP)</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="c1"># "broker_url": "amqp://guest:guest@localhost:5672//",</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="p">})</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="c1"># PostgreSQL</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="c1"># "broker_url": "postgresql://user:password@localhost:5432/app",</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">})</span>
 </span></code></pre></div>
+<h3 id="postgresql">PostgreSQL<a class="headerlink" href="#postgresql" title="Permanent link">&para;</a></h3>
+<p>A project that already runs PostgreSQL can use it as the broker and run no
+Valkey, Redis or RabbitMQ. Install the extra, which brings psycopg 3:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>uv<span class="w"> </span>add<span class="w"> </span><span class="s2">"celery-asyncio[postgres]"</span>
+</span></code></pre></div>
+<p>psycopg needs libpq. Where the system has none, install <code>psycopg[binary]</code> as
+well. The URL is a libpq connection URI, so <code>sslmode</code> and the other libpq
+parameters work as query parameters; <code>postgres://</code> and <code>postgresql+psycopg://</code>
+work too.</p>
+<p>Messages are rows of an ordinary table. A worker claims a batch with
+<code>FOR UPDATE SKIP LOCKED</code>, so any number of workers share a queue and no message
+goes to two of them, and <code>LISTEN/NOTIFY</code> wakes an idle worker as soon as
+something is published. On connect the transport creates three tables:
+<code>kombu_message</code>, <code>kombu_binding</code> and <code>kombu_broadcast</code>. It supports direct,
+topic and fanout exchanges, priorities (0 to 255, higher first), delayed
+delivery through <code>eta</code> and <code>countdown</code>, remote control (<code>inspect</code>, <code>control</code>)
+and queue <code>x-expires</code>.</p>
+<p>A message a worker claimed and did not acknowledge comes back after
+<code>visibility_timeout</code>. A worker that is alive extends that deadline for what it
+holds, so a long task does not run twice; only the messages of a worker that
+died come back.</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>table_prefix</code></td>
+<td><code>"kombu_"</code></td>
+<td>Prefix of the table names, at most 46 bytes</td>
+</tr>
+<tr>
+<td><code>schema</code></td>
+<td>search path</td>
+<td>Schema of the tables, created if missing</td>
+</tr>
+<tr>
+<td><code>create_tables</code></td>
+<td><code>True</code></td>
+<td>Create the tables and indexes on connect</td>
+</tr>
+<tr>
+<td><code>unlogged</code></td>
+<td><code>False</code></td>
+<td>Create the tables <code>UNLOGGED</code>: faster, but PostgreSQL empties them after a crash</td>
+</tr>
+<tr>
+<td><code>synchronous_commit</code></td>
+<td>server setting</td>
+<td><code>synchronous_commit</code> of the transport's connections, such as <code>"off"</code></td>
+</tr>
+<tr>
+<td><code>visibility_timeout</code></td>
+<td>300</td>
+<td>Seconds before an unacknowledged message is delivered again</td>
+</tr>
+<tr>
+<td><code>requeue_check_interval</code></td>
+<td>1</td>
+<td>Seconds between the sweeps that make due and delayed messages ready; at most a third of <code>visibility_timeout</code></td>
+</tr>
+<tr>
+<td><code>delayed_delivery_threshold</code></td>
+<td>60</td>
+<td>A message whose <code>eta</code> is further away waits in the table; a nearer one goes to a worker at once, which holds it until then</td>
+</tr>
+<tr>
+<td><code>polling_interval</code></td>
+<td>2</td>
+<td>Longest idle wait between two looks at the queues, in case a notification was lost</td>
+</tr>
+<tr>
+<td><code>delivery_limit</code></td>
+<td>20</td>
+<td>Deliveries after which a message is dropped, a positive integer; <code>None</code> for no limit</td>
+</tr>
+<tr>
+<td><code>broadcast_ttl</code></td>
+<td>60</td>
+<td>Seconds a fanout message is kept for a listener that reconnects</td>
+</tr>
+<tr>
+<td><code>pool_min_size</code>, <code>pool_max_size</code></td>
+<td>1, 10</td>
+<td>Size of each process's connection pool</td>
+</tr>
+<tr>
+<td><code>connect_timeout</code></td>
+<td>10</td>
+<td>Seconds to wait for a connection</td>
+</tr>
+</tbody>
+</table>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="s2">"broker_url"</span><span class="p">:</span> <span class="s2">"postgresql://app:secret@db:5432/app"</span><span class="p">,</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="s2">"broker_transport_options"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"synchronous_commit"</span><span class="p">:</span> <span class="s2">"off"</span><span class="p">},</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="p">})</span>
+</span></code></pre></div>
+<p>Every publish and every acknowledgement is a commit, and with the default
+settings a commit waits until its WAL record is on disk. On a local SSD that
+allows a few hundred messages a second per connection. <code>synchronous_commit</code>
+set to <code>"off"</code> raised that about tenfold in our measurements (2,000 messages
+published in 4.8 s before, 0.55 s after). A database crash can then lose the
+commits of the last fraction of a second, but the tables stay consistent: a
+lost publish never reached the worker, and a lost acknowledgement makes the
+task run again. <code>unlogged</code> gives the same speed and loses every message on a
+crash. Acknowledgements made in the same pass of the event loop share one
+<code>DELETE</code>.</p>
+<p>Each worker process holds one connection for <code>LISTEN</code> and up to
+<code>pool_max_size</code> for its queries. Count them into <code>max_connections</code>, and run a
+pooler in session mode, not transaction mode, in front of the database, since
+<code>LISTEN</code> needs the same session.</p>
 <h2 id="result-backend">Result backend<a class="headerlink" href="#result-backend" title="Permanent link">&para;</a></h2>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    <span class="s2">"result_backend"</span><span class="p">:</span> <span class="s2">"redis://localhost:6379/1"</span><span class="p">,</span>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="s2">"result_backend"</span><span class="p">:</span> <span class="s2">"redis://localhost:6379/1"</span><span class="p">,</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="p">})</span>
 </span></code></pre></div>
 <p>Without a result backend, task return values are discarded. Set <code>result_extended = True</code> to store extra metadata (task name, args, kwargs, worker hostname).</p>
 <h3 id="expiry">Expiry<a class="headerlink" href="#expiry" title="Permanent link">&para;</a></h3>
@@ -1625,11 +1778,11 @@ exception type when it drops a connection, and the retry machinery only knows
 the client library's types. List those here so they are retried instead of
 surfacing as a hard failure. An entry that does not resolve to an exception
 class is skipped with a warning rather than failing backend construction:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="s2">"result_backend_transport_options"</span><span class="p">:</span> <span class="p">{</span>
-</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>        <span class="s2">"additional_connection_errors"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"mypackage.errors.ProxyDisconnected"</span><span class="p">],</span>
-</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="p">},</span>
-</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="s2">"result_backend_transport_options"</span><span class="p">:</span> <span class="p">{</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>        <span class="s2">"additional_connection_errors"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"mypackage.errors.ProxyDisconnected"</span><span class="p">],</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="p">},</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="p">})</span>
 </span></code></pre></div>
 <h2 id="pool-sizing">Pool sizing<a class="headerlink" href="#pool-sizing" title="Permanent link">&para;</a></h2>
 <p>The asyncio pool is sized by three settings, not by <code>worker_concurrency</code>:</p>
@@ -1882,17 +2035,17 @@ whose scheduler hangs stops answering, so a liveness probe can run
 embedded in a worker (<code>-B</code>) does not answer, because the worker answers for the
 process.</p>
 <h2 id="serialization">Serialization<a class="headerlink" href="#serialization" title="Permanent link">&para;</a></h2>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="s2">"task_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>       <span class="c1"># json, pickle, msgpack, yaml</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>    <span class="s2">"result_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>    <span class="s2">"accept_content"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"json"</span><span class="p">],</span>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="s2">"task_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>       <span class="c1"># json, pickle, msgpack, yaml</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="s2">"result_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>    <span class="s2">"accept_content"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"json"</span><span class="p">],</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="p">})</span>
 </span></code></pre></div>
 <h3 id="compression">Compression<a class="headerlink" href="#compression" title="Permanent link">&para;</a></h3>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="s2">"task_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>      <span class="c1"># gzip, bzip2, lzma, zstd</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="s2">"result_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>    <span class="s2">"task_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>      <span class="c1"># gzip, bzip2, lzma, zstd</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="s2">"result_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="p">})</span>
 </span></code></pre></div>
 <p><code>brotli</code> joins that list when the <code>brotli</code> extra is installed.</p>
 <p><code>task_compression</code> compresses the task message body, and the broker carries the
@@ -1911,27 +2064,27 @@ compression configured can still read a compressed result. Roll the setting out
 to readers first if writers and readers run different versions.</p>
 <p>An unrecognised method raises <code>ImproperlyConfigured</code> when the backend is built.</p>
 <h2 id="task-autodiscovery">Task autodiscovery<a class="headerlink" href="#task-autodiscovery" title="Permanent link">&para;</a></h2>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">app</span> <span class="o">=</span> <span class="n">Celery</span><span class="p">(</span><span class="s2">"myapp"</span><span class="p">)</span>
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="s2">"include"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"myapp.tasks"</span><span class="p">,</span> <span class="s2">"myapp.other_tasks"</span><span class="p">],</span>
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">app</span> <span class="o">=</span> <span class="n">Celery</span><span class="p">(</span><span class="s2">"myapp"</span><span class="p">)</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="s2">"include"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"myapp.tasks"</span><span class="p">,</span> <span class="s2">"myapp.other_tasks"</span><span class="p">],</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="p">})</span>
 </span></code></pre></div>
 <p>Or with Django:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">app</span><span class="o">.</span><span class="n">autodiscover_tasks</span><span class="p">()</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">app</span><span class="o">.</span><span class="n">autodiscover_tasks</span><span class="p">()</span>
 </span></code></pre></div>
 <h2 id="cli-options">CLI options<a class="headerlink" href="#cli-options" title="Permanent link">&para;</a></h2>
-<div class="language-console highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="go">celery -A app worker [OPTIONS]</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="go">Options:</span>
-</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="go">  --loglevel=INFO          Log level (DEBUG, INFO, WARNING, ERROR)</span>
-</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="go">  -E / --task-events       Enable task events for Flower</span>
-</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a><span class="go">  --loop-workers=N         Number of async loop workers (default: 1)</span>
-</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="go">  --loop-concurrency=N     Max concurrent async tasks per loop worker (default: 10)</span>
-</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="go">  --sync-workers=N         Number of sync worker threads (default: 1)</span>
-</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a><span class="go">  -c / --concurrency=N     Sizes the prefetch count, not the pool (default: the pool's slots)</span>
-</span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a><span class="go">  --max-tasks-per-child=N  Restart after N tasks</span>
-</span><span id="__span-7-11"><a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a><span class="go">  --max-memory-per-child=N Restart if RSS exceeds N KiB</span>
-</span><span id="__span-7-12"><a id="__codelineno-7-12" name="__codelineno-7-12" href="#__codelineno-7-12"></a><span class="go">  --prefetch-multiplier=N  Prefetch count per concurrency slot (default: 4)</span>
+<div class="language-console highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="go">celery -A app worker [OPTIONS]</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="go">Options:</span>
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="go">  --loglevel=INFO          Log level (DEBUG, INFO, WARNING, ERROR)</span>
+</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="go">  -E / --task-events       Enable task events for Flower</span>
+</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="go">  --loop-workers=N         Number of async loop workers (default: 1)</span>
+</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="go">  --loop-concurrency=N     Max concurrent async tasks per loop worker (default: 10)</span>
+</span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="go">  --sync-workers=N         Number of sync worker threads (default: 1)</span>
+</span><span id="__span-9-9"><a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="go">  -c / --concurrency=N     Sizes the prefetch count, not the pool (default: the pool's slots)</span>
+</span><span id="__span-9-10"><a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="go">  --max-tasks-per-child=N  Restart after N tasks</span>
+</span><span id="__span-9-11"><a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="go">  --max-memory-per-child=N Restart if RSS exceeds N KiB</span>
+</span><span id="__span-9-12"><a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a><span class="go">  --prefetch-multiplier=N  Prefetch count per concurrency slot (default: 4)</span>
 </span></code></pre></div>
 
 
