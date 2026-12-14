@@ -3,7 +3,7 @@
 ## Requirements
 
 - Python 3.14+
-- Valkey 8+ or Redis 7+ or RabbitMQ 4+
+- Valkey 8+, Redis 7+, RabbitMQ 4+ or PostgreSQL
 
 ## Install with uv
 
@@ -27,7 +27,7 @@ uv add celery-asyncio[valkey]
 # AMQP transport (RabbitMQ)
 uv add celery-asyncio[amqp]
 
-# PostgreSQL transport
+# PostgreSQL transport and result backend
 uv add celery-asyncio[postgres]
 ```
 

@@ -48,7 +48,7 @@ jobs:
       # modules inherited from upstream Celery, so for celery/ it only gates
       # the modules written from scratch for this fork. All of kombu/ is gated.
       - name: Run ty
-        run: uv run ty check kombu/ celery/concurrency/aio.py celery/utils/promises.py celery/utils/scheduling.py celery/worker/loops.py
+        run: uv run ty check kombu/ celery/backends/postgres.py celery/concurrency/aio.py celery/utils/promises.py celery/utils/scheduling.py celery/worker/loops.py
 
   test:
     runs-on: ubuntu-latest
@@ -175,8 +175,11 @@ jobs:
         timeout-minutes: 20
         env:
           TEST_BROKER: postgresql://postgres:postgres@localhost:5432/kombu_test
+          TEST_BACKEND: postgresql://postgres:postgres@localhost:5432/kombu_test
         run: >-
           uv run pytest
           tests/integration/test_tasks.py
           tests/integration/test_inspect.py
+          tests/integration/test_result_compression.py
+          tests/integration/test_postgres_backend.py
           -q --no-cov --timeout=300 -p no:xdist -m "not global_pubsub"
