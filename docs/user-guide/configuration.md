@@ -9,8 +9,78 @@ app.config_from_object({
 
     # RabbitMQ (AMQP)
     # "broker_url": "amqp://guest:guest@localhost:5672//",
+
+    # PostgreSQL
+    # "broker_url": "postgresql://user:password@localhost:5432/app",
 })
 ```
+
+### PostgreSQL
+
+A project that already runs PostgreSQL can use it as the broker and run no
+Valkey, Redis or RabbitMQ. Install the extra, which brings psycopg 3:
+
+```bash
+uv add "celery-asyncio[postgres]"
+```
+
+psycopg needs libpq. Where the system has none, install `psycopg[binary]` as
+well. The URL is a libpq connection URI, so `sslmode` and the other libpq
+parameters work as query parameters; `postgres://` and `postgresql+psycopg://`
+work too.
+
+Messages are rows of an ordinary table. A worker claims a batch with
+`FOR UPDATE SKIP LOCKED`, so any number of workers share a queue and no message
+goes to two of them, and `LISTEN/NOTIFY` wakes an idle worker as soon as
+something is published. On connect the transport creates three tables:
+`kombu_message`, `kombu_binding` and `kombu_broadcast`. It supports direct,
+topic and fanout exchanges, priorities (0 to 255, higher first), delayed
+delivery through `eta` and `countdown`, remote control (`inspect`, `control`)
+and queue `x-expires`.
+
+A message a worker claimed and did not acknowledge comes back after
+`visibility_timeout`. A worker that is alive extends that deadline for what it
+holds, so a long task does not run twice; only the messages of a worker that
+died come back.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `table_prefix` | `"kombu_"` | Prefix of the table names |
+| `schema` | search path | Schema of the tables, created if missing |
+| `create_tables` | `True` | Create the tables and indexes on connect |
+| `unlogged` | `False` | Create the tables `UNLOGGED`: faster, but PostgreSQL empties them after a crash |
+| `synchronous_commit` | server setting | `synchronous_commit` of the transport's connections, such as `"off"` |
+| `visibility_timeout` | 300 | Seconds before an unacknowledged message is delivered again |
+| `requeue_check_interval` | 1 | Seconds between the sweeps that make due and delayed messages ready |
+| `delayed_delivery_threshold` | 60 | A message whose `eta` is further away waits in the table; a nearer one goes to a worker at once, which holds it until then |
+| `polling_interval` | 2 | Longest idle wait between two looks at the queues, in case a notification was lost |
+| `delivery_limit` | 20 | Deliveries after which a message is dropped; `None` for no limit |
+| `broadcast_ttl` | 60 | Seconds a fanout message is kept for a listener that reconnects |
+| `pool_min_size`, `pool_max_size` | 1, 10 | Size of each process's connection pool |
+| `connect_timeout` | 10 | Seconds to wait for the first connection |
+
+```python
+app.config_from_object({
+    "broker_url": "postgresql://app:secret@db:5432/app",
+    "broker_transport_options": {"synchronous_commit": "off"},
+})
+```
+
+Every publish and every acknowledgement is a commit, and with the default
+settings a commit waits until its WAL record is on disk. On a local SSD that
+allows a few hundred messages a second per connection. `synchronous_commit`
+set to `"off"` raised that about tenfold in our measurements (2,000 messages
+published in 4.8 s before, 0.55 s after). A database crash can then lose the
+commits of the last fraction of a second, but the tables stay consistent: a
+lost publish never reached the worker, and a lost acknowledgement makes the
+task run again. `unlogged` gives the same speed and loses every message on a
+crash. Acknowledgements made in the same pass of the event loop share one
+`DELETE`.
+
+Each worker process holds one connection for `LISTEN` and up to
+`pool_max_size` for its queries. Count them into `max_connections`, and run a
+pooler in session mode, not transaction mode, in front of the database, since
+`LISTEN` needs the same session.
 
 ## Result backend
 

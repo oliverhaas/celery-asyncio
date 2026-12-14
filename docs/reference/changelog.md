@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- A PostgreSQL transport: `broker_url = "postgresql://..."` runs Celery on a
+  database the project already has, with no Valkey, Redis or RabbitMQ. Workers
+  claim messages with `FOR UPDATE SKIP LOCKED` and wake through
+  `LISTEN/NOTIFY`. It supports direct, topic and fanout exchanges, priorities,
+  `eta`, remote control, a visibility timeout that a live worker extends, a
+  delivery limit and optional `UNLOGGED` tables. Install it with the
+  `postgres` extra (#66)
+
 ### Fixed
 
 - Tasks that used Django's async ORM no longer log `SynchronousOnlyOperation`

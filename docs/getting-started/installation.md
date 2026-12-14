@@ -26,6 +26,9 @@ uv add celery-asyncio[valkey]
 
 # AMQP transport (RabbitMQ)
 uv add celery-asyncio[amqp]
+
+# PostgreSQL transport
+uv add celery-asyncio[postgres]
 ```
 
 ## Optional extras
