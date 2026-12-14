@@ -918,7 +918,7 @@ class Transport(BaseTransport):
     by the broker (e.g. RabbitMQ).
     """
 
-    Channel = _Channel  # type: ignore[assignment]
+    Channel = _Channel  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
     default_port = 5672
 
     driver_type = "amqp"
@@ -1042,7 +1042,7 @@ class Transport(BaseTransport):
         await self.connect()
 
         publisher_confirms = self._options.get("publisher_confirms", True)
-        aio_channel = await self._connection.channel(  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        aio_channel = await self._connection.channel(  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
             publisher_confirms=publisher_confirms,
         )
 
@@ -1051,7 +1051,7 @@ class Transport(BaseTransport):
             await aio_channel.set_qos(prefetch_count=prefetch_count)
         return aio_channel
 
-    async def create_channel(self) -> _Channel:  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    async def create_channel(self) -> _Channel:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         channel = Channel(
             await self.new_aio_channel(),
             transport=self,

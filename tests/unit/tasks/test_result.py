@@ -1,5 +1,5 @@
 import copy
-import datetime
+from datetime import UTC, datetime
 import traceback
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -455,7 +455,7 @@ class test_AsyncResult:
         assert x.worker == "foo"
         assert x.retries == 1
         assert x.queue == "celery"
-        assert isinstance(x.date_done, datetime.datetime)
+        assert isinstance(x.date_done, datetime)
         assert x.task_id == "1"
         assert x.state == "SUCCESS"
         result = self.app.AsyncResult(self.task4["id"])
@@ -472,7 +472,7 @@ class test_AsyncResult:
         ],
     )
     def test_date_done(self, utc_datetime_mock, timezone, date):
-        utc_datetime_mock.return_value = datetime.datetime(2024, 8, 24, 0, 0, 0, 0, datetime.UTC)
+        utc_datetime_mock.return_value = datetime(2024, 8, 24, 0, 0, 0, 0, UTC)
         self.app.conf.timezone = timezone
         del self.app.timezone  # reset cached timezone
 

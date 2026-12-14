@@ -388,7 +388,7 @@ class Consumer:
     async def _ensure_channel(self) -> Channel:
         """Ensure we have a channel."""
         if self._channel is None:
-            self._channel = await self._connection.default_channel()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute,call-non-callable]
+            self._channel = await self._connection.default_channel()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute,not-callable]
         return self._channel
 
     async def declare(self) -> None:

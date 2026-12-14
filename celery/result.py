@@ -2,7 +2,7 @@
 # https://github.com/celery/celery
 """Task results/state and results for groups of tasks."""
 
-import datetime
+from datetime import datetime
 import time
 import types
 from collections import deque
@@ -707,7 +707,7 @@ class AsyncResult(ResultBase):
     def date_done(self):
         """UTC date and time."""
         date_done = self._get_task_meta().get("date_done")
-        if date_done and not isinstance(date_done, datetime.datetime):
+        if date_done and not isinstance(date_done, datetime):
             return isoparse(date_done)
         return date_done
 
