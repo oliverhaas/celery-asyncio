@@ -4,6 +4,16 @@
 
 ### Added
 
+- A PostgreSQL result backend: `result_backend = "postgresql://..."` (and
+  `postgres://`) stores task results, saved groups and chords in PostgreSQL
+  through psycopg 3, so a project running the PostgreSQL broker needs no Valkey
+  or Redis for results either. Waiting callers wake through `LISTEN/NOTIFY`
+  with a polling fallback, chord headers count atomically under concurrent
+  workers, and `cleanup()` removes expired rows for `result_expires`,
+  `result_failure_expires` and `result_chord_expires`. It supports the sync and
+  async result APIs, `result_serializer`, `result_compression`,
+  `result_extended` and optional `UNLOGGED` tables. Install it with the
+  `postgres` extra (#82)
 - A PostgreSQL transport: `broker_url = "postgresql://..."` runs Celery on a
   database the project already has, with no Valkey, Redis or RabbitMQ. Workers
   claim messages with `FOR UPDATE SKIP LOCKED` and wake through

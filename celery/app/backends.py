@@ -22,6 +22,8 @@ BACKEND_ALIASES = {
     "redis": "celery.backends.valkey_redis:RedisBackend",
     "rediss": "celery.backends.valkey_redis:RedisBackend",
     "sentinel": "celery.backends.valkey_redis:SentinelBackend",
+    "postgres": "celery.backends.postgres:PostgresBackend",
+    "postgresql": "celery.backends.postgres:PostgresBackend",
     "file": "celery.backends.filesystem:FilesystemBackend",
     "disabled": "celery.backends.base:DisabledBackend",
 }

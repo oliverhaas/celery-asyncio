@@ -86,11 +86,68 @@ pooler in session mode, not transaction mode, in front of the database, since
 
 ```python
 app.config_from_object({
+    # Valkey/Redis
     "result_backend": "redis://localhost:6379/1",
+
+    # PostgreSQL
+    # "result_backend": "postgresql://user:password@localhost:5432/app",
 })
 ```
 
 Without a result backend, task return values are discarded. Set `result_extended = True` to store extra metadata (task name, args, kwargs, worker hostname).
+
+### PostgreSQL
+
+A project that already runs PostgreSQL can store task results there too, with
+no Valkey or Redis. Install the `postgres` extra, which brings psycopg 3:
+
+```bash
+uv add "celery-asyncio[postgres]"
+```
+
+The URL is a libpq connection URI, so `sslmode` and the other libpq parameters
+work as query parameters; `postgres://` and `postgresql+psycopg://` work too.
+
+On first use the backend creates three tables under an advisory lock, unless
+`create_tables` is `False`: `celery_result` holds task results and saved
+groups, and `celery_chord` and `celery_chord_part` hold chord counters and
+partial results. Payloads use the same encoding as the other key/value
+backends, so `result_serializer`, `result_compression` and `result_extended`
+work unchanged.
+
+Waiting callers (`AsyncResult.get()`, `await AsyncResult.aget()`, native group
+joins) wake through `LISTEN/NOTIFY` when a result is written, with a polling
+fallback if a notification is missed or the listener cannot connect. Rows keep
+an expiry timestamp from `result_expires`, `result_failure_expires` and
+`result_chord_expires`; expired rows are ignored on read and deleted by
+`backend.cleanup()`, which `celery beat` schedules daily through
+`celery.backend_cleanup`.
+
+Pass PostgreSQL options in `result_backend_transport_options`:
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `table_prefix` | `"celery_"` | Prefix of the table names |
+| `schema` | search path | Schema of the tables, created if missing |
+| `create_tables` | `True` | Create the tables and indexes on first use |
+| `unlogged` | `False` | Create the tables `UNLOGGED`: faster, but PostgreSQL empties them after a crash |
+| `synchronous_commit` | server setting | `synchronous_commit` of the backend's connections, such as `"off"` |
+| `polling_interval` | 2 | Longest idle wait in seconds between fallback reads while listening for notifications |
+| `pool_min_size`, `pool_max_size` | 1, 10 | Size of each pool (sync pool and per event loop async pool) |
+| `connect_timeout` | 10 | Seconds to wait for the first connection |
+
+```python
+app.config_from_object({
+    "result_backend": "postgresql://app:secret@db:5432/app",
+    "result_backend_transport_options": {"synchronous_commit": "off"},
+})
+```
+
+Each waiting caller uses one `LISTEN` connection in addition to pooled query
+connections (shared across concurrent `aget()` calls on the same event loop).
+Workers that only write results open no `LISTEN` connection. Run any connection
+pooler in session mode rather than transaction mode if callers rely on
+`LISTEN/NOTIFY`.
 
 ### Expiry
 
@@ -109,9 +166,9 @@ task. With 0 the bookkeeping of a chord that never completes, for example after
 a lost header task, is never removed. The group key keeps at least
 `result_expires`, as it can also hold a `GroupResult` saved with `save()`.
 
-Only the Valkey/Redis backend reads `result_failure_expires` and
-`result_chord_expires`. Another backend ignores `result_failure_expires` and
-warns when it is built.
+The Valkey/Redis and PostgreSQL backends read `result_failure_expires` and
+`result_chord_expires`. Other backends ignore `result_failure_expires` and
+warn when they are built.
 
 ### Transport options
 
@@ -281,8 +338,8 @@ method in a message header. `result_compression` compresses the stored result,
 which has no header, so the method is written in front of the payload instead.
 
 A compressed result is binary, so `result_compression` is only honoured by a
-backend that hands arbitrary bytes back unchanged. The Valkey/Redis, filesystem
-and cache backends do, except Valkey/Redis with `decode_responses` in its URL,
+backend that hands arbitrary bytes back unchanged. The Valkey/Redis, PostgreSQL,
+filesystem and cache backends do, except Valkey/Redis with `decode_responses` in its URL,
 set to any value, `false` included. A backend that cannot ignores the setting
 and warns once, when it is built. A client with `decode_responses` cannot read
 a result that another worker stored compressed either, so drop the parameter
