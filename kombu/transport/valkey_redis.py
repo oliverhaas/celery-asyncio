@@ -2306,7 +2306,7 @@ class Transport(BaseTransport):
     to prefer (with fallback if only one is installed).
     """
 
-    Channel = _Channel  # type: ignore[assignment]
+    Channel = _Channel  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
     default_port = 6379
 
     driver_type = "redis"
@@ -2487,7 +2487,7 @@ class Transport(BaseTransport):
         if channel in self._channels:
             self._channels.remove(channel)
 
-    async def create_channel(self) -> _Channel:  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    async def create_channel(self) -> _Channel:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         await self.connect()
         channel = Channel(self)
         async with self._lock:

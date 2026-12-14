@@ -13,7 +13,7 @@ from typing import Any
 textual_types: tuple[type, ...] = ()
 
 try:
-    from django.utils.functional import Promise  # ty: ignore[unresolved-import]
+    from django.utils.functional import Promise  # ty: ignore[import-not-found]
 
     textual_types += (Promise,)
 except ImportError:

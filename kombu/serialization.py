@@ -222,7 +222,7 @@ class SerializerRegistry:
         with _reraise_errors(EncodeError):
             # Never None in practice: this module calls _set_default_serializer
             # at import time, which fills all three defaults.
-            payload = encoder(data)  # ty: ignore[call-non-callable]
+            payload = encoder(data)  # ty: ignore[not-callable]
         return content_type, content_encoding, payload
 
     def loads(self, data, content_type, content_encoding, accept=None, force=False, _trusted_content=TRUSTED_CONTENT):

@@ -2,7 +2,7 @@
 # https://github.com/celery/celery
 """Utilities for safely pickling exceptions."""
 
-import datetime
+from datetime import date, datetime, time, timedelta
 import numbers
 import pickle
 import sys
@@ -204,14 +204,14 @@ def strtobool(term, table=None):
 
 def _datetime_to_json(dt):
     # See "Date Time String Format" in the ECMA-262 specification.
-    if isinstance(dt, datetime.datetime):
+    if isinstance(dt, datetime):
         r = dt.isoformat()
         if dt.microsecond:
             r = r[:23] + r[26:]
         if r.endswith("+00:00"):
             r = r[:-6] + "Z"
         return r
-    elif isinstance(dt, datetime.time):
+    elif isinstance(dt, time):
         r = dt.isoformat()
         if dt.microsecond:
             r = r[:12]
@@ -235,9 +235,9 @@ def jsonify(obj, builtin_types=(numbers.Real, str), key=None, keyfilter=None, un
         return [_jsonify(v) for v in obj]
     elif isinstance(obj, dict):
         return {k: _jsonify(v, key=k) for k, v in obj.items() if (keyfilter(k) if keyfilter else 1)}
-    elif isinstance(obj, (datetime.date, datetime.time)):
+    elif isinstance(obj, (date, time)):
         return _datetime_to_json(obj)
-    elif isinstance(obj, datetime.timedelta):
+    elif isinstance(obj, timedelta):
         return str(obj)
     else:
         if unknown_type_filter is None:

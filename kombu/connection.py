@@ -158,9 +158,9 @@ class Connection:
         """
         if not self.is_connected:
             await self.connect()
-        ch = await self._transport.create_channel()  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        ch = await self._transport.create_channel()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
         # Back-reference so channel.connection.client works
-        ch.connection = self  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+        ch.connection = self  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         return ch
 
     async def default_channel(self) -> Channel:

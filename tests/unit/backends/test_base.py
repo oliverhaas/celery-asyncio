@@ -215,7 +215,7 @@ class test_Backend_interface:
         assert meta["queue"] == "celery"
 
     def test_get_result_meta_format_date(self):
-        import datetime
+        from datetime import datetime
 
         self.app.conf.result_extended = True
         b1 = BaseBackend(self.app)
@@ -237,7 +237,7 @@ class test_Backend_interface:
         meta = b2._get_result_meta(
             result={"fizz": "buzz"}, state=states.SUCCESS, traceback=None, request=request, format_date=False
         )
-        assert isinstance(meta["date_done"], datetime.datetime)
+        assert isinstance(meta["date_done"], datetime)
 
 
 class test_BaseBackend_interface:

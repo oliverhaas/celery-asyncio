@@ -51,7 +51,7 @@ class LRUCache(UserDict):
     """
 
     #: Narrower than UserDict's plain dict: the LRU order comes from popitem(last=False).
-    data: OrderedDict[Any, Any]
+    data: OrderedDict[Any, Any]  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self, limit=None):
         self.limit = limit
