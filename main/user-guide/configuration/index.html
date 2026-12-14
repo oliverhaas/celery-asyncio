@@ -648,6 +648,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#postgresql_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PostgreSQL
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#expiry" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1403,6 +1414,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#postgresql_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        PostgreSQL
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#expiry" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1713,10 +1735,96 @@ pooler in session mode, not transaction mode, in front of the database, since
 <code>LISTEN</code> needs the same session.</p>
 <h2 id="result-backend">Result backend<a class="headerlink" href="#result-backend" title="Permanent link">&para;</a></h2>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="s2">"result_backend"</span><span class="p">:</span> <span class="s2">"redis://localhost:6379/1"</span><span class="p">,</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="p">})</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="c1"># Valkey/Redis</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>    <span class="s2">"result_backend"</span><span class="p">:</span> <span class="s2">"redis://localhost:6379/1"</span><span class="p">,</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>    <span class="c1"># PostgreSQL</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>    <span class="c1"># "result_backend": "postgresql://user:password@localhost:5432/app",</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="p">})</span>
 </span></code></pre></div>
 <p>Without a result backend, task return values are discarded. Set <code>result_extended = True</code> to store extra metadata (task name, args, kwargs, worker hostname).</p>
+<h3 id="postgresql_1">PostgreSQL<a class="headerlink" href="#postgresql_1" title="Permanent link">&para;</a></h3>
+<p>A project that already runs PostgreSQL can store task results there too, with
+no Valkey or Redis. Install the <code>postgres</code> extra, which brings psycopg 3:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>uv<span class="w"> </span>add<span class="w"> </span><span class="s2">"celery-asyncio[postgres]"</span>
+</span></code></pre></div>
+<p>The URL is a libpq connection URI, so <code>sslmode</code> and the other libpq parameters
+work as query parameters; <code>postgres://</code> and <code>postgresql+psycopg://</code> work too.</p>
+<p>On first use the backend creates three tables under an advisory lock, unless
+<code>create_tables</code> is <code>False</code>: <code>celery_result</code> holds task results and saved
+groups, and <code>celery_chord</code> and <code>celery_chord_part</code> hold chord counters and
+partial results. Payloads use the same encoding as the other key/value
+backends, so <code>result_serializer</code>, <code>result_compression</code> and <code>result_extended</code>
+work unchanged.</p>
+<p>Waiting callers (<code>AsyncResult.get()</code>, <code>await AsyncResult.aget()</code>, native group
+joins) wake through <code>LISTEN/NOTIFY</code> when a result is written, with a polling
+fallback if a notification is missed or the listener cannot connect. Rows keep
+an expiry timestamp from <code>result_expires</code>, <code>result_failure_expires</code> and
+<code>result_chord_expires</code>; expired rows are ignored on read and deleted by
+<code>backend.cleanup()</code>, which <code>celery beat</code> schedules daily through
+<code>celery.backend_cleanup</code>.</p>
+<p>Pass PostgreSQL options in <code>result_backend_transport_options</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Default</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>table_prefix</code></td>
+<td><code>"celery_"</code></td>
+<td>Prefix of the table names</td>
+</tr>
+<tr>
+<td><code>schema</code></td>
+<td>search path</td>
+<td>Schema of the tables, created if missing</td>
+</tr>
+<tr>
+<td><code>create_tables</code></td>
+<td><code>True</code></td>
+<td>Create the tables and indexes on first use</td>
+</tr>
+<tr>
+<td><code>unlogged</code></td>
+<td><code>False</code></td>
+<td>Create the tables <code>UNLOGGED</code>: faster, but PostgreSQL empties them after a crash</td>
+</tr>
+<tr>
+<td><code>synchronous_commit</code></td>
+<td>server setting</td>
+<td><code>synchronous_commit</code> of the backend's connections, such as <code>"off"</code></td>
+</tr>
+<tr>
+<td><code>polling_interval</code></td>
+<td>2</td>
+<td>Longest idle wait in seconds between fallback reads while listening for notifications</td>
+</tr>
+<tr>
+<td><code>pool_min_size</code>, <code>pool_max_size</code></td>
+<td>1, 10</td>
+<td>Size of each pool (sync pool and per event loop async pool)</td>
+</tr>
+<tr>
+<td><code>connect_timeout</code></td>
+<td>10</td>
+<td>Seconds to wait for the first connection</td>
+</tr>
+</tbody>
+</table>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="s2">"result_backend"</span><span class="p">:</span> <span class="s2">"postgresql://app:secret@db:5432/app"</span><span class="p">,</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="s2">"result_backend_transport_options"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"synchronous_commit"</span><span class="p">:</span> <span class="s2">"off"</span><span class="p">},</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="p">})</span>
+</span></code></pre></div>
+<p>Each waiting caller uses one <code>LISTEN</code> connection in addition to pooled query
+connections (shared across concurrent <code>aget()</code> calls on the same event loop).
+Workers that only write results open no <code>LISTEN</code> connection. Run any connection
+pooler in session mode rather than transaction mode if callers rely on
+<code>LISTEN/NOTIFY</code>.</p>
 <h3 id="expiry">Expiry<a class="headerlink" href="#expiry" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -1751,9 +1859,9 @@ runs its body, so set <code>result_chord_expires</code> longer than the slowest 
 task. With 0 the bookkeeping of a chord that never completes, for example after
 a lost header task, is never removed. The group key keeps at least
 <code>result_expires</code>, as it can also hold a <code>GroupResult</code> saved with <code>save()</code>.</p>
-<p>Only the Valkey/Redis backend reads <code>result_failure_expires</code> and
-<code>result_chord_expires</code>. Another backend ignores <code>result_failure_expires</code> and
-warns when it is built.</p>
+<p>The Valkey/Redis and PostgreSQL backends read <code>result_failure_expires</code> and
+<code>result_chord_expires</code>. Other backends ignore <code>result_failure_expires</code> and
+warn when they are built.</p>
 <h3 id="transport-options">Transport options<a class="headerlink" href="#transport-options" title="Permanent link">&para;</a></h3>
 <p><code>result_backend_transport_options</code> is passed through to the backend. The
 Valkey/Redis backend reads one key of its own:</p>
@@ -1778,11 +1886,11 @@ exception type when it drops a connection, and the retry machinery only knows
 the client library's types. List those here so they are retried instead of
 surfacing as a hard failure. An entry that does not resolve to an exception
 class is skipped with a warning rather than failing backend construction:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="s2">"result_backend_transport_options"</span><span class="p">:</span> <span class="p">{</span>
-</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>        <span class="s2">"additional_connection_errors"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"mypackage.errors.ProxyDisconnected"</span><span class="p">],</span>
-</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="p">},</span>
-</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>    <span class="s2">"result_backend_transport_options"</span><span class="p">:</span> <span class="p">{</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>        <span class="s2">"additional_connection_errors"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"mypackage.errors.ProxyDisconnected"</span><span class="p">],</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="p">},</span>
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a><span class="p">})</span>
 </span></code></pre></div>
 <h2 id="pool-sizing">Pool sizing<a class="headerlink" href="#pool-sizing" title="Permanent link">&para;</a></h2>
 <p>The asyncio pool is sized by three settings, not by <code>worker_concurrency</code>:</p>
@@ -2035,25 +2143,25 @@ whose scheduler hangs stops answering, so a liveness probe can run
 embedded in a worker (<code>-B</code>) does not answer, because the worker answers for the
 process.</p>
 <h2 id="serialization">Serialization<a class="headerlink" href="#serialization" title="Permanent link">&para;</a></h2>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="s2">"task_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>       <span class="c1"># json, pickle, msgpack, yaml</span>
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="s2">"result_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>    <span class="s2">"accept_content"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"json"</span><span class="p">],</span>
-</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>    <span class="s2">"task_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>       <span class="c1"># json, pickle, msgpack, yaml</span>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="s2">"result_serializer"</span><span class="p">:</span> <span class="s2">"json"</span><span class="p">,</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="s2">"accept_content"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"json"</span><span class="p">],</span>
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="p">})</span>
 </span></code></pre></div>
 <h3 id="compression">Compression<a class="headerlink" href="#compression" title="Permanent link">&para;</a></h3>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>    <span class="s2">"task_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>      <span class="c1"># gzip, bzip2, lzma, zstd</span>
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="s2">"result_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>
-</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>    <span class="s2">"task_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>      <span class="c1"># gzip, bzip2, lzma, zstd</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>    <span class="s2">"result_compression"</span><span class="p">:</span> <span class="s2">"gzip"</span><span class="p">,</span>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="p">})</span>
 </span></code></pre></div>
 <p><code>brotli</code> joins that list when the <code>brotli</code> extra is installed.</p>
 <p><code>task_compression</code> compresses the task message body, and the broker carries the
 method in a message header. <code>result_compression</code> compresses the stored result,
 which has no header, so the method is written in front of the payload instead.</p>
 <p>A compressed result is binary, so <code>result_compression</code> is only honoured by a
-backend that hands arbitrary bytes back unchanged. The Valkey/Redis, filesystem
-and cache backends do, except Valkey/Redis with <code>decode_responses</code> in its URL,
+backend that hands arbitrary bytes back unchanged. The Valkey/Redis, PostgreSQL,
+filesystem and cache backends do, except Valkey/Redis with <code>decode_responses</code> in its URL,
 set to any value, <code>false</code> included. A backend that cannot ignores the setting
 and warns once, when it is built. A client with <code>decode_responses</code> cannot read
 a result that another worker stored compressed either, so drop the parameter
@@ -2064,27 +2172,27 @@ compression configured can still read a compressed result. Roll the setting out
 to readers first if writers and readers run different versions.</p>
 <p>An unrecognised method raises <code>ImproperlyConfigured</code> when the backend is built.</p>
 <h2 id="task-autodiscovery">Task autodiscovery<a class="headerlink" href="#task-autodiscovery" title="Permanent link">&para;</a></h2>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">app</span> <span class="o">=</span> <span class="n">Celery</span><span class="p">(</span><span class="s2">"myapp"</span><span class="p">)</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="s2">"include"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"myapp.tasks"</span><span class="p">,</span> <span class="s2">"myapp.other_tasks"</span><span class="p">],</span>
-</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="p">})</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">app</span> <span class="o">=</span> <span class="n">Celery</span><span class="p">(</span><span class="s2">"myapp"</span><span class="p">)</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">app</span><span class="o">.</span><span class="n">config_from_object</span><span class="p">({</span>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>    <span class="s2">"include"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"myapp.tasks"</span><span class="p">,</span> <span class="s2">"myapp.other_tasks"</span><span class="p">],</span>
+</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="p">})</span>
 </span></code></pre></div>
 <p>Or with Django:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">app</span><span class="o">.</span><span class="n">autodiscover_tasks</span><span class="p">()</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">app</span><span class="o">.</span><span class="n">autodiscover_tasks</span><span class="p">()</span>
 </span></code></pre></div>
 <h2 id="cli-options">CLI options<a class="headerlink" href="#cli-options" title="Permanent link">&para;</a></h2>
-<div class="language-console highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="go">celery -A app worker [OPTIONS]</span>
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>
-</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="go">Options:</span>
-</span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a><span class="go">  --loglevel=INFO          Log level (DEBUG, INFO, WARNING, ERROR)</span>
-</span><span id="__span-9-5"><a id="__codelineno-9-5" name="__codelineno-9-5" href="#__codelineno-9-5"></a><span class="go">  -E / --task-events       Enable task events for Flower</span>
-</span><span id="__span-9-6"><a id="__codelineno-9-6" name="__codelineno-9-6" href="#__codelineno-9-6"></a><span class="go">  --loop-workers=N         Number of async loop workers (default: 1)</span>
-</span><span id="__span-9-7"><a id="__codelineno-9-7" name="__codelineno-9-7" href="#__codelineno-9-7"></a><span class="go">  --loop-concurrency=N     Max concurrent async tasks per loop worker (default: 10)</span>
-</span><span id="__span-9-8"><a id="__codelineno-9-8" name="__codelineno-9-8" href="#__codelineno-9-8"></a><span class="go">  --sync-workers=N         Number of sync worker threads (default: 1)</span>
-</span><span id="__span-9-9"><a id="__codelineno-9-9" name="__codelineno-9-9" href="#__codelineno-9-9"></a><span class="go">  -c / --concurrency=N     Sizes the prefetch count, not the pool (default: the pool's slots)</span>
-</span><span id="__span-9-10"><a id="__codelineno-9-10" name="__codelineno-9-10" href="#__codelineno-9-10"></a><span class="go">  --max-tasks-per-child=N  Restart after N tasks</span>
-</span><span id="__span-9-11"><a id="__codelineno-9-11" name="__codelineno-9-11" href="#__codelineno-9-11"></a><span class="go">  --max-memory-per-child=N Restart if RSS exceeds N KiB</span>
-</span><span id="__span-9-12"><a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a><span class="go">  --prefetch-multiplier=N  Prefetch count per concurrency slot (default: 4)</span>
+<div class="language-console highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="go">celery -A app worker [OPTIONS]</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>
+</span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="go">Options:</span>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="go">  --loglevel=INFO          Log level (DEBUG, INFO, WARNING, ERROR)</span>
+</span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="go">  -E / --task-events       Enable task events for Flower</span>
+</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a><span class="go">  --loop-workers=N         Number of async loop workers (default: 1)</span>
+</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a><span class="go">  --loop-concurrency=N     Max concurrent async tasks per loop worker (default: 10)</span>
+</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a><span class="go">  --sync-workers=N         Number of sync worker threads (default: 1)</span>
+</span><span id="__span-11-9"><a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a><span class="go">  -c / --concurrency=N     Sizes the prefetch count, not the pool (default: the pool's slots)</span>
+</span><span id="__span-11-10"><a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a><span class="go">  --max-tasks-per-child=N  Restart after N tasks</span>
+</span><span id="__span-11-11"><a id="__codelineno-11-11" name="__codelineno-11-11" href="#__codelineno-11-11"></a><span class="go">  --max-memory-per-child=N Restart if RSS exceeds N KiB</span>
+</span><span id="__span-11-12"><a id="__codelineno-11-12" name="__codelineno-11-12" href="#__codelineno-11-12"></a><span class="go">  --prefetch-multiplier=N  Prefetch count per concurrency slot (default: 4)</span>
 </span></code></pre></div>
 
 

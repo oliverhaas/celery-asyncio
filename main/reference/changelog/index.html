@@ -2270,6 +2270,16 @@
 <h2 id="unreleased">Unreleased<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
+<li>A PostgreSQL result backend: <code>result_backend = "postgresql://..."</code> (and
+  <code>postgres://</code>) stores task results, saved groups and chords in PostgreSQL
+  through psycopg 3, so a project running the PostgreSQL broker needs no Valkey
+  or Redis for results either. Waiting callers wake through <code>LISTEN/NOTIFY</code>
+  with a polling fallback, chord headers count atomically under concurrent
+  workers, and <code>cleanup()</code> removes expired rows for <code>result_expires</code>,
+  <code>result_failure_expires</code> and <code>result_chord_expires</code>. It supports the sync and
+  async result APIs, <code>result_serializer</code>, <code>result_compression</code>,
+  <code>result_extended</code> and optional <code>UNLOGGED</code> tables. Install it with the
+  <code>postgres</code> extra (#82)</li>
 <li>A PostgreSQL transport: <code>broker_url = "postgresql://..."</code> runs Celery on a
   database the project already has, with no Valkey, Redis or RabbitMQ. Workers
   claim messages with <code>FOR UPDATE SKIP LOCKED</code> and wake through
