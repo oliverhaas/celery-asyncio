@@ -11,7 +11,7 @@ from celery.backends.postgres import MAX_CHANNEL_LENGTH, PostgresBackend
 from celery.exceptions import ImproperlyConfigured, TimeoutError
 
 psycopg = pytest.importorskip("psycopg")
-from psycopg_pool import PoolTimeout
+from psycopg_pool import PoolClosed, PoolTimeout
 
 
 def _make_app(**conf):
@@ -121,6 +121,7 @@ def test_exception_safe_to_retry_matches_connection_errors():
     assert backend.exception_safe_to_retry(psycopg.OperationalError("lost")) is True
     assert backend.exception_safe_to_retry(psycopg.InterfaceError("closed")) is True
     assert backend.exception_safe_to_retry(PoolTimeout("busy")) is True
+    assert backend.exception_safe_to_retry(PoolClosed("closed")) is False
     assert backend.exception_safe_to_retry(OSError("reset")) is True
     assert backend.exception_safe_to_retry(psycopg.ProgrammingError("syntax")) is False
     assert backend.exception_safe_to_retry(ValueError("bad")) is False
@@ -164,3 +165,15 @@ def test_wait_for_zero_timeout_checks_once_without_opening_listener(monkeypatch)
         backend.wait_for("task-3", timeout=0)
 
     open_listener.assert_not_called()
+
+
+def test_listener_closes_its_connection_when_listen_fails(monkeypatch):
+    backend = PostgresBackend(app=_make_app(), url="postgresql://localhost/test")
+    conn = MagicMock()
+    conn.execute.side_effect = psycopg.errors.FeatureNotSupported("LISTEN is not supported")
+    monkeypatch.setattr(pg_backend.psycopg.Connection, "connect", lambda *_args, **_kwargs: conn)
+    monkeypatch.setattr(backend, "get_task_meta", lambda _tid: {"status": states.PENDING, "result": None})
+
+    with pytest.raises(psycopg.errors.FeatureNotSupported):
+        backend.wait_for("task-4", timeout=5, interval=0.05)
+    conn.close.assert_called_once()

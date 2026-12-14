@@ -168,6 +168,9 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         return self.prepare_expires(self._failure_expires)
 
     def exception_safe_to_retry(self, exc: BaseException) -> bool:
+        # PoolClosed is an OperationalError, but a retry would open a new pool after close().
+        if PoolClosed is not None and isinstance(exc, PoolClosed):
+            return False
         return isinstance(exc, self.connection_errors)
 
     def on_task_call(self, producer: Any, task_id: Any) -> dict[str, Any]:
@@ -611,11 +614,13 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             conn = psycopg.Connection.connect(self.url, **connect_kwargs)
             conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(self.result_channel)))
             return conn
-        except self.connection_errors:
-            logger.warning("Could not open PostgreSQL result listener; falling back to polling.", exc_info=True)
+        except BaseException as exc:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
+            if not isinstance(exc, self.connection_errors):
+                raise
+            logger.warning("Could not open PostgreSQL result listener; falling back to polling.", exc_info=True)
             return None
 
     def wait_for_pending(
@@ -1239,7 +1244,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     ) -> tuple[str | None, list[bytes] | None]:
         chord_ttl = self._chord_expires_seconds()
         group_key = _id_to_str(self.get_key_for_group(gid))
-        group_ttl = max(chord_ttl, float(self.expires)) if chord_ttl and self.expires else 0.0
+        group_ttl = max(chord_ttl, float(self.expires or 0)) if chord_ttl else 0.0
         with self._get_sync_pool().connection() as conn, conn.transaction():
             # Locking the chord row serializes concurrent header returns for this group.
             size, total_diff, done = conn.execute(
@@ -1260,7 +1265,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             )
             conn.execute(self._sql.chord_touch_parts, {"gid": gid, "expires": chord_ttl})
             if group_ttl:
-                conn.execute(self._sql.expire, {"key": group_key, "expires": group_ttl})
+                conn.execute(self._sql.chord_extend_group, {"key": group_key, "expires": group_ttl})
             if size is None:
                 return None, None
             ready_count = conn.execute(self._sql.chord_count_parts, {"gid": gid}).fetchone()[0]
@@ -1285,7 +1290,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     ) -> tuple[str | None, list[bytes] | None]:
         chord_ttl = self._chord_expires_seconds()
         group_key = _id_to_str(self.get_key_for_group(gid))
-        group_ttl = max(chord_ttl, float(self.expires)) if chord_ttl and self.expires else 0.0
+        group_ttl = max(chord_ttl, float(self.expires or 0)) if chord_ttl else 0.0
         pool = await self._get_async_pool()
         async with pool.connection() as conn, conn.transaction():
             cursor = await conn.execute(
@@ -1307,7 +1312,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             )
             await conn.execute(self._sql.chord_touch_parts, {"gid": gid, "expires": chord_ttl})
             if group_ttl:
-                await conn.execute(self._sql.expire, {"key": group_key, "expires": group_ttl})
+                await conn.execute(self._sql.chord_extend_group, {"key": group_key, "expires": group_ttl})
             if size is None:
                 return None, None
             cursor = await conn.execute(self._sql.chord_count_parts, {"gid": gid})
@@ -1326,10 +1331,15 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             rows = await cursor.fetchall()
             return claim, [bytes(row[0]) for row in rows]
 
-    def _release_chord_claim_sync(self, gid: str, claim: str, *, clear_parts: bool) -> None:
+    def _release_chord_claim_sync(self, gid: str, claim: str, *, finished: bool, clear_parts: bool) -> None:
+        """Give up the dispatch claim; ``finished`` also ends the chord, so a late header copy cannot run it."""
         done_ttl = self._chord_done_expires()
         try:
             with self._get_sync_pool().connection() as conn, conn.transaction():
+                if not finished:
+                    # Interrupted before the body went out: a redelivered header task can dispatch it.
+                    conn.execute(self._sql.chord_drop_claim, {"gid": gid, "claim": claim})
+                    return
                 released = conn.execute(
                     self._sql.chord_release,
                     {
@@ -1350,11 +1360,16 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         if not released:
             logger.warning("Chord %r lost its dispatch claim before cleanup", gid)
 
-    async def _release_chord_claim_async(self, gid: str, claim: str, *, clear_parts: bool) -> None:
+    async def _release_chord_claim_async(self, gid: str, claim: str, *, finished: bool, clear_parts: bool) -> None:
+        """Give up the dispatch claim; ``finished`` also ends the chord, so a late header copy cannot run it."""
         done_ttl = self._chord_done_expires()
         try:
             pool = await self._get_async_pool()
             async with pool.connection() as conn, conn.transaction():
+                if not finished:
+                    # Interrupted before the body went out: a redelivered header task can dispatch it.
+                    await conn.execute(self._sql.chord_drop_claim, {"gid": gid, "claim": claim})
+                    return
                 cursor = await conn.execute(
                     self._sql.chord_release,
                     {
@@ -1408,7 +1423,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         if claim is None:
             return None
 
-        join_failed = False
+        join_failed = finished = False
         callback = maybe_signature(request.chord, app=app)
         try:
             header_result = GroupResult.restore(gid_str, app=app)
@@ -1436,18 +1451,25 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 callback.delay(resl)
             except Exception as exc:
                 logger.exception("Chord callback for %r raised: %r", request.group, exc)
-                return self.chord_error_from_stack(callback, ChordError(f"Callback error: {exc!r}"))
+                failed = self.chord_error_from_stack(callback, ChordError(f"Callback error: {exc!r}"))
+                finished = True
+                return failed
+            finished = True
         except ChordError as exc:
             join_failed = True
             logger.exception("Chord %r raised: %r", request.group, exc)
-            return self.chord_error_from_stack(callback, exc)
+            failed = self.chord_error_from_stack(callback, exc)
+            finished = True
+            return failed
         except Exception as exc:
             join_failed = True
             logger.exception("Chord %r raised: %r", request.group, exc)
-            return self.chord_error_from_stack(callback, ChordError(f"Join error: {exc!r}"))
+            failed = self.chord_error_from_stack(callback, ChordError(f"Join error: {exc!r}"))
+            finished = True
+            return failed
         finally:
             if claim is not None:
-                self._release_chord_claim_sync(gid_str, claim, clear_parts=not join_failed)
+                self._release_chord_claim_sync(gid_str, claim, finished=finished, clear_parts=not join_failed)
         return None
 
     async def aon_chord_part_return(
@@ -1475,7 +1497,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         if claim is None:
             return None
 
-        join_failed = False
+        join_failed = finished = False
         callback = maybe_signature(request.chord, app=app)
         try:
             header_result = await self.arestore_group(gid_str)
@@ -1509,18 +1531,25 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 await callback.adelay(resl)
             except Exception as exc:
                 logger.exception("Chord callback for %r raised: %r", request.group, exc)
-                return await self._achord_error_from_stack(callback, ChordError(f"Callback error: {exc!r}"))
+                failed = await self._achord_error_from_stack(callback, ChordError(f"Callback error: {exc!r}"))
+                finished = True
+                return failed
+            finished = True
         except ChordError as exc:
             join_failed = True
             logger.exception("Chord %r raised: %r", request.group, exc)
-            return await self._achord_error_from_stack(callback, exc)
+            failed = await self._achord_error_from_stack(callback, exc)
+            finished = True
+            return failed
         except Exception as exc:
             join_failed = True
             logger.exception("Chord %r raised: %r", request.group, exc)
-            return await self._achord_error_from_stack(callback, ChordError(f"Join error: {exc!r}"))
+            failed = await self._achord_error_from_stack(callback, ChordError(f"Join error: {exc!r}"))
+            finished = True
+            return failed
         finally:
             if claim is not None:
-                await self._release_chord_claim_async(gid_str, claim, clear_parts=not join_failed)
+                await self._release_chord_claim_async(gid_str, claim, finished=finished, clear_parts=not join_failed)
         return None
 
 
@@ -1876,7 +1905,9 @@ class _Statements:
             "  done = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN false ELSE {chord}.done END,"
-            "  expires_at = EXCLUDED.expires_at"
+            "  expires_at = CASE"
+            "   WHEN {chord}.done AND ({chord}.expires_at IS NULL OR {chord}.expires_at > now())"
+            "   THEN {chord}.expires_at ELSE EXCLUDED.expires_at END"
         )
         self.chord_lock_and_touch = q(
             "INSERT INTO {chord} (group_id, expires_at)"
@@ -1947,8 +1978,21 @@ class _Statements:
             " WHERE group_id = %(gid)s"
             "  AND NOT done"
             "  AND size IS NOT NULL"
-            "  AND (claim_token = %(claim)s OR claim_token IS NULL OR claim_expires_at <= now())"
+            # A lapsed claim keeps its token until another worker takes over.
+            # A NULL token means set_chord_size started a new run of a reused group id.
+            "  AND claim_token = %(claim)s"
             " RETURNING group_id"
+        )
+        self.chord_drop_claim = q(
+            "UPDATE {chord} SET claim_token = NULL, claim_expires_at = NULL"
+            " WHERE group_id = %(gid)s AND claim_token = %(claim)s"
+        )
+        # Keeps a complex chord's GroupResult as long as its chord, and never
+        # shortens a row or gives an expiry to a permanent one.
+        self.chord_extend_group = q(
+            "UPDATE {result}"
+            " SET expires_at = GREATEST(expires_at, now() + %(expires)s * interval '1 second')"
+            " WHERE key = %(key)s AND expires_at > now()"
         )
         self.chord_release = q(
             "UPDATE {chord}"

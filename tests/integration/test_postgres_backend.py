@@ -1262,3 +1262,138 @@ async def test_aon_chord_part_return_failure_does_not_block_event_loop(make_app,
         assert (await backend.aget_task_meta(body_id, cache=False))["status"] == states.FAILURE
     finally:
         await backend.aclose()
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_chord_cancelled_before_dispatch_runs_when_the_header_task_comes_back(make_app, prefix):
+    app = make_app()
+    backend = app.backend
+    group_id = str(uuid.uuid4())
+    dispatched = []
+
+    @app.task(name="test.pg.cancelled_body")
+    def body_task(values):
+        return values
+
+    async def cancelled(args=(), _kwargs=None, **_options):
+        raise asyncio.CancelledError
+
+    async def delivered(args=(), _kwargs=None, **_options):
+        dispatched.append(args[0])
+
+    task_id = str(uuid.uuid4())
+    try:
+        await backend.aset_chord_size(group_id, 1)
+        body_task.aapply_async = cancelled
+        with pytest.raises(asyncio.CancelledError):
+            await backend.aon_chord_part_return(
+                Context(id=task_id, group=group_id, group_index=0, chord=body_task.s()), states.SUCCESS, "a"
+            )
+        body_task.aapply_async = delivered
+        await backend.aon_chord_part_return(
+            Context(id=task_id, group=group_id, group_index=0, chord=body_task.s()), states.SUCCESS, "a"
+        )
+
+        assert dispatched == [["a"]]
+    finally:
+        await backend.aclose()
+
+
+def test_chord_stalled_worker_does_not_take_over_the_next_run_of_a_reused_group(make_app, prefix, monkeypatch):
+    app = make_app()
+    backend = app.backend
+    group_id = str(uuid.uuid4())
+    dispatched = []
+    claimed, resume = threading.Event(), threading.Event()
+    restore = GroupResult.restore
+
+    def stall_in_worker_a(*args, **kwargs):
+        if threading.current_thread().name == "worker-a":
+            claimed.set()
+            resume.wait(5)
+        return restore(*args, **kwargs)
+
+    monkeypatch.setattr(GroupResult, "restore", staticmethod(stall_in_worker_a))
+
+    @app.task(name="test.pg.stalled_body")
+    def body_task(values):
+        return values
+
+    body_task.apply_async = lambda args=(), _kwargs=None, **_options: dispatched.append(args[0])
+    callback = body_task.s()
+    first_part = Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=callback)
+
+    backend.set_chord_size(group_id, 1)
+    worker_a = threading.Thread(
+        target=backend.on_chord_part_return, args=(first_part, states.SUCCESS, "run-1"), name="worker-a"
+    )
+    worker_a.start()
+    assert claimed.wait(5)
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
+        conn.execute(
+            f"UPDATE \"{prefix}chord\" SET claim_expires_at = now() - interval '1 second' WHERE group_id = %s",
+            (group_id,),
+        )
+    backend.on_chord_part_return(first_part, states.SUCCESS, "run-1")
+    backend.set_chord_size(group_id, 1)
+    resume.set()
+    worker_a.join(5)
+    backend.on_chord_part_return(
+        Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=callback), states.SUCCESS, "run-2"
+    )
+
+    assert dispatched == [["run-1"], ["run-2"]]
+
+
+def test_chord_part_keeps_a_complex_header_alive_with_permanent_results(make_app, prefix):
+    app = make_app(result_expires=None, result_chord_expires=60)
+    backend = app.backend
+    group_id = str(uuid.uuid4())
+    t0, t1, t2 = (str(uuid.uuid4()) for _ in range(3))
+    inner = GroupResult(str(uuid.uuid4()), [AsyncResult(t0, app=app), AsyncResult(t1, app=app)], app=app)
+
+    @app.task(name="test.pg.complex_body")
+    def body_task(values):
+        return values
+
+    backend.apply_chord((group_id, [inner, AsyncResult(t2, app=app)]), body_task.s())
+    backend.set_chord_size(group_id, 3)
+    group_key = backend.get_key_for_group(group_id).decode()
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
+        conn.execute(
+            f"UPDATE \"{prefix}result\" SET expires_at = now() + interval '1 second' WHERE key = %s", (group_key,)
+        )
+
+    backend.on_chord_part_return(
+        Context(id=t2, group=group_id, group_index=1, chord=body_task.s()), states.SUCCESS, "c"
+    )
+
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
+        remaining = conn.execute(
+            f'SELECT extract(epoch FROM expires_at - now()) FROM "{prefix}result" WHERE key = %s', (group_key,)
+        ).fetchone()[0]
+    assert remaining > 50
+
+
+def test_add_to_chord_keeps_the_expiry_of_a_finished_chord(make_app, prefix):
+    app = make_app(result_chord_expires=10)
+    backend = app.backend
+    group_id = str(uuid.uuid4())
+
+    @app.task(name="test.pg.add_after_done_body")
+    def body_task(values):
+        return values
+
+    body_task.apply_async = lambda args=(), _kwargs=None, **_options: None
+    backend.set_chord_size(group_id, 1)
+    backend.on_chord_part_return(
+        Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=body_task.s()), states.SUCCESS, "a"
+    )
+
+    backend.add_to_chord(group_id, AsyncResult(str(uuid.uuid4()), app=app))
+
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
+        remaining = conn.execute(
+            f'SELECT extract(epoch FROM expires_at - now()) FROM "{prefix}chord" WHERE group_id = %s', (group_id,)
+        ).fetchone()[0]
+    assert remaining > 200
