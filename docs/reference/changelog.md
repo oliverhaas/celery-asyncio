@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Tasks that used Django's async ORM no longer log `SynchronousOnlyOperation`
+  from the Django fixup when they finish. The async ORM leaves a sync
+  connection wrapper with nothing open, and closing it inside the event loop
+  raised, which also skipped closing the caches. Wrappers without an open
+  connection are now skipped (#83)
+
 ## v6.0.0a7
 
 Sweeps of the main branches of upstream Celery and Kombu for fixes that still
