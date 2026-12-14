@@ -108,6 +108,18 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 12
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kombu_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7
 
@@ -157,3 +169,14 @@ jobs:
           tests/integration/test_quorum_queue_qos_cluster_simulation.py
           tests/integration/test_rabbitmq_chord_unlock_routing.py
           -q --no-cov --timeout=300 -p no:xdist
+
+      # Serial for the same reason: the tables are shared by every worker.
+      - name: Run celery integration tests against PostgreSQL
+        timeout-minutes: 20
+        env:
+          TEST_BROKER: postgresql://postgres:postgres@localhost:5432/kombu_test
+        run: >-
+          uv run pytest
+          tests/integration/test_tasks.py
+          tests/integration/test_inspect.py
+          -q --no-cov --timeout=300 -p no:xdist -m "not global_pubsub"

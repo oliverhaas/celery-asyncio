@@ -47,6 +47,7 @@ def _get_transport_class(scheme: str) -> type[BaseTransport]:
         from .transport.amqp import Transport as AMQPTransport
         from .transport.filesystem import Transport as FilesystemTransport
         from .transport.memory import Transport as MemoryTransport
+        from .transport.postgres import Transport as PostgresTransport
         from .transport.valkey_redis import Transport as RedisTransport
 
         TRANSPORT_REGISTRY["amqp"] = AMQPTransport
@@ -57,6 +58,9 @@ def _get_transport_class(scheme: str) -> type[BaseTransport]:
         TRANSPORT_REGISTRY["rediss"] = RedisTransport
         TRANSPORT_REGISTRY["memory"] = MemoryTransport
         TRANSPORT_REGISTRY["filesystem"] = FilesystemTransport
+        TRANSPORT_REGISTRY["postgres"] = PostgresTransport
+        TRANSPORT_REGISTRY["postgresql"] = PostgresTransport
+        TRANSPORT_REGISTRY["postgresql+psycopg"] = PostgresTransport
 
     if scheme not in TRANSPORT_REGISTRY:
         raise ValueError(

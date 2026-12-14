@@ -14,8 +14,12 @@ pytestmark = pytest.mark.asyncio(loop_scope="function")
 
 AMQP_URL = os.environ.get("KOMBU_TEST_AMQP_URL", "amqp://guest:guest@localhost:5672//")
 REDIS_URL = os.environ.get("KOMBU_TEST_REDIS_URL", "redis://localhost:6379/15")
+POSTGRES_URL = os.environ.get(
+    "KOMBU_TEST_POSTGRES_URL",
+    "postgresql://postgres:postgres@localhost:5432/kombu_test",
+)
 
-URLS = {"amqp": AMQP_URL, "redis": REDIS_URL}
+URLS = {"amqp": AMQP_URL, "postgres": POSTGRES_URL, "redis": REDIS_URL}
 
 
 def name(prefix):
