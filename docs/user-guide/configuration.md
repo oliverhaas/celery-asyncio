@@ -45,19 +45,19 @@ died come back.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `table_prefix` | `"kombu_"` | Prefix of the table names |
+| `table_prefix` | `"kombu_"` | Prefix of the table names, at most 46 bytes |
 | `schema` | search path | Schema of the tables, created if missing |
 | `create_tables` | `True` | Create the tables and indexes on connect |
 | `unlogged` | `False` | Create the tables `UNLOGGED`: faster, but PostgreSQL empties them after a crash |
 | `synchronous_commit` | server setting | `synchronous_commit` of the transport's connections, such as `"off"` |
 | `visibility_timeout` | 300 | Seconds before an unacknowledged message is delivered again |
-| `requeue_check_interval` | 1 | Seconds between the sweeps that make due and delayed messages ready |
+| `requeue_check_interval` | 1 | Seconds between the sweeps that make due and delayed messages ready; at most a third of `visibility_timeout` |
 | `delayed_delivery_threshold` | 60 | A message whose `eta` is further away waits in the table; a nearer one goes to a worker at once, which holds it until then |
 | `polling_interval` | 2 | Longest idle wait between two looks at the queues, in case a notification was lost |
-| `delivery_limit` | 20 | Deliveries after which a message is dropped; `None` for no limit |
+| `delivery_limit` | 20 | Deliveries after which a message is dropped, a positive integer; `None` for no limit |
 | `broadcast_ttl` | 60 | Seconds a fanout message is kept for a listener that reconnects |
 | `pool_min_size`, `pool_max_size` | 1, 10 | Size of each process's connection pool |
-| `connect_timeout` | 10 | Seconds to wait for the first connection |
+| `connect_timeout` | 10 | Seconds to wait for a connection |
 
 ```python
 app.config_from_object({

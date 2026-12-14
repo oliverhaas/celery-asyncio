@@ -15,6 +15,7 @@ import pytest
 
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import InconsistencyError
+from kombu.transport.postgres import Transport
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -241,6 +242,73 @@ class TestRejectAndRedelivery:
         assert received == []
         assert rows(prefix) == 0
 
+    async def test_get_drops_a_message_over_the_delivery_limit(self, connect, prefix):
+        conn = await connect(delivery_limit=1)
+        queue = direct_queue()
+        await publish(conn, queue, {"n": 1})
+        channel = await conn.default_channel()
+        await (await channel.get(queue.name)).reject(requeue=True)
+
+        assert await channel.get(queue.name) is None
+        assert rows(prefix) == 0
+
+    async def test_prefetched_messages_put_back_unseen_do_not_count_as_delivered(self, connect):
+        conn = await connect(delivery_limit=1)
+        queue = direct_queue()
+        await publish(conn, queue, {"n": 1}, {"n": 2}, {"n": 3})
+        assert len(await consume(conn, queue, 1, prefetch_count=5)) == 1
+
+        received = await consume(conn, queue, 2, prefetch_count=5)
+
+        assert [body for body, _ in received] == [{"n": 2}, {"n": 3}]
+        assert [message.delivery_info["redelivered"] for _, message in received] == [False, False]
+
+    async def test_a_message_the_channel_let_go_of_returns_while_it_holds_another(self, connect):
+        options = {"visibility_timeout": 1, "requeue_check_interval": 0.2}
+        holder = await connect(**options)
+        other = await connect(**options)
+        queue = direct_queue()
+        await publish(holder, queue, {"n": 1}, {"n": 2})
+        assert len(await consume(holder, queue, 1, ack=False, prefetch_count=1)) == 1
+        channel = await holder.default_channel()
+        await channel.basic_recover(requeue=False)
+        assert await channel.get(queue.name) is not None
+
+        received = await consume(other, queue, 1, timeout=5)
+
+        assert [body for body, _ in received] == [{"n": 1}]
+
+    async def test_a_no_ack_consumer_leaves_the_messages_it_has_not_received(self, connect, prefix):
+        conn = await connect()
+        queue = direct_queue()
+        await publish(conn, queue, *({"n": n} for n in range(5)))
+        received = []
+        consumer = conn.Consumer(
+            [queue], callbacks=[lambda body, message: received.append(body)], no_ack=True, prefetch_count=10
+        )
+        await consumer.consume()
+        await conn.drain_events(timeout=5)
+        await consumer.cancel()
+
+        assert received == [{"n": 0}]
+        assert rows(prefix) == 4
+
+    async def test_a_channel_with_ack_and_no_ack_consumers_claims_from_either(self, connect):
+        conn = await connect()
+        acked, unacked = direct_queue("acked"), direct_queue("unacked")
+        await publish(conn, acked, {"n": 1})
+        channel = await conn.default_channel()
+        await unacked.declare(channel)
+        received = []
+        for queue, no_ack in ((acked, False), (unacked, True)):
+            consumer = conn.Consumer(
+                [queue], channel=channel, callbacks=[lambda body, message: received.append(body)], no_ack=no_ack
+            )
+            await consumer.consume()
+
+        assert await channel.drain_events(timeout=0) is True
+        assert received == [{"n": 1}]
+
     async def test_closing_a_channel_puts_its_messages_back(self, connect, prefix):
         conn = await connect()
         queue = direct_queue()
@@ -326,6 +394,51 @@ class TestSharing:
 
         assert received == {0: [{"hello": "all"}], 1: [{"hello": "all"}]}
 
+    async def test_a_second_fanout_exchange_does_not_replay_its_older_messages(self, connect, prefix):
+        listener = await connect()
+        sender = await connect()
+        first = Exchange("first", type="fanout", durable=False)
+        second = Exchange("second", type="fanout", durable=False)
+        received = []
+
+        async def listen_to(exchange):
+            queue = Queue(f"bc-{uuid.uuid4().hex}", exchange=exchange, auto_delete=True)
+            await listener.Consumer(
+                [queue], callbacks=[lambda body, message: received.append(body)], no_ack=True
+            ).consume()
+
+        await listen_to(first)
+        await asyncio.sleep(0.5)
+        async with sender.Producer(exchange=second) as producer:
+            await producer.publish({"sent": "before"}, routing_key="")
+        await listen_to(second)
+        with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE %s", (f"LISTEN %{prefix}%",)
+            )
+        with contextlib.suppress(TimeoutError):
+            await listener.drain_events(timeout=2)
+        async with sender.Producer(exchange=second) as producer:
+            await producer.publish({"sent": "after"}, routing_key="")
+        await listener.drain_events(timeout=5)
+
+        assert received == [{"sent": "after"}]
+
+    async def test_a_consumer_restores_its_binding_after_another_worker_dropped_it(self, connect, prefix):
+        conn = await connect(requeue_check_interval=0.2)
+        queue = Queue("expiring", exchange=Exchange("ex-expiring", type="direct"), routing_key="expiring", expires=1.5)
+        consumer = conn.Consumer([queue], callbacks=[lambda body, message: None])
+        await consumer.consume()
+        with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
+            admin.execute(f'DELETE FROM "{prefix}binding" WHERE queue = %s', (queue.name,))
+
+        await asyncio.sleep(1.2)
+
+        with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
+            bindings = admin.execute(f'SELECT count(*) FROM "{prefix}binding" WHERE queue = %s', (queue.name,))
+            assert bindings.fetchone()[0] == 1
+        await consumer.cancel()
+
 
 class TestQueues:
     async def test_purge_removes_the_waiting_messages(self, connect, prefix):
@@ -368,6 +481,41 @@ class TestTables:
         await asyncio.gather(*(connect() for _ in range(5)))
 
         assert rows(prefix) == 0
+
+    @pytest.mark.parametrize(
+        "options",
+        [{"table_prefix": "p" * 50}, {"schema": "s" * 64}, {"delivery_limit": 0}, {"delivery_limit": "3"}],
+    )
+    async def test_options_postgres_cannot_honor_are_refused(self, options):
+        with pytest.raises(ValueError):
+            Transport(POSTGRES_URL, **options)
+
+    async def test_a_long_schema_and_prefix_get_a_short_notify_channel(self):
+        schema = f"kt_{uuid.uuid4().hex[:12]}_{'s' * 34}"
+        conn = Connection(POSTGRES_URL, transport_options={"schema": schema})
+        try:
+            await conn.connect()
+            queue = direct_queue()
+            await publish(conn, queue, {"n": 1})
+
+            assert [body for body, _ in await consume(conn, queue, 1)] == [{"n": 1}]
+        finally:
+            await conn.close()
+            with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
+                admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+    async def test_close_shuts_the_pool_when_a_channel_fails_to_close(self, connect, monkeypatch):
+        conn = await connect()
+        channel = await conn.channel()
+
+        async def fail():
+            raise RuntimeError("closing failed")
+
+        monkeypatch.setattr(channel, "close", fail)
+
+        with pytest.raises(RuntimeError):
+            await conn.transport.close()
+        assert not conn.transport.is_connected
 
     async def test_synchronous_commit_applies_to_the_pool_connections(self, connect):
         conn = await connect(synchronous_commit="off")
