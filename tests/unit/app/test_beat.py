@@ -1263,8 +1263,11 @@ class test_BeatPidbox:
     @pytest.mark.parametrize(("max_tick_age", "answers"), [(0.001, False), (0, True)])
     def test_stops_answering_while_the_scheduler_hangs(self, start_beat, max_tick_age, answers):
         start_beat()
+        hanging_since = time.monotonic()
         self.wait_for_pong()
         self.app.conf.beat_remote_control_max_tick_age = max_tick_age
+        while time.monotonic() - hanging_since <= max_tick_age:
+            time.sleep(0.001)
         assert bool(self.ping()) is answers
 
     def test_stops_answering_once_beat_stops(self, start_beat):
