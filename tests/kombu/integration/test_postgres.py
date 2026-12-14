@@ -9,6 +9,7 @@ import contextlib
 import os
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -376,3 +377,28 @@ class TestTables:
             setting = (await cursor.fetchone())[0]
 
         assert setting == "off"
+
+    async def test_a_role_without_create_on_the_database_uses_its_own_existing_schema(self):
+        name = f"kt_{uuid.uuid4().hex[:12]}"
+        url = urlsplit(POSTGRES_URL)
+        with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
+            admin.execute(f"CREATE ROLE {name} LOGIN PASSWORD 'pw'")
+            admin.execute(f"CREATE SCHEMA {name} AUTHORIZATION {name}")
+        try:
+            conn = Connection(
+                url._replace(netloc=f"{name}:pw@{url.hostname}:{url.port}").geturl(),
+                transport_options={"schema": name},
+            )
+            await conn.connect()
+            await conn.close()
+
+            with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
+                tables = admin.execute(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = %s ORDER BY tablename",
+                    (name,),
+                ).fetchall()
+            assert tables == [("kombu_binding",), ("kombu_broadcast",), ("kombu_message",)]
+        finally:
+            with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
+                admin.execute(f"DROP SCHEMA {name} CASCADE")
+                admin.execute(f"DROP ROLE {name}")

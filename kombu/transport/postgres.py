@@ -1164,7 +1164,10 @@ class Transport(BaseTransport):
                 # Several workers starting at once would race on CREATE TABLE IF NOT EXISTS.
                 await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.queue_channel,))
                 if self._schema:
-                    await conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self._schema)))
+                    # CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the schema exists.
+                    cursor = await conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self._schema,))
+                    if await cursor.fetchone() is None:
+                        await conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self._schema)))
                 for statement in self._sql.schema:
                     await conn.execute(statement)
 
