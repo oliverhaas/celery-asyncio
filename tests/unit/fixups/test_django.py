@@ -329,6 +329,16 @@ class test_DjangoWorkerFixup(FixupCase):
             f.close_database()
             f._db.connections.all.assert_called_once_with(initialized_only=True)
 
+    def test_close_database_skips_wrappers_without_a_connection(self):
+        with self.fixup_context(self.app) as (f, _, _):
+            idle = Mock(connection=None)
+            idle.close.side_effect = RuntimeError("SynchronousOnlyOperation")
+            used = Mock()
+            f._db.connections.all = Mock(return_value=[idle, used])
+            f.close_database()
+            idle.close.assert_not_called()
+            used.close.assert_called_once_with()
+
     def test_close_database_leaves_the_pool_alone(self):
         # One process, one shared pool, and this runs on every task prerun and
         # postrun. Closing the pool here would leave pooling doing nothing.

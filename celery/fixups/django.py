@@ -181,6 +181,10 @@ class DjangoWorkerFixup:
         # postrun, so closing it would leave pooling adding a layer and nothing
         # else. `initialized_only` is upstream cc3350ef9.
         for conn in self._db.connections.all(initialized_only=True):
+            # Async ORM calls leave a wrapper with nothing open, and close() on it
+            # raises SynchronousOnlyOperation inside the event loop.
+            if conn.connection is None:
+                continue
             try:
                 conn.close()
             except self.interface_errors:
