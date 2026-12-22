@@ -163,6 +163,7 @@ async_cancellation_reason: ContextVar[Callable[[], BaseException | None] | None]
 
 #: Set by the pool: called after the task body has returned or raised. The
 #: outcome is decided from then on, and cancelling would only lose its report.
+#: Raises CancelledError for a job that was cancelled before that.
 async_body_done: ContextVar[Callable[[], None] | None] = ContextVar(
     "async_body_done",
     default=None,

@@ -33,6 +33,9 @@ __all__ = ("TaskPool",)
 
 logger = get_logger("celery.pool")
 
+#: Seconds a cancelled async job gets for its cleanup and report when the pool stops.
+_CLEANUP_GRACE = 0.5
+
 
 class ApplyResult:
     """Handle for a sync task running in the thread pool."""
@@ -117,9 +120,15 @@ class AsyncApplyResult:
             self._worker.cancel_task(task)
 
     def body_done(self) -> None:
+        """Mark the end of the task body, raising a cancel it got past."""
         # Under the mutex, so a terminate either lands before this or sees it.
         with self._mutex:
             self.past_body = True
+            terminated = self._terminated
+        # Its request announces a cancelled job, so what the body returned or
+        # raised since would be a second outcome.
+        if terminated and not isinstance(sys.exception(), asyncio.CancelledError):
+            raise asyncio.CancelledError
 
     def cancel(self) -> None:
         self.terminate()
@@ -257,9 +266,29 @@ class LoopWorker:
         decided. Cancelling it there reports it revoked instead, over a result
         it may already have stored.
         """
-        for task, job in list(self._tasks.items()):
-            if job is None or not job.past_body:
+        for task in self._tasks_in_body():
+            # One that is cancelled already is in its cleanup, which another
+            # cancel would cut off at its next await.
+            if not task.cancelling():
                 task.cancel()
+
+    def _tasks_in_body(self) -> list[asyncio.Task]:
+        return [task for task, job in self._tasks.items() if job is None or not job.past_body]
+
+    def _stop_loop(self) -> None:
+        """Stop the loop, after one more cancel for the jobs that are still in their body.
+
+        Their cleanup takes too long, or they caught the first cancel. Stopping
+        the loop under them would report them failed with an internal error.
+        """
+        loop = asyncio.get_running_loop()
+        left = self._tasks_in_body()
+        for task in left:
+            task.cancel()
+        if left:
+            loop.call_later(_CLEANUP_GRACE, loop.stop)
+        else:
+            loop.stop()
 
     def stop(self) -> None:
         """Cancel the jobs still in their body, stop the event loop, and join the thread."""
@@ -270,8 +299,8 @@ class LoopWorker:
                 # and run cleanup (callbacks, result reporting) before stopping.
                 self._loop.call_soon_threadsafe(
                     self._loop.call_later,
-                    0.5,
-                    self._loop.stop,
+                    _CLEANUP_GRACE,
+                    self._stop_loop,
                 )
             except RuntimeError:
                 # Loop closed underneath us; the thread is already on its way out.

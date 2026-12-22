@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import logging
 import os
 import threading
@@ -1005,6 +1006,78 @@ class test_async_task_shutdown(AioPoolCase):
 
         assert cancelled.is_set()
         assert isinstance(rec.failure, Terminated)
+
+    def _cleanup_task(self, name, seconds):
+        marks = {mark: threading.Event() for mark in ("started", "cleaning_up", "cleaned_up")}
+
+        @self.app.task(name=name, shared=False)
+        async def cleans_up():
+            marks["started"].set()
+            try:
+                await asyncio.sleep(30)
+            finally:
+                marks["cleaning_up"].set()
+                await asyncio.sleep(seconds)
+                marks["cleaned_up"].set()
+
+        return marks
+
+    def test_a_cancelled_job_finishes_its_cleanup(self):
+        marks = self._cleanup_task("aio.cleans_up", 0.05)
+        pool = self.start_pool()
+        rec = Recorder()
+        task_id = self.apply(pool, "aio.cleans_up", rec)
+        assert marks["started"].wait(10)
+
+        assert pool.terminate_job(task_id)
+        assert marks["cleaning_up"].wait(10)
+        pool.stop()
+
+        assert marks["cleaned_up"].is_set()
+        assert isinstance(rec.failure, Terminated)
+
+    def test_a_cleanup_that_takes_too_long_is_cut_off_and_reported_cancelled(self):
+        marks = self._cleanup_task("aio.cleans_up_slowly", 30)
+        pool = self.start_pool()
+        rec = Recorder()
+        task_id = self.apply(pool, "aio.cleans_up_slowly", rec)
+        assert marks["started"].wait(10)
+
+        assert pool.terminate_job(task_id)
+        assert marks["cleaning_up"].wait(10)
+        with patch("celery.concurrency.aio._CLEANUP_GRACE", 0.1):
+            pool.stop()
+        gc.collect()
+
+        assert not marks["cleaned_up"].is_set()
+        assert isinstance(rec.failure, Terminated)
+
+    @pytest.mark.parametrize("error", [None, OSError("rollback failed")])
+    def test_a_cancelled_job_does_not_report_how_its_body_ends(self, error):
+        started = threading.Event()
+
+        @self.app.task(name="aio.outlives_its_cancel", shared=False)
+        async def outlives_its_cancel():
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.01)
+            if error is not None:
+                raise error
+            return "finished"
+
+        pool = self.start_pool()
+        rec = Recorder()
+        task_id = self.apply(pool, "aio.outlives_its_cancel", rec)
+        assert started.wait(10)
+
+        assert pool.terminate_job(task_id)
+        pool.stop()
+
+        assert isinstance(rec.failure, Terminated)
+        assert rec.results == []
+        assert self.meta(task_id)["status"] == states.PENDING
 
 
 class test_flush(AioPoolCase):

@@ -29,6 +29,18 @@
   connection wrapper with nothing open, and closing it inside the event loop
   raised, which also skipped closing the caches. Wrappers without an open
   connection are now skipped (#83)
+- A running async task can finish its cleanup when the worker shuts down. The
+  shutdown cancelled each running async task twice within milliseconds, and
+  the second cancel hit the first `await` in the task's `finally:` block, so
+  the cleanup never completed. The worker now cancels such a task once and
+  gives it half a second. The same goes for a task that `revoke(terminate=True)`
+  cancelled just before the shutdown. A cleanup that takes longer is cancelled
+  as well, and the task is still reported once, as cancelled
+- An async task stopped by `revoke(terminate=True)` stays `REVOKED`. One that
+  caught the `CancelledError` and returned was stored as `SUCCESS` afterwards
+  and ran its callbacks, and one whose cleanup raised was stored as `FAILURE`
+  and ran its errbacks. The same applies to a task cancelled by a shutdown,
+  which has one outcome and runs its errbacks once
 
 ## v6.0.0a7
 
