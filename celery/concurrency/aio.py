@@ -27,6 +27,7 @@ from typing import Any
 
 from celery import signals
 from celery.utils.log import get_logger
+from celery.utils.threads import call_in_thread
 
 from .base import BasePool, apply_target
 
@@ -194,6 +195,7 @@ class LoopWorker:
         try:
             signals.worker_process_init.send(sender=self._hostname)
             self._loop.run_forever()
+            self._loop.run_until_complete(self._finish_reports())
             exitcode = 0
         finally:
             # Only the owning thread can close the loop, and an unclosed one
@@ -203,6 +205,15 @@ class LoopWorker:
             finally:
                 self._loop.close()
                 signals.worker_process_shutdown.send(sender=self._hostname, pid=os.getpid(), exitcode=exitcode)
+
+    async def _finish_reports(self) -> None:
+        """Wait for the jobs that are past their body: their errbacks run in threads, which stop() can overtake.
+
+        There is no limit, as closing the loop under such a job would report it, and run its errbacks, again.
+        """
+        reporting = [task for task, job in self._tasks.items() if job is not None and job.past_body]
+        if reporting:
+            await asyncio.wait(reporting)
 
     def submit(self, coro_factory: Callable, *args: Any, job: AsyncApplyResult | None = None) -> None:
         """Submit a coroutine to this loop worker (thread-safe).
@@ -795,20 +806,26 @@ class TaskPool(BasePool):
 
             result = (1, R, T) if I else (0, Rstr, T)
             if callback:
-                callback(result)
+                if I:
+                    # A rejected task is stored as failed here, which can block and run errbacks.
+                    await call_in_thread(callback, result, drop_cancel=True)
+                else:
+                    callback(result)
         except asyncio.CancelledError:
             self._report_terminated(uuid, error_callback)
             # Report, then let the cancellation carry on outwards: swallowing it
             # here leaves the task looking like it completed and stalls shutdown.
             raise
         except _TaskExited as exited:
-            self._handle_task_exit(uuid, error_callback, exited.exc, callback, outcomes)
+            await call_in_thread(
+                self._handle_task_exit, uuid, error_callback, exited.exc, callback, outcomes, drop_cancel=True
+            )
         except (SystemExit, KeyboardInterrupt) as exc:
-            self._handle_task_exit(uuid, error_callback, exc, callback, ())
+            await call_in_thread(self._handle_task_exit, uuid, error_callback, exc, callback, (), drop_cancel=True)
         except Exception:
             from celery.exceptions import ExceptionInfo
 
-            self._report_failure(uuid, error_callback, ExceptionInfo())
+            await call_in_thread(self._report_failure, uuid, error_callback, ExceptionInfo(), drop_cancel=True)
 
     def _handle_task_exit(
         self,
@@ -940,7 +957,8 @@ class TaskPool(BasePool):
                 return await traced
             except asyncio.TimeoutError:
                 if timeout_callback:
-                    timeout_callback(False, timeout)
+                    # Off the loop, as for a sync task: it stores the failure and runs the errbacks.
+                    await call_in_thread(timeout_callback, False, timeout, drop_cancel=True)
                 # Don't raise, on_timeout already handled task_ready + mark_as_failure.
                 return None
             except asyncio.CancelledError:

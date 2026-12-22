@@ -2,12 +2,14 @@
 # https://github.com/celery/celery
 """Threading primitives and utilities."""
 
+import asyncio
 import os
 import sys
 import threading
 import traceback
 import types
-from contextvars import ContextVar
+from collections.abc import Callable
+from contextvars import ContextVar, copy_context
 from threading import TIMEOUT_MAX as THREAD_TIMEOUT_MAX
 from threading import get_ident
 
@@ -18,8 +20,60 @@ __all__ = (
     "Local",
     "LocalStack",
     "LocalManager",
+    "call_in_thread",
     "get_ident",
 )
+
+
+#: Set by a fixup for an async task: called in the thread after each :func:`call_in_thread` of the task.
+thread_cleanup: ContextVar[Callable[[], None] | None] = ContextVar("thread_cleanup", default=None)
+
+
+async def call_in_thread(fn, /, *args, drop_cancel=False):
+    """Run blocking `fn` in a thread, with the caller's context, current app and active exception.
+
+    A cancelled caller still waits for the call; with `drop_cancel` it then gets the result all the same.
+    """
+    from celery import _state
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # The coroutine outlived its loop and is being closed, so it cannot wait any more.
+        return fn(*args)
+    current_app = _state._tls.current_app
+    active = sys.exception()
+
+    def call():
+        previous_app, _state._tls.current_app = _state._tls.current_app, current_app
+        try:
+            if active is None:
+                return fn(*args)
+            tb = active.__traceback__
+            try:
+                raise active
+            except BaseException:
+                return fn(*args)
+            finally:
+                # Raising it here added this frame, which is no part of the error.
+                active.__traceback__ = tb
+        finally:
+            _state._tls.current_app = previous_app
+            if (clean_up := thread_cleanup.get()) is not None:
+                clean_up()
+
+    # Not wrapped in a task: that would pass a SystemExit on to the loop, and the loop cancels
+    # its tasks when it closes.
+    future = loop.run_in_executor(None, copy_context().run, call)
+    cancelled = None
+    while not future.done():
+        try:
+            await asyncio.wait([future])
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None and not drop_cancel:
+        raise cancelled
+    return future.result()
 
 
 class bgThread(threading.Thread):

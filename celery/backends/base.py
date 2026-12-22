@@ -54,6 +54,7 @@ from celery.utils.serialization import (
     get_pickled_exception,
     raise_with_context,
 )
+from celery.utils.threads import call_in_thread
 from celery.utils.time import get_exponential_backoff_interval
 
 __all__ = ("BaseBackend", "KeyValueStoreBackend", "DisabledBackend")
@@ -1185,7 +1186,14 @@ class Backend:
                     if chord_body is not None:
                         chain_elems.append(chord_body)
             if call_errbacks and request.errbacks:
-                self._call_task_errbacks(request, exc, traceback)
+                await self._acall_off_loop(self._call_task_errbacks, request, exc, traceback)
+
+    async def _acall_off_loop(self, fn, *args):
+        """Run errbacks, or the failure of a chord, off the event loop: they block and publish.
+
+        While a worker reports a task, a time limit that passes meanwhile must not fail it once more.
+        """
+        return await call_in_thread(fn, *args, drop_cancel=_store_retry.get() is not None)
 
     async def amark_as_retry(self, task_id, exc, traceback=None, request=None, store_result=True, state=states.RETRY):
         """Async version of mark_as_retry."""

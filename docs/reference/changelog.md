@@ -163,6 +163,24 @@
   log "Error in periodic expires refresh" every 5 seconds. The channels of a
   connection now close all at once, so that one which is slow or fails no
   longer keeps the others open
+- An `async def` task that fails now runs its errbacks like a sync task does.
+  An errback that takes only the task id was never sent, and neither was one
+  that the worker does not know. The task and its chord were stored with
+  "Cannot block on the background loop from inside a running event loop"
+  instead of their own error. The same happened when an async task reached its
+  hard time limit, raised `Reject(requeue=False)` or tried to exit the worker.
+  An errback that takes the request, the exception and the traceback did run,
+  but it stopped every other task on the event loop until it returned. The
+  errbacks now run in a thread. For a hard time limit this includes
+  `on_failure`, `after_return` and the receivers of `task_failure`
+- An async task that is still reporting its outcome when the worker stops may
+  now finish that. The event loop stopped after 0.5 seconds, so the message of
+  an `acks_late` task was delivered again, or the task was stored as failed
+  with an internal error. The worker therefore exits only after a running
+  errback has returned, as it already did for sync tasks. An errback that runs
+  for more than about 10 seconds longer is still finished, but the message of an
+  `acks_late` task is no longer acknowledged, so the task and its errback can
+  run again
 
 ## v6.0.0a7
 

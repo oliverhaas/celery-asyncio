@@ -2247,6 +2247,19 @@ class test_RedisBackend_aon_chord_part_return:
         assert self.b.get_key_for_group("gid-failed", ".s") not in keyspace
         assert keyspace[self.b.get_key_for_group("gid-failed", ".c")] == "done"
 
+    async def test_a_chord_is_failed_off_the_loop(self):
+        loops = []
+
+        def fail(callback, exc):
+            loops.append(asyncio._get_running_loop())
+
+        with (
+            self._chord("gid-off-loop", 1) as ((request,), _),
+            patch.object(self.b, "chord_error_from_stack", side_effect=fail),
+        ):
+            await self.b.aon_chord_part_return(request, states.FAILURE, KeyError(10))
+        assert loops == [None]
+
     async def test_chord_applied_again(self):
         with self._chord("gid-again", 1) as ((request,), callback_sig):
             await self.b.aon_chord_part_return(request, states.SUCCESS, 10)

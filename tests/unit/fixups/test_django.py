@@ -13,6 +13,7 @@ from celery.app.trace import trace_task_ret
 from celery.concurrency.aio import TaskPool
 from celery.fixups.django import DjangoFixup, DjangoWorkerFixup, FixupWarning, fixup
 from celery.local import Proxy
+from celery.utils.threads import call_in_thread
 from tests.unit import conftest
 
 
@@ -456,6 +457,14 @@ class test_DjangoWorkerFixup_async_tasks(FixupCase):
         (first,), (second,) = opened
         assert first is not second
         first.close.assert_called_once_with()
+
+    async def test_an_errback_of_an_async_task_leaves_no_connection_open(self, worker_fixup, db):
+        query = Mock(side_effect=db.query)
+
+        await asyncio.create_task(worker_fixup.run_async_task(call_in_thread, query))
+
+        query.assert_called_once_with()
+        assert db.open == []
 
     async def test_two_tasks_use_the_database_at_once(self, worker_fixup, db):
         both = threading.Barrier(2, timeout=10)

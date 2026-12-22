@@ -973,18 +973,20 @@ return 1
                         await callback.adelay(resl)
                     except Exception as exc:
                         logger.exception("Chord callback for %r raised: %r", request.group, exc)
-                        return self.chord_error_from_stack(
+                        return await self._acall_off_loop(
+                            self.chord_error_from_stack,
                             callback,
                             ChordError(f"Callback error: {exc!r}"),
                         )
             except ChordError as exc:
                 join_failed = True
                 logger.exception("Chord %r raised: %r", request.group, exc)
-                return self.chord_error_from_stack(callback, exc)
+                return await self._acall_off_loop(self.chord_error_from_stack, callback, exc)
             except Exception as exc:
                 join_failed = True
                 logger.exception("Chord %r raised: %r", request.group, exc)
-                return self.chord_error_from_stack(
+                return await self._acall_off_loop(
+                    self.chord_error_from_stack,
                     callback,
                     ChordError(f"Join error: {exc!r}"),
                 )

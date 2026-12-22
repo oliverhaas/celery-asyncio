@@ -1,11 +1,13 @@
 import contextvars
 import threading
+import traceback
 from unittest.mock import patch
 
 import pytest
 from asgiref.sync import sync_to_async
 
-from celery.utils.threads import Local, LocalManager, LocalStack, bgThread
+from celery import _state
+from celery.utils.threads import Local, LocalManager, LocalStack, bgThread, call_in_thread
 from tests.unit import conftest
 
 
@@ -27,6 +29,29 @@ class test_bgThread:
         x = bgThread()
         with pytest.raises(NotImplementedError):
             x.body()
+
+
+class test_call_in_thread:
+    async def test_the_call_sees_the_current_app_and_the_handled_exception_of_the_caller(self, monkeypatch):
+        monkeypatch.setattr(_state._tls, "current_app", self.app)
+
+        def fail_in_caller():
+            raise KeyError("caller")
+
+        def look():
+            return threading.current_thread(), _state._tls.current_app, traceback.format_exc()
+
+        try:
+            fail_in_caller()
+        except KeyError as exc:
+            before = exc.__traceback__
+            thread, app, report = await call_in_thread(look)
+            after = exc.__traceback__
+
+        assert thread is not threading.current_thread()
+        assert app is self.app
+        assert "fail_in_caller" in report
+        assert after is before
 
 
 class test_Local:

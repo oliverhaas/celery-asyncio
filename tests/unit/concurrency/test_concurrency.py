@@ -23,6 +23,7 @@ from celery.concurrency.aio import (
 )
 from celery.concurrency.base import BasePool, apply_target
 from celery.exceptions import (
+    Reject,
     Retry,
     SoftTimeLimitExceeded,
     Terminated,
@@ -125,9 +126,9 @@ class AioPoolCase:
         self._pools.append(pool)
         return pool
 
-    def apply(self, pool, name, recorder, args=(), kwargs=None, task_id=None, **options):
+    def apply(self, pool, name, recorder, args=(), kwargs=None, task_id=None, request=None, **options):
         task_id = task_id or uuid()
-        request = {"id": task_id, "task": name, "hostname": "testhost", "delivery_info": {}}
+        request = {"id": task_id, "task": name, "hostname": "testhost", "delivery_info": {}, **(request or {})}
         pool.apply_async(
             trace_task_ret,
             args=(name, task_id, request, (args, kwargs or {}, {}), None, None),
@@ -609,6 +610,64 @@ class test_async_task_failures(AioPoolCase):
         assert [f["task_id"] for f in failures] == [req.id]
         assert any("the result backend is gone" in r.getMessage() for r in caplog.records)
 
+    def test_an_old_style_errback_is_sent(self):
+        @self.app.task(name="aio.fails_with_errback", shared=False)
+        async def fails_with_errback():
+            raise ValueError("boom")
+
+        @self.app.task(name="aio.old_style_errback", shared=False)
+        def old_style_errback(task_id):
+            pass
+
+        pool = self.start_pool()
+        rec = Recorder()
+        task_id = uuid()
+        with collect_signal(signals.after_task_publish) as published:
+            request = {"errbacks": [old_style_errback.s()]}
+            self.apply(pool, "aio.fails_with_errback", rec, task_id=task_id, request=request)
+            assert rec.done.wait(10)
+
+        assert isinstance(rec.result[1].exception, ValueError)
+        assert isinstance(self.meta(task_id)["result"], ValueError)
+        assert [(p["sender"], p["body"][0]) for p in published] == [("aio.old_style_errback", (task_id,))]
+
+    @pytest.mark.parametrize("ending", ["hard limit", "reject", "exit", "outside the tracer"])
+    def test_a_failure_the_request_stores_is_reported_off_the_loop(self, ending):
+        errors = {"reject": Reject("no", requeue=False), "exit": SystemExit(3)}
+        loops = []
+
+        class LoopRecorder(Recorder):
+            def _call(self, handler, *args, **kwargs):
+                loops.append(asyncio._get_running_loop())
+                handler(*args, **kwargs)
+
+            def on_success(self, result):
+                self._call(super().on_success, result)
+
+            def on_failure(self, exc_info, **kwargs):
+                self._call(super().on_failure, exc_info, **kwargs)
+
+            def on_timeout(self, soft, timeout):
+                self._call(super().on_timeout, soft, timeout)
+
+        @self.app.task(name="aio.ends_badly", shared=False)
+        async def ends_badly():
+            if ending == "hard limit":
+                await asyncio.sleep(30)
+            raise errors[ending]
+
+        async def broken_tracer(*args, **kwargs):
+            raise RuntimeError("the result backend is gone")
+
+        if ending == "outside the tracer":
+            ends_badly.__async_trace__ = broken_tracer
+
+        pool = self.start_pool()
+        rec = LoopRecorder()
+        self.apply(pool, "aio.ends_badly", rec, timeout=0.2 if ending == "hard limit" else None)
+        assert rec.done.wait(10)
+        assert loops == [None]
+
 
 class test_async_task_termination(AioPoolCase):
     def _long_task(self, name, **options):
@@ -956,6 +1015,30 @@ class test_async_task_time_limits(AioPoolCase):
         assert rec.results == []
         assert rec.failures == []
 
+    def test_a_limit_passing_during_the_errbacks_does_not_fail_the_task_again(self):
+        called = []
+
+        @self.app.task(name="aio.fails_in_time", shared=False)
+        async def fails_in_time():
+            raise ValueError("boom")
+
+        @self.app.task(name="aio.slow_errback", shared=False)
+        def slow_errback(request, exc, traceback):
+            called.append(exc)
+            time.sleep(1.5)
+
+        pool = self.start_pool()
+        rec = Recorder()
+        request = {"errbacks": [slow_errback.s()]}
+        task_id = self.apply(pool, "aio.fails_in_time", rec, request=request, timeout=1.0)
+        assert rec.done.wait(10)
+
+        assert wait_until(lambda: not pool._async_jobs)
+        assert isinstance(rec.result[1].exception, ValueError)
+        assert (rec.failures, rec.timeouts) == ([], [])
+        assert [type(exc) for exc in called] == [ValueError]
+        assert isinstance(self.meta(task_id)["result"], ValueError)
+
 
 class test_async_task_shutdown(AioPoolCase):
     def test_a_job_storing_its_result_is_left_to_finish(self):
@@ -984,6 +1067,28 @@ class test_async_task_shutdown(AioPoolCase):
         assert rec.failures == []
         assert len(rec.results) == 1
         assert self.meta(task_id)["status"] == states.SUCCESS
+
+    def test_a_job_running_errbacks_longer_than_the_cancel_grace_is_left_to_finish(self):
+        running = threading.Event()
+
+        @self.app.task(name="aio.fails_at_shutdown", shared=False)
+        async def fails_at_shutdown():
+            raise ValueError("boom")
+
+        @self.app.task(name="aio.errback_at_shutdown", shared=False)
+        def errback_at_shutdown(request, exc, traceback):
+            running.set()
+            time.sleep(0.8)
+
+        pool = self.start_pool()
+        rec = Recorder()
+        self.apply(pool, "aio.fails_at_shutdown", rec, request={"errbacks": [errback_at_shutdown.s()]})
+        assert running.wait(10)
+
+        pool.stop()
+
+        assert rec.failures == []
+        assert isinstance(rec.result[1].exception, ValueError)
 
     def test_a_job_still_running_its_body_is_cancelled(self):
         started, cancelled = threading.Event(), threading.Event()

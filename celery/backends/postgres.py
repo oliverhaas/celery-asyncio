@@ -1391,15 +1391,6 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         if not released:
             logger.warning("Chord %r lost its dispatch claim before cleanup", gid)
 
-    async def _achord_error_from_stack(self, callback: Any, exc: BaseException) -> Any:
-        def _run() -> Any:
-            try:
-                raise exc
-            except Exception:
-                return self.chord_error_from_stack(callback, exc)
-
-        return await asyncio.to_thread(_run)
-
     def on_chord_part_return(
         self,
         request: Any,
@@ -1531,20 +1522,24 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 await callback.adelay(resl)
             except Exception as exc:
                 logger.exception("Chord callback for %r raised: %r", request.group, exc)
-                failed = await self._achord_error_from_stack(callback, ChordError(f"Callback error: {exc!r}"))
+                failed = await self._acall_off_loop(
+                    self.chord_error_from_stack, callback, ChordError(f"Callback error: {exc!r}")
+                )
                 finished = True
                 return failed
             finished = True
         except ChordError as exc:
             join_failed = True
             logger.exception("Chord %r raised: %r", request.group, exc)
-            failed = await self._achord_error_from_stack(callback, exc)
+            failed = await self._acall_off_loop(self.chord_error_from_stack, callback, exc)
             finished = True
             return failed
         except Exception as exc:
             join_failed = True
             logger.exception("Chord %r raised: %r", request.group, exc)
-            failed = await self._achord_error_from_stack(callback, ChordError(f"Join error: {exc!r}"))
+            failed = await self._acall_off_loop(
+                self.chord_error_from_stack, callback, ChordError(f"Join error: {exc!r}")
+            )
             finished = True
             return failed
         finally:

@@ -21,6 +21,7 @@ from celery import _state, signals
 from celery.exceptions import FixupWarning, ImproperlyConfigured
 from celery.local import Proxy
 from celery.utils.log import get_logger
+from celery.utils.threads import thread_cleanup
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -206,6 +207,8 @@ class DjangoWorkerFixup:
         SyncToAsync.thread_sensitive_context.set(context)
         executors = SyncToAsync.context_to_thread_executor
         executors[context] = thread
+        # Its errbacks run in a thread of the event loop, where no task ends to close their connections.
+        thread_cleanup.set(self._close_task_database)
         try:
             await run(*args)
         finally:
@@ -221,7 +224,7 @@ class DjangoWorkerFixup:
                 await asyncio.shield(asyncio.wrap_future(closed))
 
     def _close_task_database(self) -> None:
-        # The thread ends with the task, so CELERY_DB_REUSE_MAX cannot keep its connections.
+        # The thread ends with the task or can idle for long, so CELERY_DB_REUSE_MAX keeps no connection in it.
         try:
             self._close_database()
         except Exception:
