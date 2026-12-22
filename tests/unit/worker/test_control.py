@@ -155,6 +155,18 @@ class test_Pidbox:
         assert pbox.consumer is consumer
         pbox.start.assert_not_awaited()
 
+    async def test_a_control_message_that_cannot_be_decoded_is_not_handled_as_a_task(self, caplog):
+        parent = Mock()
+        parent.connection.default_channel = AsyncMock()
+        pbox = Pidbox(parent)
+        pbox.node = pidbox.Mailbox("test").Node("worker")
+
+        await pbox.start(parent)
+        pbox.consumer.on_decode_error(Mock(), ValueError("not json"))
+
+        parent.on_decode_error.assert_not_called()
+        assert "Cannot decode message: ValueError('not json')" in caplog.text
+
 
 class test_ControlPanel:
     def setup_method(self):

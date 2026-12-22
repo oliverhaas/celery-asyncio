@@ -853,6 +853,42 @@ class TestDeliveryTracking:
             assert await channel.client.zcard(channel._queue_key(queue_name)) == 0
             assert await channel.client.zcard(channel._messages_index_key(queue_name)) == 0
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            b"\xff\xfe",
+            b"[1]",
+            b'{"body": "{}", "headers": [1]}',
+            b'{"body": "{}", "content-encoding": "no-such-codec"}',
+        ],
+    )
+    async def test_payloads_that_cannot_be_read_do_not_block_the_queue(self, channel, payload):
+        queue_name = "test_unreadable_payloads"
+        good = []
+
+        async def on_message(body, message):
+            if isinstance(body, bytes):
+                await message.reject()
+            else:
+                good.append(body)
+                await message.ack()
+
+        await channel.queue_purge(queue_name)
+        for _ in range(5):
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key=queue_name)
+        for tag in await channel.client.zrange(channel._queue_key(queue_name), 0, -1):
+            await channel.client.hset(channel._message_key(tag.decode()), "payload", payload)
+        await channel.publish(JSON_MESSAGE, exchange="", routing_key=queue_name)
+        await channel.basic_qos(prefetch_count=2)
+        await channel.basic_consume(queue_name, callback=on_message)
+
+        while await channel.drain_events(timeout=0):
+            pass
+
+        assert len(good) == 1
+        assert await channel.client.zcard(channel._queue_key(queue_name)) == 0
+        assert await channel.client.zcard(channel._messages_index_key(queue_name)) == 0
+
     async def test_a_blocking_consume_outlasts_the_client_socket_timeout(self):
         """The client reads a blocking reply under its own socket timeout.
 

@@ -17,11 +17,12 @@ except ImportError:
     ChannelError = type("ChannelError", (Exception,), {})
 
 from kombu import Connection as KombuConnection
-from kombu import Queue
+from kombu import Message, Queue
 from kombu.common import QoS
+from kombu.exceptions import ContentDisallowed, DecodeError
 from kombu.utils.limits import TokenBucket
 
-from celery import bootsteps
+from celery import bootsteps, signals
 from celery.contrib.testing.mocks import ContextMock
 from celery.exceptions import RestartFreqExceeded, WorkerShutdown, WorkerTerminate
 from celery.utils.collections import LimitedSet
@@ -35,6 +36,7 @@ from celery.worker.consumer.gossip import Gossip
 from celery.worker.consumer.heart import Heart
 from celery.worker.consumer.mingle import Mingle
 from celery.worker.consumer.tasks import Tasks
+from celery.worker.request import Request
 from celery.worker.state import REVOKE_EXPIRES, active_requests, successful_requests
 
 
@@ -1651,3 +1653,98 @@ class test_Consumer_undeliverable_messages(ConsumerTestCase):
         await self.settle()
 
         assert message.acked == 1
+
+    @pytest.mark.parametrize(
+        ("task", "error", "state"),
+        [
+            pytest.param("tests.known", ContentDisallowed("pickle"), "PENDING", id="content-type-not-accepted"),
+            pytest.param("tests.nonexistent", DecodeError("not json"), "FAILURE", id="unknown-task"),
+        ],
+    )
+    async def test_rejects_an_undecodable_message_it_would_not_run_anyway(self, task, error, state):
+        c = self.get_consumer()
+        c.strategies["tests.known"] = Mock()
+        message = FakeMessage(headers={"id": "abc", "task": task}, body=b"{{")
+
+        c.on_decode_error(message, error)
+        await self.settle()
+
+        assert (message.acked, message.rejected) == (0, 1)
+        assert self.app.AsyncResult("abc").state == state
+
+
+class test_Consumer_malformed_task_messages(ConsumerTestCase):
+    def setup_method(self):
+        @self.app.task(shared=False)
+        def add(x, y):
+            return x + y
+
+        self.add = add
+
+    @pytest.fixture
+    def rejected(self):
+        received = []
+
+        def on_rejected(message=None, **kwargs):
+            received.append(message)
+
+        signals.task_rejected.connect(on_rejected)
+        yield received
+        signals.task_rejected.disconnect(on_rejected)
+
+    def get_consumer(self):
+        c = super().get_consumer()
+        c.event_dispatcher = Mock()
+        c.controller.state.revoked = set()
+        c.strategies = {self.add.name: self.add.start_strategy(self.app, c, task_reserved=Mock())}
+        return c
+
+    def get_message(self, body='[[2, 2], {}, {"chain": null}]', without=(), **headers):
+        headers = {"task": self.add.name, "id": "abc", **headers}
+        return Message(
+            body=body,
+            headers={key: value for key, value in headers.items() if key not in without},
+            content_type="application/json",
+            content_encoding="utf-8",
+            delivery_tag="tag",
+            channel=Mock(basic_reject=AsyncMock()),
+        )
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({"without": ["id"]}, id="no-id"),
+            pytest.param({"task": ["add"]}, id="name-is-a-list"),
+            pytest.param({"timelimit": 5}, id="timelimit-is-a-number"),
+            pytest.param({"body": "[[2, 2], {}]"}, id="body-is-too-short"),
+            pytest.param({"without": ["task", "id"], "body": '{"task": ["add"], "id": "abc"}'}, id="protocol-1"),
+        ],
+    )
+    async def test_a_malformed_message_is_rejected_and_the_next_task_runs(self, fields, rejected):
+        c = self.get_consumer()
+        on_task_received = c.create_task_handler()
+        malformed = self.get_message(**fields)
+
+        on_task_received(malformed)
+        on_task_received(self.get_message(id="good"))
+        await asyncio.gather(*tuple(background._running))
+
+        malformed.channel.basic_reject.assert_awaited_once_with("tag", requeue=False)
+        assert rejected == [malformed]
+        assert [args[0].id for args, _ in c.on_task_request.call_args_list] == ["good"]
+
+    async def test_an_error_of_the_tasks_own_request_class_leaves_the_message_unacknowledged(self, rejected):
+        class DatabaseRequest(Request):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                raise ValueError("database down")
+
+        self.add.Request = DatabaseRequest
+        message = self.get_message()
+
+        with pytest.raises(ValueError, match="database down"):
+            self.get_consumer().create_task_handler()(message)
+        await asyncio.gather(*tuple(background._running))
+
+        assert not message.acknowledged
+        assert rejected == []

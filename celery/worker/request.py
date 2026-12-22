@@ -8,6 +8,7 @@ how tasks are executed.
 
 import logging
 from datetime import UTC, datetime
+from numbers import Real
 from time import monotonic, time
 from weakref import ref
 
@@ -155,9 +156,6 @@ class Request:
             self.name = self._request_dict["shadow"] or self.name
         self._root_id = self._request_dict.get("root_id")
         self._parent_id = self._request_dict.get("parent_id")
-        timelimit = self._request_dict.get("timelimit", None)
-        if timelimit:
-            self.time_limits = timelimit
         self._argsrepr = self._request_dict.get("argsrepr", "")
         self._kwargsrepr = self._request_dict.get("kwargsrepr", "")
         self._on_ack = on_ack
@@ -173,6 +171,23 @@ class Request:
         if ignore_result is None:
             ignore_result = self._task.ignore_result
         self._ignore_result = ignore_result
+
+        try:
+            self._read_fields(message, maybe_make_aware, maybe_iso8601)
+        except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+            # Not a KeyError: that is what an unknown timezone setting raises,
+            # and the message must not be rejected for this worker's own mistake.
+            raise InvalidTaskError(f"malformed message: {exc!r}") from exc
+
+    def _read_fields(self, message, maybe_make_aware, maybe_iso8601):
+        """Read the fields that a malformed message can fail on."""
+        timelimit = self._request_dict.get("timelimit", None)
+        if timelimit:
+            hard, soft = timelimit
+            # Text and decimals pass for a limit too, but not for the pool's timer.
+            self.time_limits = self._request_dict["timelimit"] = tuple(
+                limit if not limit or isinstance(limit, Real) else float(limit) for limit in (hard, soft)
+            )
 
         # timezone means the message is timezone-aware, and the only timezone
         # supported at this point is UTC.
@@ -217,6 +232,8 @@ class Request:
         self._request_dict["args"], self._request_dict["kwargs"], _ = self.__payload
         self._args = self._request_dict["args"]
         self._kwargs = self._request_dict["kwargs"]
+        # Active and revoked tasks are looked up by these.
+        hash((self.id, self.name, *self.stamps))
 
     @property
     def delivery_info(self):

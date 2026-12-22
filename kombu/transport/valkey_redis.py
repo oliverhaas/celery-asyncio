@@ -63,7 +63,6 @@ the two can no longer share it; the first bind converts an inherited set in plac
 """
 
 import asyncio
-import base64
 import math
 import urllib.parse
 import uuid
@@ -84,7 +83,7 @@ from kombu.transport._valkey_redis_compat import (
     resolve_lib,
 )
 from kombu.transport.base import Transport as BaseTransport
-from kombu.transport.base import topic_match
+from kombu.transport.base import decode_envelope, topic_match
 from kombu.utils.json import dumps as json_dumps
 from kombu.utils.json import loads as json_loads
 
@@ -313,7 +312,7 @@ class Channel:
         self._delivered: dict[str, tuple[str, Message]] = {}  # tag → (queue, msg)
         self._fanout_tags: set[str] = set()
         self._prefetch_count = 0
-        self._prefetch_buffer: deque[tuple[str, str, str, int, float]] = deque()
+        self._prefetch_buffer: deque[tuple[str, str, bytes, int, float]] = deque()
         # Messages a consume round-trip is fetching that are not in _delivered
         # or the buffer yet. They count against the prefetch window already.
         self._claims_in_flight = 0
@@ -1369,11 +1368,10 @@ class Channel:
         self,
         queue_name: str,
         delivery_tag: str,
-        payload_json: str,
+        payload: bytes,
         delivery_count: int,
         score: float,
     ) -> bool:
-        payload = json_loads(payload_json)
         message = self._create_message(queue_name, payload, delivery_tag, delivery_count)
         try:
             delivered = await self._deliver_to_consumer(queue_name, message)
@@ -1518,12 +1516,11 @@ class Channel:
             await self._restore_to_queue(queue, delivery_tag, original_score)
             raise
 
-        payload_json = results[1][0]
-        if not payload_json:
+        payload = results[1][0]
+        if not payload:
             await self.client.zrem(index_key, delivery_tag)
             return None
 
-        payload = json_loads(payload_json)
         delivery_count = int(results[1][1] or 0)
         message = self._create_message(queue, payload, delivery_tag, delivery_count)
         try:
@@ -1536,16 +1533,16 @@ class Channel:
             await self._restore_undeliverable(queue, delivery_tag, original_score)
         return delivered
 
-    def _parse_consume_result(self, result: list) -> tuple[str, str, str, int, float]:
+    def _parse_consume_result(self, result: list) -> tuple[str, str, bytes, int, float]:
         """Parse the result from consume_message Lua script.
 
-        Returns (queue_name, delivery_tag, payload_json, delivery_count, score).
+        Returns (queue_name, delivery_tag, payload, delivery_count, score). The payload stays
+        undecoded: one that is not UTF-8 would take the rest of its batch down here.
         """
         queue_name = result[0].decode() if isinstance(result[0], bytes) else result[0]
         delivery_tag = result[1].decode() if isinstance(result[1], bytes) else result[1]
-        payload_json = result[2].decode() if isinstance(result[2], bytes) else result[2]
         delivery_count = int(result[3] or 0)
-        return queue_name, delivery_tag, payload_json, delivery_count, float(result[4])
+        return queue_name, delivery_tag, result[2], delivery_count, float(result[4])
 
     async def _drain_expired_and_deliver(self, queue: str) -> bool:
         """Pop tags until one still has its message, or the queue runs dry.
@@ -1626,19 +1623,14 @@ class Channel:
                 if not queue_name:
                     continue
 
-                # Parse payload
-                payload_bytes = fields.get(b"payload") or fields.get("payload")
-                if not payload_bytes:
+                payload = fields.get(b"payload") or fields.get("payload")
+                if not payload:
                     continue
-                payload = json_loads(
-                    payload_bytes if isinstance(payload_bytes, str) else payload_bytes.decode(),
-                )
 
                 delivery_tag = self._next_delivery_tag()
-                payload.setdefault("properties", {})["delivery_tag"] = delivery_tag
-                self._fanout_tags.add(delivery_tag)
-
                 message = self._create_message(queue_name, payload, delivery_tag)
+                message.properties["delivery_tag"] = delivery_tag
+                self._fanout_tags.add(delivery_tag)
                 if await self._deliver_to_consumer(queue_name, message):
                     return True
                 # Fanout has nothing to restore to: the stream offset has moved
@@ -1655,12 +1647,12 @@ class Channel:
     def _create_message(
         self,
         queue: str,
-        payload: dict,
+        data: bytes,
         delivery_tag: str,
         delivery_count: int = 0,
         accept: AbstractSet[str] | None = None,
     ) -> Message:
-        """Create a Message from decoded payload dict.
+        """Create a Message from the stored payload.
 
         The AMQP redelivery flags are derived from ``delivery_count`` rather than
         a stored field of their own, so every path that can redeliver moves one
@@ -1672,36 +1664,22 @@ class Channel:
         it has to reach the message: it is what stops a body arriving in a
         format the application never agreed to read.
         """
-        body = payload.get("body", "")
-        content_type = payload.get("content-type", "application/json")
-        content_encoding = payload.get("content-encoding", "utf-8")
-        properties = payload.get("properties", {})
-        headers = payload.get("headers", {})
-
-        if isinstance(body, str):
-            if headers.get("body_encoding") == "base64":
-                body = base64.b64decode(body)
-            elif content_encoding not in ("binary", "ascii-8bit"):
-                body = body.encode(content_encoding)
-            else:
-                body = body.encode("utf-8")
-        elif isinstance(body, (dict, list)):
-            body = json_dumps(body).encode("utf-8")
-
+        envelope = decode_envelope(data, queue)
+        headers = envelope.headers
         if delivery_count > 0:
             headers["x-delivery-count"] = delivery_count
 
         return Message(
-            body=body,
+            body=envelope.body,
             delivery_tag=delivery_tag,
-            content_type=content_type,
-            content_encoding=content_encoding,
+            content_type=envelope.content_type,
+            content_encoding=envelope.content_encoding,
             delivery_info={
                 "exchange": "",
                 "routing_key": queue,
                 "redelivered": delivery_count > 0,
             },
-            properties=properties,
+            properties=envelope.properties,
             headers=headers,
             accept=accept,
             channel=self,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
@@ -1893,7 +1871,7 @@ class Channel:
         that finishes during one of the restores has its claim picked up here
         too instead of being dropped by the final assignment.
         """
-        keep: deque[tuple[str, str, str, int, float]] = deque()
+        keep: deque[tuple[str, str, bytes, int, float]] = deque()
         while self._prefetch_buffer:
             claimed = self._prefetch_buffer.popleft()
             if queue is not None and claimed[0] != queue:
@@ -2203,8 +2181,7 @@ class Channel:
         if not result:
             return None
 
-        queue_name, delivery_tag, payload_json, delivery_count, _ = self._parse_consume_result(result)
-        payload = json_loads(payload_json)
+        queue_name, delivery_tag, payload, delivery_count, _ = self._parse_consume_result(result)
         message = self._create_message(queue_name, payload, delivery_tag, delivery_count, accept)
         if not no_ack:
             self._delivered[delivery_tag] = (queue_name, message)

@@ -138,17 +138,24 @@ def default(
     revoked_tasks = consumer.controller.state.revoked
 
     def task_message_handler(message, body, ack, reject, callbacks, to_timestamp=to_timestamp):
-        if body is None and "args" not in message.payload:
+        try:
+            hybrid = "args" in message.payload
+        except TypeError as exc:
+            # The body is null, a number or a boolean.
+            raise InvalidTaskError(f"malformed message: {exc!r}") from exc
+        if body is None and not hybrid:
             body, headers, decoded, utc = (
                 message.body,
                 message.headers,
                 False,
                 app.uses_utc_timezone(),
             )
-        elif "args" in message.payload:
+        elif hybrid:
             body, headers, decoded, utc = hybrid_to_proto2(message, message.payload)
         else:
             body, headers, decoded, utc = proto1_to_proto2(message, body)
+        if "id" not in headers:
+            raise InvalidTaskError("malformed message: it has no task id")
 
         req = Req(
             message,

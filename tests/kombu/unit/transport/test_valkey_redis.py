@@ -1522,7 +1522,7 @@ class TestParseConsumeResult:
         q, tag, payload, rc, score = ch._parse_consume_result(result)
         assert q == "q1"
         assert tag == "tag1"
-        assert payload == '{"body": "hi"}'
+        assert payload == b'{"body": "hi"}'
         assert rc == 5
         assert score == 2461795972311600
 
@@ -3302,7 +3302,7 @@ class TestDeliverToConsumer:
         cb = MagicMock()
         ch._consumers["tag1"] = ("q1", cb, True)  # no_ack=True
 
-        msg = ch._create_message("q1", {"body": "hi", "properties": {}, "headers": {}}, "dtag1")
+        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
         await ch._deliver_to_consumer("q1", msg)
 
         cb.assert_called_once()
@@ -3313,7 +3313,7 @@ class TestDeliverToConsumer:
         cb = MagicMock()
         ch._consumers["tag1"] = ("q1", cb, False)  # no_ack=False
 
-        msg = ch._create_message("q1", {"body": "hi", "properties": {}, "headers": {}}, "dtag1")
+        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
         await ch._deliver_to_consumer("q1", msg)
 
         cb.assert_called_once()
@@ -3324,7 +3324,7 @@ class TestDeliverToConsumer:
         cb = AsyncMock()
         ch._consumers["tag1"] = ("q1", cb, True)
 
-        msg = ch._create_message("q1", {"body": "hi", "properties": {}, "headers": {}}, "dtag1")
+        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
         await ch._deliver_to_consumer("q1", msg)
 
         cb.assert_called_once()
@@ -3334,7 +3334,7 @@ class TestDeliverToConsumer:
         cb = MagicMock()
         ch._consumers["tag1"] = ("q2", cb, True)  # consumer for q2, not q1
 
-        msg = ch._create_message("q1", {"body": "hi", "properties": {}, "headers": {}}, "dtag1")
+        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
         await ch._deliver_to_consumer("q1", msg)
 
         cb.assert_not_called()
@@ -3355,7 +3355,7 @@ class TestFailingCallback:
 
     async def test_the_message_goes_back_through_the_counting_requeue(self):
         ch = self._channel_with_a_broken_callback()
-        msg = ch._create_message("q1", {"body": "hi", "properties": {}, "headers": {}}, "dtag1")
+        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
 
         assert await ch._deliver_to_consumer("q1", msg) is True
 
@@ -3365,7 +3365,7 @@ class TestFailingCallback:
 
     async def test_the_failure_is_logged_with_its_traceback(self, caplog):
         ch = self._channel_with_a_broken_callback()
-        msg = ch._create_message("q1", {"body": "hi", "properties": {}, "headers": {}}, "dtag1")
+        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
 
         with caplog.at_level(logging.ERROR, logger="kombu.transport.valkey_redis"):
             await ch._deliver_to_consumer("q1", msg)
@@ -3378,7 +3378,7 @@ class TestFailingCallback:
     async def test_a_fanout_delivery_has_nothing_to_requeue(self):
         ch = self._channel_with_a_broken_callback(no_ack=True)
         ch._fanout_tags.add("dtag1")
-        msg = ch._create_message("q1", {"body": "hi", "properties": {}, "headers": {}}, "dtag1")
+        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
 
         assert await ch._deliver_to_consumer("q1", msg) is True
 
@@ -3430,7 +3430,7 @@ class TestCreateMessage:
             "content-type": "application/octet-stream",
             "content-encoding": "utf-8",
         }
-        msg = ch._create_message("q1", payload, "tag1")
+        msg = ch._create_message("q1", json.dumps(payload).encode(), "tag1")
         assert msg.body == b"binary data"
 
     async def test_dict_body(self):
@@ -3442,7 +3442,7 @@ class TestCreateMessage:
             "content-type": "application/json",
             "content-encoding": "utf-8",
         }
-        msg = ch._create_message("q1", payload, "tag1")
+        msg = ch._create_message("q1", json.dumps(payload).encode(), "tag1")
         assert isinstance(msg.body, bytes)
 
     async def test_binary_content_encoding(self):
@@ -3454,7 +3454,7 @@ class TestCreateMessage:
             "content-type": "application/octet-stream",
             "content-encoding": "binary",
         }
-        msg = ch._create_message("q1", payload, "tag1")
+        msg = ch._create_message("q1", json.dumps(payload).encode(), "tag1")
         assert msg.body == b"raw string"
 
 

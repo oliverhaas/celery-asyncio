@@ -88,6 +88,27 @@
 - Async tasks that use Django's ORM run their queries in parallel. The queries
   of all async tasks went through one thread, so twelve queries of 0.3 seconds
   took 4 seconds with a loop concurrency of 20
+- One malformed message no longer stops the worker, and the next worker after
+  it. On Redis an unknown `content-encoding`, broken base64 or `"headers": null`
+  ended the worker with "Unrecoverable error". On RabbitMQ a task without an
+  `id`, with a wrong body or with `timelimit=5` did, and the message went
+  straight to the next worker. Such a message is now logged, rejected without
+  requeue and announced through `task_rejected`. A dead letter exchange on a
+  RabbitMQ queue receives it. Null `headers`, `properties` and
+  `content-encoding` count as not set. An error of a task's own `Request` class
+  or an unknown `timezone` setting is not the message's fault. It still stops
+  the worker on RabbitMQ, and the message stays in the queue
+- A message whose content type the worker does not accept is rejected, and an
+  unknown task whose body cannot be read is stored as failed, as in Celery. Both
+  were acked with nothing but a log line. Any other body that does not decode is
+  still acked
+- A time limit that is text or a decimal, such as `"20"`, works as in Celery. It
+  failed the task
+- On Redis a remote control message that could not be read stopped every worker
+  that received it. It is now logged and dropped
+- RabbitMQ: a delivery with a `body_encoding` header but no valid base64 body
+  went back to the queue at once, over and over. The body is now delivered as it
+  is
 
 ## v6.0.0a7
 

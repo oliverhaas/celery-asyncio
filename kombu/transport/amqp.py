@@ -641,18 +641,21 @@ class Channel:
 
         async def _on_incoming(incoming: aio_pika.abc.AbstractIncomingMessage) -> None:
             tag = str(incoming.delivery_tag)
+            readable = False
             try:
                 if not no_ack:
                     self._delivery_tag_map[tag] = incoming
                 msg = self._convert_message(incoming, queue, tag, consumer_tag=consumer_tag)
+                readable = True
                 await self._message_queue.put((queue, msg))
-            except Exception:
+            except Exception as exc:
                 # aiormq runs this in a task per delivery and drops the result,
-                # so an error raised here reaches nobody. Hand it back to the broker.
+                # so an error raised here reaches nobody. Hand it back to the broker,
+                # but not to the queue if it cannot be read: it would return at once.
                 logger.exception("Failed to accept delivery %s on queue %s", tag, queue)
                 self._delivery_tag_map.pop(tag, None)
                 if not no_ack:
-                    await incoming.nack(requeue=True)
+                    await incoming.nack(requeue=readable or isinstance(exc, MemoryError))
 
         await aio_queue.consume(
             callback=_on_incoming,
@@ -872,8 +875,12 @@ class Channel:
         headers = dict(incoming.headers) if incoming.headers else {}
         body = incoming.body
         if headers.get("body_encoding") == "base64":
-            del headers["body_encoding"]
-            body = base64.b64decode(body)
+            try:
+                body = base64.b64decode(body)
+                del headers["body_encoding"]
+            except ValueError:
+                # Not base64 after all. The consumer finds out what the body is.
+                pass
 
         return Message(
             body=body,

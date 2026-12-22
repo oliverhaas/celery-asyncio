@@ -7,10 +7,12 @@ the async methods for their specific backend.
 import base64
 import re
 from abc import ABC, abstractmethod
+from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from kombu.exceptions import ChannelError, ConnectionError
 from kombu.log import get_logger
+from kombu.utils.encoding import safe_repr
 from kombu.utils.json import dumps as json_dumps
 from kombu.utils.json import loads as json_loads
 
@@ -30,7 +32,7 @@ class Envelope(NamedTuple):
     """The fields a stored payload contributes to a :class:`~kombu.Message`."""
 
     body: bytes
-    content_type: str
+    content_type: str | None
     content_encoding: str
     properties: dict
     headers: dict
@@ -44,14 +46,21 @@ def _opaque(data: bytes) -> Envelope:
 def decode_envelope(data: bytes, queue: str) -> Envelope:
     """Split a stored payload into the fields a message is built from.
 
-    A payload that is not a kombu envelope, or an envelope whose body does not
-    decode, is handed on as opaque ``application/data`` bytes and logged, so
-    the consumer can reject it rather than the message disappearing.
+    A payload that cannot be read as a kombu envelope is logged and handed on
+    as opaque ``application/data`` bytes. The consumer can reject that, where
+    an error would end its loop and leave the message to the next consumer.
     """
     try:
         payload = json_loads(data)
-    except ValueError:
+    except JSONDecodeError, UnicodeDecodeError:
         # Not JSON at all: a raw body published by something else.
+        return _opaque(data)
+    except MemoryError:
+        raise
+    except Exception:
+        # JSON, but with a value that cannot be restored, such as one of a type
+        # that only the producer has registered.
+        logger.exception("Cannot read a message on queue %r; delivering the payload as raw bytes", queue)
         return _opaque(data)
 
     if not isinstance(payload, dict):
@@ -62,29 +71,41 @@ def decode_envelope(data: bytes, queue: str) -> Envelope:
         )
         return _opaque(data)
 
-    content_type = payload.get("content-type", "application/json")
-    content_encoding = payload.get("content-encoding", "utf-8")
-    properties = payload.get("properties", {})
-    headers = payload.get("headers", {})
-    body = payload.get("body", data)
-
     try:
-        if isinstance(body, str):
-            if headers.get("body_encoding") == "base64":
-                body = base64.b64decode(body)
-            elif content_encoding in ("binary", "ascii-8bit"):
-                body = body.encode("utf-8")
-            else:
-                body = body.encode(content_encoding)
-        elif isinstance(body, dict | list):
-            body = json_dumps(body).encode("utf-8")
-    except ValueError, TypeError, LookupError:
+        return _read_envelope(payload, data)
+    except MemoryError:
+        raise
+    except Exception:
         logger.exception(
-            "Cannot decode the body of a message on queue %r; delivering the payload as raw bytes",
+            "Cannot decode a message on queue %r with headers %.1024s; delivering the payload as raw bytes",
             queue,
+            safe_repr(payload.get("headers")),
         )
         return _opaque(data)
 
+
+def _read_envelope(payload: dict, data: bytes) -> Envelope:
+    # A null is what other languages write for a field that is not set.
+    content_type = payload.get("content-type", "application/json")
+    content_encoding = payload.get("content-encoding") or "utf-8"
+    properties = payload.get("properties") or {}
+    headers = payload.get("headers") or {}
+    body = payload.get("body", data)
+
+    if not isinstance(headers, dict) or not isinstance(properties, dict):
+        raise TypeError("the headers and the properties of a message must be mappings")
+    if not isinstance(content_type, str | None) or not isinstance(content_encoding, str):
+        raise TypeError("the content type and encoding of a message must be strings")
+
+    if isinstance(body, str):
+        if headers.get("body_encoding") == "base64":
+            body = base64.b64decode(body)
+        elif content_encoding in ("binary", "ascii-8bit"):
+            body = body.encode("utf-8")
+        else:
+            body = body.encode(content_encoding)
+    elif not isinstance(body, bytes):
+        body = json_dumps(body).encode("utf-8")
     return Envelope(body, content_type, content_encoding, properties, headers)
 
 

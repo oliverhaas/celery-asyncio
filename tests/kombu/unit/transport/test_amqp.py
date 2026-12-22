@@ -1046,7 +1046,14 @@ class TestChannelDrainEvents:
         # delivery_tag_map should track it for ack
         assert "99" in channel._delivery_tag_map
 
-    async def test_a_delivery_that_cannot_be_accepted_goes_back_to_the_broker(self, channel, caplog):
+    @pytest.mark.parametrize(
+        ("failing", "requeue"),
+        [
+            pytest.param(lambda channel: (channel, "_convert_message"), False, id="unreadable-message"),
+            pytest.param(lambda channel: (channel._message_queue, "put"), True, id="queue-put"),
+        ],
+    )
+    async def test_a_delivery_is_requeued_unless_it_cannot_be_read(self, channel, caplog, failing, requeue):
         """aiormq never looks at the delivery task, so nothing here may be lost."""
         aio_q = _make_aio_queue("q1")
         channel._declared_queues["q1"] = aio_q
@@ -1055,11 +1062,11 @@ class TestChannelDrainEvents:
 
         incoming = _make_incoming_message(delivery_tag=99)
         incoming.nack = AsyncMock()
-        with patch.object(channel, "_convert_message", side_effect=ValueError("unreadable properties")):
+        with patch.object(*failing(channel), side_effect=ValueError("broken")):
             with caplog.at_level("ERROR", logger="kombu.transport.amqp"):
                 await internal_callback(incoming)
 
-        incoming.nack.assert_awaited_once_with(requeue=True)
+        incoming.nack.assert_awaited_once_with(requeue=requeue)
         assert channel._message_queue.empty()
         assert "99" not in channel._delivery_tag_map
         assert "Failed to accept delivery 99 on queue q1" in caplog.text
@@ -1325,6 +1332,11 @@ class TestChannelConvertMessage:
 
         assert msg.body == raw
         assert msg.headers == {"task": "add"}
+
+    def test_a_body_that_is_not_base64_is_delivered_as_it_is(self, channel):
+        incoming = _make_incoming_message(body=b"[1]", headers={"body_encoding": "base64"})
+
+        assert channel._convert_message(incoming, "q1", "1").body == b"[1]"
 
     def test_body_is_left_alone_without_a_body_encoding_header(self, channel):
         raw = b"\x80\x05\x95 binary"

@@ -473,6 +473,12 @@ class Consumer:
 
     def on_decode_error(self, message, exc):
         """Callback called if an error occurs while decoding a message."""
+        name = (message.headers or {}).get("task")
+        if isinstance(name, str) and name not in self.strategies:
+            # The body is decoded before anything looks at the name.
+            return self.on_unknown_task(None, message, KeyError(name))
+        if isinstance(exc, ContentDisallowed):
+            return self.on_invalid_task(None, message, exc)
         crit(
             MESSAGE_DECODE_ERROR,
             exc,
@@ -764,6 +770,9 @@ class Consumer:
                 strategy = strategies[type_]
             except KeyError as exc:
                 return on_unknown_task(payload, message, exc)
+            except TypeError:
+                # A name that is a list or a mapping names no task.
+                return on_unknown_message(payload, message)
             else:
                 try:
                     # ack/reject are async in kombu but called from

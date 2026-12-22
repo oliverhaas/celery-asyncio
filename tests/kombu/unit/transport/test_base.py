@@ -1,6 +1,7 @@
 """Tests for the shared transport base."""
 
 import base64
+import json
 import logging
 
 import pytest
@@ -76,6 +77,23 @@ class test_decode_envelope:
 
         assert envelope == Envelope(data, "application/data", "binary", {}, {})
         assert "myqueue" in caplog.text
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            {"headers": [1]},
+            {"headers": {"price": {"__type__": "money", "__value__": 1}}},
+            {"properties": "x"},
+            {"content-type": ["application/json"]},
+            {"content-encoding": 8},
+        ],
+    )
+    def test_a_field_of_the_wrong_type_leaves_raw_bytes_and_a_null_one_counts_as_unset(self, field):
+        broken = json.dumps({"body": "{}", **field}).encode()
+        null = json.dumps({"body": "{}", **dict.fromkeys(field)}).encode()
+
+        assert decode_envelope(broken, "q") == Envelope(broken, "application/data", "binary", {}, {})
+        assert decode_envelope(null, "q")._replace(content_type=None) == Envelope(b"{}", None, "utf-8", {}, {})
 
     def test_body_defaults_to_the_whole_payload(self):
         data = json_dumps({"content-type": "application/json"}).encode()
