@@ -6,6 +6,7 @@ import pytest
 from kombu.common import QoS
 
 from celery.bootsteps import CLOSE, RUN
+from celery.platforms import EX_OK
 from celery.utils.scheduling import Timer
 from celery.worker import loops, state
 from celery.worker.loops import _check_restart_conditions, _enter_draining, asynloop
@@ -351,6 +352,16 @@ class test_check_restart_conditions(LoopCase):
 
         assert _check_restart_conditions(obj, pool) is None
         assert restarts == ["all started tasks finished during drain"]
+
+    def test_a_worker_told_to_stop_during_its_drain_does_not_restart(self, monkeypatch):
+        restarts = []
+        monkeypatch.setattr(loops, "_trigger_restart", restarts.append)
+        monkeypatch.setattr(state, "should_stop", EX_OK)
+        obj = self.make_obj()
+        state.is_draining = True
+
+        assert _check_restart_conditions(obj, FakePool()) is None
+        assert restarts == []
 
 
 class test_asynloop_draining(LoopCase):

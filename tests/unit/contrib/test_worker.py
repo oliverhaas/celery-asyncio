@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from unittest.mock import patch
 
@@ -10,6 +11,8 @@ import celery.contrib.testing.tasks  # noqa
 from celery import Celery
 from celery.contrib.testing.app import TestApp, setup_default_app
 from celery.contrib.testing.worker import TestWorkController, start_worker
+from celery.signals import worker_shutdown
+from celery.worker import state
 
 
 @pytest.mark.usefixtures("restore_logging")
@@ -63,6 +66,22 @@ class test_worker:
             result = self.add.s(1, 2).apply_async()
             val = result.get(timeout=5)
         assert val == 3
+
+    def test_a_remote_shutdown_stops_the_worker_and_leaves_no_stop_request(self):
+        shut_down = threading.Event()
+
+        def on_worker_shutdown(**kwargs):
+            shut_down.set()
+
+        worker_shutdown.connect(on_worker_shutdown)
+        try:
+            with start_worker(app=self.app, loglevel=0) as w:
+                replies = self.app.control.shutdown(reply=True, limit=1, timeout=5)
+                assert shut_down.wait(5)
+        finally:
+            worker_shutdown.disconnect(on_worker_shutdown)
+        assert replies == [{w.hostname: {"ok": "shutdown started"}}]
+        assert not state.shutdown_requested()
 
     def test_start_worker_propagates_a_startup_failure(self):
         """A worker that cannot start must not leave the caller waiting.

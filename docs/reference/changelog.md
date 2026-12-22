@@ -41,6 +41,22 @@
   and ran its callbacks, and one whose cleanup raised was stored as `FAILURE`
   and ran its errbacks. The same applies to a task cancelled by a shutdown,
   which has one outcome and runs its errbacks once
+- `app.control.shutdown()` and `celery control shutdown` shut a worker down the
+  way SIGTERM does. On Redis and Valkey the command ended the worker's event
+  loop instead: the process was gone after 0.1 seconds, running tasks stayed
+  `PENDING`, prefetched ones waited for the visibility timeout or were stored
+  as failed with "Event loop is closed", and `worker_shutdown` was not sent.
+  The worker now also answers the command with "shutdown started", where
+  `celery control shutdown` used to end with "No nodes replied within time
+  constraint" on every broker. A worker told to stop, by the command or by a
+  signal, while it drains for a restart of its own no longer restarts when its
+  last task ends in that moment
+- A control command of your own that raises `WorkerShutdown`, `WorkerTerminate`
+  or `SystemExit` shuts the worker down on Redis and Valkey as it does on the
+  other brokers. It ended the event loop there too, with the running tasks left
+  `PENDING`
+- A second worker started in the same process no longer stops at once because
+  the first one was told to stop
 
 ## v6.0.0a7
 

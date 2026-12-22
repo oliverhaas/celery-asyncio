@@ -14,6 +14,8 @@ from kombu.utils.uuid import uuid
 
 from celery import states
 from celery.backends.base import DisabledBackend
+from celery.exceptions import WorkerShutdown, WorkerTerminate
+from celery.platforms import EX_OK
 from celery.utils.collections import AttributeDict, LimitedSet
 from celery.utils.functional import maybe_list
 from celery.utils.scheduling import Timer
@@ -107,6 +109,23 @@ class test_Pidbox:
 
         pbox.node.handle_message.assert_awaited_once_with({"method": "ping"}, None)
         parent.app.clock.forward.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        ("exc", "should_stop", "should_terminate"),
+        [(WorkerShutdown(3), 3, None), (WorkerTerminate(4), None, 4), (SystemExit(5), 5, None)],
+    )
+    async def test_a_command_that_exits_stops_the_worker_through_its_flags(
+        self, exc, should_stop, should_terminate, monkeypatch
+    ):
+        monkeypatch.setattr(worker_state, "should_stop", None)
+        monkeypatch.setattr(worker_state, "should_terminate", None)
+        pbox = Pidbox(Mock())
+        pbox.node = AsyncMock()
+        pbox.node.handle_message.side_effect = exc
+
+        await pbox.on_message({"method": "leave"}, None)
+
+        assert (worker_state.should_stop, worker_state.should_terminate) == (should_stop, should_terminate)
 
     async def test_on_message_reopens_the_mailbox_after_a_command_error(self):
         parent = Mock()
@@ -801,9 +820,12 @@ class test_ControlPanel:
 
     async def test_shutdown(self):
         m = {"method": "shutdown", "destination": hostname}
-        with pytest.raises(SystemExit) as excinfo:
-            await self.panel.handle_message(m, None)
-        assert excinfo.value.code == 0
+        try:
+            r = await self.panel.handle_message(m, None)
+            assert worker_state.should_stop == EX_OK
+        finally:
+            worker_state.should_stop = None
+        assert r == {"ok": "shutdown started"}
 
     async def test_panel_reply(self):
 

@@ -90,6 +90,10 @@ def _check_restart_conditions(obj, pool) -> str | None:
     Returns a reason string if draining should be initiated (or restart
     triggered), or None if nothing to do.
     """
+    if state.shutdown_requested():
+        # Told to stop, which the loop acts on next. A restart would undo it.
+        return None
+
     app = obj.app
     now = time.monotonic()
 

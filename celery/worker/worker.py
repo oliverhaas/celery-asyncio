@@ -197,6 +197,8 @@ class WorkController:
 
     async def start(self):
         """Start the worker using native asyncio."""
+        # A request left by an earlier worker in this process would stop this one at once.
+        state.should_stop = state.should_terminate = None
         try:
             await self.blueprint.start(self)
         except WorkerTerminate:

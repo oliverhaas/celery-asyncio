@@ -185,7 +185,7 @@ def _start_worker_thread(
                 "to execute."
             ) from None
         finally:
-            state.should_terminate = None
+            state.should_stop = state.should_terminate = None
 
 
 def _wait_until_ready(

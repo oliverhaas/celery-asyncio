@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -241,6 +242,27 @@ class test_WorkController(ConsumerCase):
         worker2.steps = [sec]
         await worker2.start()
         assert sec.stop.call_count
+
+    async def test_a_stop_request_ends_every_running_worker_but_none_started_later(self):
+        async def poll(worker):
+            while True:
+                state.maybe_shutdown()
+                await asyncio.sleep(0)
+
+        workers = [self.create_worker() for _ in range(3)]
+        for worker in workers:
+            worker.blueprint = Mock(name="blueprint", start=poll)
+            worker.stop = AsyncMock(name="stop")
+        running = [asyncio.create_task(worker.start()) for worker in workers[:2]]
+        await asyncio.sleep(0)
+
+        state.should_stop = EX_OK
+        await asyncio.wait_for(asyncio.gather(*running), 5)
+        later = asyncio.create_task(workers[2].start())
+        await asyncio.sleep(0.01)
+
+        assert not later.done()
+        later.cancel()
 
     def test_statedb(self, tmp_path):
         with patch("celery.worker.worker.state.Persistent") as Persistent:

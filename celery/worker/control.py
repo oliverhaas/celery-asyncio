@@ -15,7 +15,6 @@ TERM_SIGNAME = "SIGTERM"
 
 from celery import states
 from celery.backends.base import BaseKeyValueStoreBackend, DisabledBackend
-from celery.exceptions import WorkerShutdown
 from celery.platforms import EX_OK
 from celery.platforms import signals as _signals
 from celery.utils.functional import maybe_list
@@ -623,7 +622,9 @@ def pool_restart(state, modules=None, reload=False, reloader=None, **kwargs):
 def shutdown(state, msg="Got shutdown from remote", **kwargs):
     """Shutdown worker(s)."""
     logger.warning(msg)
-    raise WorkerShutdown(EX_OK)
+    # The flag a raised WorkerShutdown sets as well, but without a reply.
+    worker_state.should_stop = EX_OK
+    return ok("shutdown started")
 
 
 # -- Queues
