@@ -109,6 +109,11 @@
 - RabbitMQ: a delivery with a `body_encoding` header but no valid base64 body
   went back to the queue at once, over and over. The body is now delivered as it
   is
+- Retrying a task sent with `serializer="pickle"` or `compression=...` over
+  Valkey or Redis stopped the worker with `Incorrect padding`, and the retry was
+  lost. The header that marks the first message's base64 envelope went out again
+  with the retry, whose body is not encoded that way. The memory, filesystem and
+  PostgreSQL transports had the same error
 
 ## v6.0.0a7
 

@@ -100,6 +100,8 @@ def _read_envelope(payload: dict, data: bytes) -> Envelope:
     if isinstance(body, str):
         if headers.get("body_encoding") == "base64":
             body = base64.b64decode(body)
+            # It describes the envelope. A retry publishes the headers again, with a body of its own.
+            headers = {name: value for name, value in headers.items() if name != "body_encoding"}
         elif content_encoding in ("binary", "ascii-8bit"):
             body = body.encode("utf-8")
         else:

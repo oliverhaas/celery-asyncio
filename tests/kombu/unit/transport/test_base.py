@@ -36,11 +36,14 @@ class test_decode_envelope:
                 "body": base64.b64encode(b"\x00\xff").decode(),
                 "content-type": "application/data",
                 "content-encoding": "binary",
-                "headers": {"body_encoding": "base64"},
+                "headers": {"body_encoding": "base64", "lang": "py"},
             },
         ).encode()
 
-        assert decode_envelope(data, "q").body == b"\x00\xff"
+        envelope = decode_envelope(data, "q")
+
+        assert envelope.body == b"\x00\xff"
+        assert envelope.headers == {"lang": "py"}
 
     def test_structured_body_is_reserialized(self):
         data = json_dumps({"body": [1, 2], "content-type": "application/json"}).encode()
