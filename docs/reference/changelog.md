@@ -22,6 +22,28 @@
   delivery limit and optional `UNLOGGED` tables. Install it with the
   `postgres` extra (#66)
 
+### Changed
+
+- With Django, each async task of the worker runs its ORM calls and its
+  thread-sensitive `sync_to_async` functions in a thread of its own, as an
+  async Django view does. All async tasks shared one thread before. A worker
+  can now open one database connection per running async task, so
+  `loop workers x loop concurrency + sync workers` has to stay below
+  `max_connections` of the server. Code that relied on the thread-sensitive
+  functions of different tasks never running at the same time needs an
+  executor of its own. The Django page of the docs explains both, and how to
+  use a connection pool
+- With Django's connection pool, `max_size` has to be at least the number of
+  slots of the worker. A task that has queried once holds its connection until
+  it ends, so tasks that then wait for long can leave others without one:
+  "couldn't get a connection after 30.00 sec". The Django page of the docs
+  shows how to give the connection back before a long wait
+- With SQLite, async tasks that write at the same time can fail with "database
+  is locked", because they no longer share one connection. Use
+  `--loop-concurrency=1`, or `"OPTIONS": {"transaction_mode": "IMMEDIATE",
+  "timeout": 20}`. An embedded worker with an in-memory test database needs a
+  loop concurrency of 1
+
 ### Fixed
 
 - Tasks that used Django's async ORM no longer log `SynchronousOnlyOperation`
@@ -57,6 +79,15 @@
   `PENDING`
 - A second worker started in the same process no longer stops at once because
   the first one was told to stop
+- One dropped database connection no longer breaks every async task that uses
+  Django's ORM until the worker is restarted. The async tasks shared a
+  connection in a thread that the worker never closed, so after a database
+  restart or an idle timeout each of them failed with "the connection is
+  closed". The worker now closes the connections of an async task when the
+  task ends, also when it fails, is revoked or hits a time limit
+- Async tasks that use Django's ORM run their queries in parallel. The queries
+  of all async tasks went through one thread, so twelve queries of 0.3 seconds
+  took 4 seconds with a loop concurrency of 20
 
 ## v6.0.0a7
 

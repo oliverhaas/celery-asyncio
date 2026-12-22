@@ -14,7 +14,7 @@ import typing
 import warnings
 import weakref
 from collections import UserDict, defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from operator import attrgetter
@@ -487,6 +487,9 @@ class Celery:
     _local = None
     _fixups = None
     _conf = None
+
+    #: Set by a fixup to run each async task of the worker as ``wrapper(run, *args)``.
+    _async_task_wrapper: typing.Callable[..., Coroutine[typing.Any, typing.Any, None]] | None = None
 
     #: Signal sent when app is loading configuration.
     on_configure = None

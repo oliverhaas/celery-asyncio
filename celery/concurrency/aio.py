@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
+from functools import partial
 from threading import Lock
 from typing import Any
 
@@ -681,8 +682,11 @@ class TaskPool(BasePool):
             job = AsyncApplyResult(worker, args[1], self._forget_async_job)
             with self._jobs_lock:
                 self._async_jobs[job.id] = job
+            run: Callable = self._run_async_task
+            if self.app._async_task_wrapper is not None:
+                run = partial(self.app._async_task_wrapper, run)
             worker.submit(
-                self._run_async_task,
+                run,
                 args,
                 callback,
                 accept_callback,

@@ -2,19 +2,25 @@
 # https://github.com/celery/celery
 """Django-specific customization."""
 
+import asyncio
 import os
 import sys
+import threading
 import warnings
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, cast
 
+from asgiref.sync import SyncToAsync, ThreadSensitiveContext
 from kombu.utils.imports import symbol_by_name
 from kombu.utils.objects import cached_property
 
 from celery import _state, signals
 from celery.exceptions import FixupWarning, ImproperlyConfigured
 from celery.local import Proxy
+from celery.utils.log import get_logger
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -31,6 +37,8 @@ if TYPE_CHECKING:
 
 
 __all__ = ("DjangoFixup", "fixup")
+
+logger = get_logger(__name__)
 
 ERR_NOT_INSTALLED = """\
 Environment variable DJANGO_SETTINGS_MODULE is defined
@@ -122,6 +130,27 @@ class DjangoFixup:
         return symbol_by_name("django.utils.timezone:now")
 
 
+class _TaskThread(ThreadPoolExecutor):
+    """The thread for the ORM calls of one async task, started by the first of them."""
+
+    used = False
+    _ident: int | None = None
+
+    def __init__(self) -> None:
+        super().__init__(max_workers=1)
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        # ``asyncio.run`` in the thread would wait forever for the thread that it blocks.
+        if threading.get_ident() == self._ident:
+            raise RuntimeError("Single thread executor already being used, would deadlock")
+        self.used = True
+        return super().submit(self._call, fn, *args, **kwargs)
+
+    def _call(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        self._ident = threading.get_ident()
+        return fn(*args, **kwargs)
+
+
 class DjangoWorkerFixup:
     _db_recycles = 0
 
@@ -151,6 +180,7 @@ class DjangoWorkerFixup:
         signals.beat_embedded_init.connect(self.close_database)
         signals.task_prerun.connect(self.on_task_prerun)
         signals.task_postrun.connect(self.on_task_postrun)
+        self.app._async_task_wrapper = self.run_async_task
         self.close_database()
         self.close_cache()
         return self
@@ -165,6 +195,37 @@ class DjangoWorkerFixup:
         if not getattr(sender.request, "is_eager", False):
             self.close_database()
             self.close_cache()
+
+    async def run_async_task(self, run: Callable[..., Coroutine[Any, Any, None]], *args: Any) -> None:
+        """Run an async task with its own thread for the ORM, as Django runs an ASGI request.
+
+        Only that thread can close the connections that the async ORM opens in it.
+        """
+        context, thread = ThreadSensitiveContext(), _TaskThread()
+        # Not entered: before asgiref 3.12 its exit blocks the event loop until the thread is done.
+        SyncToAsync.thread_sensitive_context.set(context)
+        executors = SyncToAsync.context_to_thread_executor
+        executors[context] = thread
+        try:
+            await run(*args)
+        finally:
+            # An asyncio task that outlives this one must not use a thread that has ended.
+            executors[context] = SyncToAsync.single_thread_executor
+            if thread.used:
+                # A cancelled task can leave its query running, and the close is queued behind it. The
+                # task keeps its slot until then, so that the slots limit the number of connections.
+                closed = thread.submit(self._close_task_database)
+                thread.shutdown(wait=False)
+                # The task is reported, so a loop that stops during this wait loses nothing.
+                cast("Any", asyncio.current_task())._log_destroy_pending = False
+                await asyncio.shield(asyncio.wrap_future(closed))
+
+    def _close_task_database(self) -> None:
+        # The thread ends with the task, so CELERY_DB_REUSE_MAX cannot keep its connections.
+        try:
+            self._close_database()
+        except Exception:
+            logger.exception("Failed to close the database connections of an async task")
 
     def close_database(self, **kwargs: Any) -> None:
         if not self.db_reuse_max:

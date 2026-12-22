@@ -51,7 +51,9 @@ Async tasks can achieve high concurrency because they don't block threads. A sin
 celery -A app worker --loop-workers=1 --loop-concurrency=1000
 ```
 
-This is useful for I/O-bound workloads like HTTP requests, database queries, or message publishing.
+This is useful for I/O-bound workloads like HTTP requests or message publishing.
+
+Async tasks that query a database need a lower number, because each running query occupies a database connection. With Django's ORM every running task can hold a connection of its own: see [Database connections](django.md#database-connections).
 
 ## Task timeouts
 

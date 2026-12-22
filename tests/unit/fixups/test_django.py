@@ -1,11 +1,16 @@
+import asyncio
 import socket
 import sys
+import threading
 from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from asgiref.sync import sync_to_async
 
 from celery import Celery, signals
+from celery.app.trace import trace_task_ret
+from celery.concurrency.aio import TaskPool
 from celery.fixups.django import DjangoFixup, DjangoWorkerFixup, FixupWarning, fixup
 from celery.local import Proxy
 from tests.unit import conftest
@@ -396,3 +401,133 @@ class test_DjangoWorkerFixup(FixupCase):
         f = self.Fixup(self.app)
         f.django_setup()
         django.setup.assert_called_with()
+
+
+class ThreadConnections:
+    def __init__(self):
+        self.local = threading.local()
+        self.open = []
+
+    def query(self):
+        if not hasattr(self.local, "connection"):
+            self.local.connection = connection = Mock(name="connection")
+            connection.close.side_effect = lambda: self.open.remove(connection)
+            self.open.append(connection)
+        return threading.current_thread()
+
+    def all(self, initialized_only=False):
+        return [self.local.connection] if hasattr(self.local, "connection") else []
+
+
+class test_DjangoWorkerFixup_async_tasks(FixupCase):
+    Fixup = DjangoWorkerFixup
+
+    @pytest.fixture
+    def db(self):
+        return ThreadConnections()
+
+    @pytest.fixture
+    def worker_fixup(self, db):
+        with self.fixup_context(self.app) as (f, _, _):
+            f._db.connections = db
+            yield f
+
+    def test_no_async_task_of_the_worker_gets_the_connection_of_another(self, worker_fixup, db):
+        opened, finished = [], threading.Event()
+
+        @self.app.task(name="fixups.query", shared=False)
+        async def query():
+            await sync_to_async(db.query)()
+            opened.append(db.open[:])
+            if len(opened) == 2:
+                finished.set()
+
+        worker_fixup.install()
+        pool = TaskPool(app=self.app, loop_concurrency=1)
+        pool.start()
+        try:
+            for task_id in ("1", "2"):
+                request = {"id": task_id, "task": query.name, "hostname": "testhost", "delivery_info": {}}
+                pool.apply_async(trace_task_ret, args=(query.name, task_id, request, ((), {}, {}), None, None))
+            assert finished.wait(10)
+        finally:
+            pool.stop()
+
+        (first,), (second,) = opened
+        assert first is not second
+        first.close.assert_called_once_with()
+
+    async def test_two_tasks_use_the_database_at_once(self, worker_fixup, db):
+        both = threading.Barrier(2, timeout=10)
+        threads = []
+
+        def query():
+            both.wait()
+            threads.append(db.query())
+
+        await asyncio.gather(*(worker_fixup.run_async_task(sync_to_async(query)) for _ in range(2)))
+
+        assert threads[0] is not threads[1]
+        assert db.open == []
+
+    @pytest.mark.parametrize("cancel_the_wait", [False, True])
+    async def test_a_query_that_outlives_its_cancelled_task_gets_its_connection_closed(
+        self,
+        worker_fixup,
+        db,
+        cancel_the_wait,
+    ):
+        started, release, threads = threading.Event(), threading.Event(), []
+        reported = asyncio.Event()
+
+        def slow_query():
+            threads.append(db.query())
+            started.set()
+            assert release.wait(10)
+
+        async def run():
+            try:
+                await sync_to_async(slow_query)()
+            finally:
+                reported.set()
+
+        task = asyncio.create_task(worker_fixup.run_async_task(run))
+        try:
+            assert await asyncio.to_thread(started.wait, 10)
+            task.cancel()
+            await asyncio.wait_for(reported.wait(), 10)
+            assert not task.done()
+            assert len(db.open) == 1
+            if cancel_the_wait:
+                task.cancel()
+                await asyncio.wait([task], timeout=10)
+                assert task.cancelled()
+        finally:
+            release.set()
+
+        await asyncio.wait([task], timeout=10)
+        await asyncio.to_thread(threads[0].join, 10)
+        assert task.cancelled()
+        assert db.open == []
+
+    async def test_an_asyncio_task_that_outlives_its_task_uses_the_shared_thread(self, worker_fixup):
+        finished, leftovers = asyncio.Event(), []
+
+        async def left_behind():
+            await finished.wait()
+            return await sync_to_async(threading.current_thread)()
+
+        async def run():
+            leftovers.append(asyncio.create_task(left_behind()))
+
+        await asyncio.create_task(worker_fixup.run_async_task(run))
+        finished.set()
+
+        assert await leftovers[0] is await sync_to_async(threading.current_thread)()
+
+    async def test_asyncio_run_in_the_thread_of_a_task_raises_instead_of_hanging(self, worker_fixup):
+        def nested():
+            asyncio.run(asyncio.wait_for(sync_to_async(threading.current_thread)(), 5))
+
+        with pytest.raises(RuntimeError, match="would deadlock"):
+            await asyncio.create_task(worker_fixup.run_async_task(sync_to_async(nested)))
