@@ -71,6 +71,28 @@ class MyStep(bootsteps.Step):
         ...
 ```
 
+A `ConsumerStep` consumes messages of its own in the worker:
+
+```python
+class AuditStep(bootsteps.ConsumerStep):
+    def get_consumers(self, channel):
+        return [
+            kombu.Consumer(
+                channel, queues=[kombu.Queue("audit")], callbacks=[self.on_message], accept=["json"], prefetch_count=10
+            )
+        ]
+
+    async def on_message(self, body, message):
+        ...
+        await message.ack()
+
+app.steps["consumer"].add(AuditStep)
+```
+
+The step has a channel of its own, which the worker reads beside the consumer loop. A callback that waits holds up its own step and not the tasks, and an error in it is logged. Callbacks run on the worker's event loop, so they must not block. `message.ack()`, `reject()` and `requeue()` are coroutines: a callback from classic Celery that calls them without `await` never acknowledges its messages. Set `prefetch_count` to limit how many unacknowledged messages the step holds.
+
+A worker that stops or reconnects cancels a running callback and waits until it has ended. On RabbitMQ it cancels at once. On Valkey and Redis it first gives the callback time to finish: about 12 seconds when the worker stops, longer than the 10 seconds Docker gives a container, and `broker_connection_timeout` (4 seconds by default) when it reconnects.
+
 ## Shutdown and restart
 
 - **Signals and remote control**: `SIGTERM` and the first `SIGINT` start a warm shutdown. So do `app.control.shutdown()` and `celery control shutdown`, which answer as soon as the worker has been told to stop. `SIGQUIT` or a second `SIGINT` starts a cold one, and so does `SIGTERM` with `REMAP_SIGTERM=SIGQUIT`. `SIGHUP` restarts a worker detached from its terminal, after a warm shutdown.

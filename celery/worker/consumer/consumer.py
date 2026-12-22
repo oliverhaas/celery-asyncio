@@ -882,4 +882,17 @@ class Evloop(bootsteps.StartStopStep):
     last = True
 
     async def start(self, c):
-        await c.loop(*c.loop_args())
+        # Read from here and not from the steps' own start(): a callback may
+        # use what a later step sets up, and must not run on a dead connection.
+        readers = [
+            asyncio.create_task(loops.read_channel(step, channel))
+            for step in c.steps
+            if isinstance(step, bootsteps.ConsumerStep)
+            for channel in step._own_channels(c)
+        ]
+        try:
+            await c.loop(*c.loop_args())
+        finally:
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)

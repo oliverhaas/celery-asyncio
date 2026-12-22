@@ -1758,6 +1758,9 @@ class Channel:
                         await result
                 except Exception as error:
                     await self._on_callback_failure(queue, delivery_tag, error)
+                if no_ack:
+                    # No ack will come to drop the tag, and gossip gets one per event.
+                    self._fanout_tags.discard(delivery_tag)
                 return True
         return False
 
@@ -2233,7 +2236,8 @@ class Channel:
 
         # Let iterations finish within `block_timeout` so an in-flight pop is
         # delivered, then cancel a hung one; the visibility sweep recovers what that strands.
-        consumer_tasks = [t for t in (self._consume_iter_task, self._xread_iter_task) if t is not None and not t.done()]
+        # One that failed already is included, or asyncio logs its error as never retrieved.
+        consumer_tasks = [t for t in (self._consume_iter_task, self._xread_iter_task) if t is not None]
         if consumer_tasks:
             drain_timeout = self._block_timeout + CLOSE_DRAIN_HEADROOM
             try:
@@ -2476,14 +2480,18 @@ class Transport(BaseTransport):
             # channel requeues, restores prefetch and deletes queues as it goes.
             self._connected = False
             try:
-                for channel in channels:
-                    await channel.close()
+                # All at once, or one that waits for a callback would leave the
+                # rest open when the caller stops waiting.
+                outcomes = await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
             finally:
                 # Draining a channel can be cancelled or can fail on a broker
                 # that has gone away. Either way the sockets go.
                 clients = [c for c in (self._subclient, self._client) if c is not None]
                 self._client = self._subclient = None
                 await self._aclose_clients(clients)
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
 
     @staticmethod
     async def _aclose_clients(clients: list[Any]) -> None:

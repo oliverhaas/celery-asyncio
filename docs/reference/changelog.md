@@ -131,6 +131,38 @@
 - On RabbitMQ, a publish at the moment the connection is lost is now retried.
   It could raise a plain `RuntimeError: <Connection ...> closed`, which the
   retry policy does not cover
+- Gossip works, and so does a `ConsumerStep` of your own. A consumer step opens
+  a channel for its consumers, and the worker only read the default one, so
+  nothing ever arrived: no worker saw another one join, leave or get lost,
+  `Signature.election()` never ran its task, a custom step never got a message,
+  and on RabbitMQ the unread events piled up in the memory of the worker. The
+  worker now reads the channel of every consumer step while its loop runs. A
+  callback that waits or raises holds up its own step and not the tasks. On
+  Valkey and Redis a worker with gossip keeps one more connection open for it
+- On Valkey and Redis the events about workers also go to a second exchange,
+  `<event_exchange>.worker`, and gossip reads only that one. A fanout has no
+  routing keys, so every worker would otherwise read the task events of all
+  workers under `-E`. Monitors such as Flower read `<event_exchange>` as before.
+  A Redis ACL that lists the keys needs the new one
+- `WorkerShutdown` or `WorkerTerminate` raised by the callback of a
+  `ConsumerStep` stops the worker as a shutdown command does
+- A `ConsumerStep` logs a warning when its callback is not `async` and leaves a
+  message unacknowledged. `message.ack()` is a coroutine here, and a callback
+  from classic Celery only created it
+- `Signature.election()` runs its task on the worker that wins. Gossip published
+  it with the blocking `apply_async()`, which raises on the event loop
+- Gossip works on Valkey and Redis, where a fanout message carries the name of
+  the queue and not its routing key, so election events ended in an error. Gossip
+  now goes by the type of the event
+- A lost Valkey or Redis connection no longer logs "Task exception was never
+  retrieved" for a channel whose read had failed before it was closed
+- A Valkey or Redis channel no longer keeps the tag of every fanout message that
+  a `no_ack` consumer got. The tags piled up in the memory of anything that reads
+  events or remote control commands for a long time
+- After a lost Valkey or Redis connection a channel could stay open for good and
+  log "Error in periodic expires refresh" every 5 seconds. The channels of a
+  connection now close all at once, so that one which is slow or fails no
+  longer keeps the others open
 
 ## v6.0.0a7
 

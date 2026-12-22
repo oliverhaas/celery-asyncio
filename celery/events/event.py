@@ -12,6 +12,7 @@ __all__ = (
     "event_exchange",
     "get_exchange",
     "group_from",
+    "worker_exchange",
 )
 
 EVENT_EXCHANGE_NAME = "celeryev"
@@ -68,3 +69,11 @@ def get_exchange(conn, name=EVENT_EXCHANGE_NAME):
     if name != ex.name:
         ex.name = name
     return ex
+
+
+def worker_exchange(exchange):
+    """Get the exchange that carries the worker events alone.
+
+    It exists beside a fanout exchange, which has no routing keys to pick them by.
+    """
+    return Exchange(f"{exchange.name}.worker", type="fanout")

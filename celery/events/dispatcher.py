@@ -17,7 +17,7 @@ from celery.utils.log import get_logger
 from celery.utils.nodenames import anon_nodename
 from celery.utils.time import utcoffset
 
-from .event import Event, get_exchange, group_from
+from .event import Event, get_exchange, group_from, worker_exchange
 
 __all__ = ("EventDispatcher",)
 
@@ -182,18 +182,21 @@ class EventDispatcher:
             # them raised AttributeError and got buffered (upstream acce2acc7).
             return None
         exchange = self.exchange
+        publish = partial(
+            producer.publish,
+            event,
+            routing_key=routing_key,
+            retry=retry,
+            retry_policy=retry_policy,
+            serializer=self.serializer,
+            headers=self.headers,
+            delivery_mode=self.delivery_mode,
+        )
         try:
-            coro = producer.publish(
-                event,
-                routing_key=routing_key,
-                exchange=exchange.name,
-                retry=retry,
-                retry_policy=retry_policy,
-                declare=[exchange],
-                serializer=self.serializer,
-                headers=self.headers,
-                delivery_mode=self.delivery_mode,
-            )
+            if exchange.type == "fanout" and routing_key.startswith("worker."):
+                coro = self._publish_worker_event(publish)
+            else:
+                coro = publish(exchange=exchange.name, declare=[exchange])
         except Exception as exc:
             self._publish_failed(event, routing_key, exc)
             return None
@@ -229,6 +232,13 @@ class EventDispatcher:
         # Handed back for a caller that has to know the event is out, such as
         # `Task.send_event`. Fire and forget stays the default.
         return scheduled
+
+    async def _publish_worker_event(self, publish):
+        """Publish to the exchange that gossip reads and to the one for all events."""
+        # In this order a failure between the two, which has the event sent
+        # again, repeats it for gossip and not for the monitors.
+        for exchange in (worker_exchange(self.exchange), self.exchange):
+            await publish(exchange=exchange.name, declare=[exchange])
 
     def _on_publish_done(self, event, routing_key, outcome):
         """Buffer the event if the publish it was scheduled for failed."""

@@ -6,6 +6,8 @@ import socket
 import threading
 from uuid import uuid4
 from collections import deque
+from contextlib import suppress
+from functools import partial
 from time import monotonic
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -17,6 +19,7 @@ except ImportError:
     ChannelError = type("ChannelError", (Exception,), {})
 
 from kombu import Connection as KombuConnection
+from kombu import Consumer as KombuConsumer
 from kombu import Message, Queue
 from kombu.common import QoS
 from kombu.exceptions import ContentDisallowed, DecodeError
@@ -27,10 +30,17 @@ from celery.contrib.testing.mocks import ContextMock
 from celery.exceptions import RestartFreqExceeded, WorkerShutdown, WorkerTerminate
 from celery.utils.collections import LimitedSet
 from celery.utils.scheduling import Timer
-from celery.worker import background
+from celery.worker import background, loops
 from celery.worker import state as worker_state
 from celery.worker.consumer.connection import Connection
-from celery.worker.consumer.consumer import CANCEL_TASKS_BY_DEFAULT, CLOSE, CONNECTION_RETRY, TERMINATE, Consumer
+from celery.worker.consumer.consumer import (
+    CANCEL_TASKS_BY_DEFAULT,
+    CLOSE,
+    CONNECTION_RETRY,
+    TERMINATE,
+    Consumer,
+    Evloop,
+)
 from celery.worker.consumer.events import Events
 from celery.worker.consumer.gossip import Gossip
 from celery.worker.consumer.heart import Heart
@@ -1111,6 +1121,98 @@ class test_Mingle:
             assert not ours
 
 
+class test_Evloop:
+    class Step(bootsteps.ConsumerStep):
+        def __init__(self, c, handle=None, **kwargs):
+            self.queue = Queue(f"step-{uuid4()}")
+            self.handle = handle
+            self.received = []
+            super().__init__(c, **kwargs)
+
+        def get_consumers(self, channel):
+            return [KombuConsumer(channel, queues=[self.queue], callbacks=[self.on_message], accept=["json"])]
+
+        async def on_message(self, body, message):
+            self.received.append(body)
+            if self.handle is not None:
+                await self.handle(body)
+            await message.ack()
+
+    @pytest.fixture
+    async def c(self):
+        async with KombuConnection("memory://") as connection:
+            c = Mock(name="consumer", steps=[], connection=connection)
+            c.loop_args.return_value = ()
+            yield c
+            for step in c.steps:
+                await step.stop(c)
+
+    async def run(self, c, step, bodies, until, error=None):
+        async def loop():
+            async with asyncio.timeout(10):
+                while not until():
+                    await asyncio.sleep(0.001)
+            if error is not None:
+                raise error
+
+        c.loop = loop
+        c.steps.append(step)
+        await step.start(c)
+        producer = c.connection.Producer()
+        for body in bodies:
+            await producer.publish(body, routing_key=step.queue.name, serializer="json")
+        await Evloop(c).start(c)
+
+    @pytest.mark.parametrize("error", [ValueError("cannot handle this"), ConnectionResetError("no route")], ids=repr)
+    async def test_a_step_reads_on_after_its_callback_raised(self, c, error, caplog, monkeypatch):
+        monkeypatch.setattr(loops, "_CHANNEL_RETRY_INTERVAL", 0.01)
+        step = self.Step(c, AsyncMock(side_effect=[error, None]))
+
+        await self.run(c, step, ["bad", "good"], until=lambda: len(step.received) == 2)
+
+        assert step.received == ["bad", "good"]
+        (record,) = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert record.exc_info[1] is error
+
+    async def test_no_reader_outlives_a_lost_broker(self, c):
+        step = self.Step(c, AsyncMock(side_effect=asyncio.Event().wait))
+        before = asyncio.all_tasks()
+
+        with pytest.raises(ConnectionResetError):
+            await self.run(c, step, ["in hand"], until=lambda: step.received, error=ConnectionResetError())
+
+        assert asyncio.all_tasks() == before
+
+    async def test_a_callback_that_swallows_the_cancel_does_not_hold_up_the_stop(self, c):
+        async def wait_and_swallow_the_cancel(body):
+            with suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
+
+        step = self.Step(c, wait_and_swallow_the_cancel)
+
+        async with asyncio.timeout(1):
+            await self.run(c, step, ["in hand"], until=lambda: step.received)
+
+    async def test_an_exit_out_of_a_step_callback_stops_the_worker(self, c, monkeypatch):
+        monkeypatch.setattr(worker_state, "should_stop", None)
+        step = self.Step(c, AsyncMock(side_effect=WorkerShutdown(3)))
+
+        await self.run(c, step, ["exit"], until=worker_state.shutdown_requested)
+
+        assert worker_state.should_stop == 3
+
+    @pytest.mark.parametrize(("handle", "warnings"), [(Mock(return_value=None), 1), (AsyncMock(), 0)])
+    async def test_a_step_warns_once_when_a_sync_callback_leaves_its_messages_unacked(
+        self, c, handle, warnings, caplog
+    ):
+        step = self.Step(c)
+        step.on_message = lambda body, message: handle(body)
+
+        await self.run(c, step, ["a", "b"], until=lambda: handle.call_count == 2)
+
+        assert [r.levelname for r in caplog.records] == ["WARNING"] * warnings
+
+
 def _amqp_connection():
     connection = ContextMock(name="Connection")
     connection.return_value = ContextMock(name="connection")
@@ -1174,14 +1276,17 @@ class test_Gossip:
         g = Gossip(c)
         await self._start_gossip(g, c)
         signature = g.app.signature = Mock(name="app.signature")
+        aapply_async = signature.return_value.aapply_async = AsyncMock()
         task = Mock()
         g.call_task(task)
+        await asyncio.gather(*background._running)
         signature.assert_called_with(task)
-        signature.return_value.apply_async.assert_called_with()
+        aapply_async.assert_awaited_once_with()
 
-        signature.return_value.apply_async.side_effect = MemoryError()
+        aapply_async.side_effect = MemoryError()
         with patch("celery.worker.consumer.gossip.logger") as logger:
             g.call_task(task)
+            await asyncio.gather(*background._running)
             logger.exception.assert_called()
 
     def Event(self, id="id", clock=312, hostname="foo@example.com", pid=4312, topic="topic", action="action", cver=1):
@@ -1376,6 +1481,64 @@ class test_Gossip:
         message.headers = {"hostname": g.hostname}
         g.on_message(prepare, message)
         g.clock.forward.assert_called_with()
+
+    @pytest.fixture
+    def deliver_from_fanout(self):
+        c = self.Consumer(hostname="me@x.com")
+        c.app.connection_for_read = _amqp_connection()
+        c.app.events.State = self.app.events.State
+        g = Gossip(c)
+        g.dispatcher = Mock(name="dispatcher")
+        g.event_handlers = {"worker.elect": Mock(), "worker.elect.ack": Mock()}
+        receiver = self.app.events.Receiver(Mock(name="channel"))
+
+        def deliver(payload):
+            message = Message(
+                body=json.dumps(payload),
+                content_type="application/json",
+                content_encoding="utf-8",
+                delivery_info={"exchange": "", "routing_key": "celeryev.0a1b"},
+                headers={"hostname": "other@x.com"},
+                accept={"json"},
+            )
+            g.on_message(receiver.event_from_message, message)
+            return g
+
+        return deliver
+
+    @pytest.mark.parametrize("type_", ["worker-elect", "worker-elect-ack"])
+    def test_an_election_event_from_a_fanout_exchange_reaches_its_handler(self, deliver_from_fanout, type_):
+        event = {"type": type_, "id": "id1", "hostname": "other@x.com"}
+
+        g = deliver_from_fanout(event)
+
+        g.event_handlers[type_.replace("-", ".")].assert_called_once_with(event)
+
+    async def test_with_a_fanout_exchange_gossip_gets_the_worker_events_and_a_monitor_each_event_once(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr("kombu.transport.memory.Transport.driver_type", "redis")
+        self.app.conf.event_exchange = f"events-{uuid4()}"
+        gossiped, monitored = [], []
+        c = self.Consumer()
+        c.app.connection_for_read = _amqp_connection()
+        c.app.events.Receiver = self.app.events.Receiver
+        g = Gossip(c)
+        g.on_message = lambda prepare, message: gossiped.append(message.payload["type"])
+        async with KombuConnection("memory://") as connection:
+            channel = await connection.default_channel()
+            monitor = self.app.events.Receiver(channel, {"*": lambda event: monitored.append(event["type"])})
+            for consumer in g.get_consumers(channel) + monitor.get_consumers(partial(KombuConsumer, channel), channel):
+                await consumer.consume()
+            dispatcher = self.app.events.Dispatcher(connection)
+            for type_ in ("worker-heartbeat", "task-sent"):
+                await dispatcher.send(type_)
+            with suppress(TimeoutError):
+                while True:
+                    await connection.drain_events(timeout=0.01)
+
+        assert gossiped == ["worker-heartbeat"]
+        assert monitored == ["worker-heartbeat", "task-sent"]
 
 
 class test_Connection:

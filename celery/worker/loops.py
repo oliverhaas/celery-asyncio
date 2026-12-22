@@ -23,6 +23,12 @@ _MEMORY_CHECK_INTERVAL = 5.0
 # Without a cap a deep backlog starves the restart checks below.
 _MAX_DRAIN_BATCH = 1000
 
+# Longest a consumer step's channel is waited on in one go, as in the loop below.
+_CHANNEL_DRAIN_TIMEOUT = 1.0
+
+# Pause before a consumer step's channel that failed is read again (seconds).
+_CHANNEL_RETRY_INTERVAL = 1.0
+
 # Guard: only register the atexit restart handler once. Process-global on
 # purpose -- atexit is process-global, and a restart execs over this process.
 _restart_registered = False
@@ -214,3 +220,24 @@ async def asynloop(
         drain_reason = _check_restart_conditions(obj, pool)
         if drain_reason and not state.is_draining:
             await _enter_draining(consumer, drain_reason)
+
+
+async def read_channel(step, channel):
+    """Deliver what arrives on the channel of a consumer step, until cancelled.
+
+    `asynloop` reads the default channel only. A task of its own per channel
+    also keeps a callback that waits from holding up the tasks.
+    """
+    # Not `while True`: a callback may catch the cancel.
+    while not asyncio.current_task().cancelling():  # ty: ignore[missing-union-attribute]
+        try:
+            await channel.drain_events(timeout=_CHANNEL_DRAIN_TIMEOUT)
+        except Exception as exc:
+            # A lost broker also ends the worker's loop, which reports it and
+            # cancels this task meanwhile. What gets past the pause is the
+            # trouble of this channel alone, or an error out of a callback,
+            # whose message may be back already.
+            await asyncio.sleep(_CHANNEL_RETRY_INTERVAL)
+            logger.error("Consumer step %s failed, reading on: %r", step.alias, exc, exc_info=exc)
+        # A drain that finds a message ready may not suspend at all.
+        await asyncio.sleep(0)

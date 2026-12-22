@@ -11,8 +11,10 @@ from kombu import Consumer
 from kombu.exceptions import ContentDisallowed, DecodeError
 
 from celery import bootsteps
+from celery.events.event import worker_exchange
 from celery.utils.log import get_logger
 from celery.utils.objects import Bunch
+from celery.worker.background import spawn
 
 from .mingle import Mingle
 
@@ -95,8 +97,12 @@ class Gossip(bootsteps.ConsumerStep):
         )
 
     def call_task(self, task):
+        # In the background: the publish may retry, and this reads the events.
+        spawn(self._call_task(task), name="elected task")
+
+    async def _call_task(self, task):
         try:
-            self.app.signature(task).apply_async()
+            await self.app.signature(task).aapply_async()
         except Exception as exc:
             logger.exception("Could not call task: %r", exc)
 
@@ -178,6 +184,9 @@ class Gossip(bootsteps.ConsumerStep):
     def get_consumers(self, channel):
         self.register_timer()
         ev = self.Receiver(channel, routing_key="worker.#", queue_ttl=self.heartbeat_interval)
+        if ev.queue.exchange.type == "fanout":
+            # Without routing keys every worker would read the task events of all.
+            ev.queue.exchange = worker_exchange(ev.queue.exchange)
         return [
             Consumer(
                 channel,
@@ -190,22 +199,30 @@ class Gossip(bootsteps.ConsumerStep):
 
     def on_message(self, prepare, message):
         _type = message.delivery_info["routing_key"]
-
-        # For redis when `fanout_patterns=False` (See Issue #1882)
         if _type.split(".", 1)[0] == "task":
             return None
+
+        try:
+            payload = message.payload
+        except (DecodeError, ContentDisallowed) as exc:
+            logger.error(exc)
+            return None
+        # The routing key of a fanout delivery is the name of the queue.
+        if isinstance(payload, dict):
+            _type = payload["type"].replace("-", ".")
+
         try:
             handler = self.event_handlers[_type]
         except KeyError:
             pass
         else:
-            return handler(message.payload)
+            return handler(payload)
 
         # proto2: hostname in header; proto1: in body
-        hostname = message.headers.get("hostname") or message.payload["hostname"]
+        hostname = message.headers.get("hostname") or payload["hostname"]
         if hostname != self.hostname:
             try:
-                _, event = prepare(message.payload)
+                _, event = prepare(payload)
                 self.update_state(event)
             except (DecodeError, ContentDisallowed, TypeError) as exc:
                 logger.error(exc)

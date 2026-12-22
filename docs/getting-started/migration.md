@@ -141,6 +141,10 @@ drop it.
 The worker is a single process, so the node name substitutions `%i` and `%I`
 always expand to `0` and to the empty string.
 
+While Celery 5.x and celery-asyncio workers run side by side on RabbitMQ, start
+the 5.x ones with `--without-gossip`. A `Signature.election()` can otherwise
+crash them with an `IndexError`; with the option it only logs an error there.
+
 ### Removed worker options
 
 - `-O` / `--optimization`: the `fair` profile only ever described the prefork

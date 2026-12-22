@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from celery import __version__
 from celery.exceptions import ImproperlyConfigured, WorkerShutdown, WorkerTerminate
+from celery.platforms import EX_OK
 from celery.utils.collections import LimitedSet
 
 __all__ = (
@@ -161,6 +162,20 @@ def maybe_shutdown():
         raise WorkerTerminate(should_terminate)
     if should_stop is not None and should_stop is not False:
         raise WorkerShutdown(should_stop)
+
+
+def exit_soon(exc: SystemExit) -> None:
+    """Have maybe_shutdown() raise the exit of a message callback.
+
+    Redis runs callbacks in a task of its own, where the exit would end the
+    event loop instead of the worker.
+    """
+    global should_stop, should_terminate
+    code = exc.code if isinstance(exc.code, int) else EX_OK
+    if isinstance(exc, WorkerTerminate):
+        should_terminate = code
+    else:
+        should_stop = code
 
 
 def shutdown_requested() -> bool:

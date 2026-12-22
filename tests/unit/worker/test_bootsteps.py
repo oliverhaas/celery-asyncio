@@ -131,7 +131,8 @@ class test_ConsumerStep:
         with pytest.raises(NotImplementedError):
             step.get_consumers(self)
 
-    def test_start_stop_shutdown(self):
+    @pytest.mark.parametrize("on_default_channel", [False, True])
+    def test_start_stop_shutdown(self, on_default_channel):
         channel = Mock()
         channel.close = AsyncMock()
         consumer = Mock()
@@ -140,6 +141,8 @@ class test_ConsumerStep:
         consumer._channel = channel
         self.connection = Mock()
         self.connection.channel = AsyncMock(return_value=channel)
+        if on_default_channel:
+            self.connection._default_channel = channel
 
         class Step(bootsteps.ConsumerStep):
             def get_consumers(self, c):
@@ -154,7 +157,7 @@ class test_ConsumerStep:
         consumer.cancel.assert_called_with()
 
         asyncio.run(step.shutdown(self))
-        channel.close.assert_called_with()
+        assert channel.close.called is not on_default_channel
 
     def test_start_no_consumers(self):
         self.connection = Mock()

@@ -4,6 +4,7 @@ All Redis operations are mocked, so no Redis server is required.
 """
 
 import asyncio
+import gc
 import json
 import logging
 import re
@@ -2020,14 +2021,15 @@ class TestXreadWait:
         result = await ch._xread_wait(1.0)
         assert result is False
 
-    async def test_xread_wait_delivers_message(self):
+    @pytest.mark.parametrize("no_ack", [False, True])
+    async def test_xread_wait_delivers_message_and_keeps_its_tag_only_for_an_ack(self, no_ack):
         ch = _make_channel()
         ch._exchanges["fanout_ex"] = {"type": "fanout"}
         ch._fanout_queues["fq1"] = ("fanout_ex", "*")
         ch.active_fanout_queues.add("fq1")
 
         cb = MagicMock()
-        ch._consumers["tag1"] = ("fq1", cb, True)
+        ch._consumers["tag1"] = ("fq1", cb, no_ack)
 
         stream_key = ch._fanout_stream_key("fanout_ex")
         payload = '{"body": "fanout_msg", "properties": {}, "headers": {}}'
@@ -2044,9 +2046,8 @@ class TestXreadWait:
         assert result is True
         cb.assert_called_once()
 
-        # Check message was created correctly
         msg = cb.call_args[0][1]
-        assert msg.delivery_tag in ch._fanout_tags
+        assert (msg.delivery_tag in ch._fanout_tags) is not no_ack
 
     async def test_xread_wait_updates_stream_offset(self):
         ch = _make_channel()
@@ -2598,6 +2599,17 @@ class TestPersistentConsumerTasks:
         assert delivered.is_set()
         assert ch._consume_iter_task is None
         assert ch._closing is True
+
+    async def test_close_retrieves_the_error_of_a_failed_iteration(self, caplog):
+        ch = _make_channel()
+        ch._delivered = {}
+        ch._consume_iter_task = asyncio.create_task(AsyncMock(side_effect=ConnectionError("broker went away"))())
+        await asyncio.wait([ch._consume_iter_task])
+
+        await ch.close()
+        gc.collect()
+
+        assert not caplog.records
 
     async def test_warns_when_only_one_iteration_stalls(self, monkeypatch, caplog):
         # If asyncio.wait's FIRST_COMPLETED fires on a healthy iteration while
@@ -3646,6 +3658,19 @@ class TestTransportEdgeCases:
 
         await t.close()
         assert not t._connected
+
+    async def test_transport_close_closes_every_channel_when_one_waits_and_one_fails(self):
+        t = _make_transport()
+        waiting, failing, last = (MagicMock(spec=Channel) for _ in range(3))
+        waiting.close.side_effect = asyncio.Event().wait
+        failing.close.side_effect = ConnectionError("gone")
+        t._channels = [waiting, failing, last]
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await t.close()
+
+        last.close.assert_awaited_once_with()
 
 
 class TestEnqueueBatchLimit:

@@ -4,8 +4,6 @@
 
 from kombu.utils.encoding import safe_str
 
-from celery.exceptions import WorkerTerminate
-from celery.platforms import EX_OK
 from celery.utils.collections import AttributeDict
 from celery.utils.functional import pass1
 from celery.utils.log import get_logger
@@ -48,13 +46,7 @@ class Pidbox:
         try:
             await self.node.handle_message(body, message)
         except SystemExit as exc:
-            # Redis runs this in a task of its own, where the exit would end the
-            # event loop instead of the worker.
-            code = exc.code if isinstance(exc.code, int) else EX_OK
-            if isinstance(exc, WorkerTerminate):
-                state.should_terminate = code
-            else:
-                state.should_stop = code
+            state.exit_soon(exc)
         except KeyError as exc:
             error("No such control command: %s", exc)
         except Exception as exc:

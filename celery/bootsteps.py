@@ -8,6 +8,7 @@ All lifecycle methods (start, stop, close, terminate) are async.
 import asyncio
 import inspect
 from collections import deque
+from functools import partial
 from typing import Any
 
 from kombu.utils.encoding import bytes_to_str
@@ -397,11 +398,13 @@ class StartStopStep(Step):
 class ConsumerStep(StartStopStep):
     """Bootstep that starts a message consumer.
 
-    Uses async kombu consumers.
+    Its consumers get a channel of their own, so they share neither the prefetch
+    window nor the fate of the tasks. The worker reads it while its event loop runs.
     """
 
     requires: tuple[Any, ...] = ("celery.worker.consumer:Connection",)
     consumers = None
+    _warned_about_ack = False
 
     def get_consumers(self, channel):
         raise NotImplementedError("missing get_consumers")
@@ -410,7 +413,33 @@ class ConsumerStep(StartStopStep):
         channel = await c.connection.channel()
         self.consumers = self.get_consumers(channel)
         for consumer in self.consumers or []:
+            if consumer._on_message_callback is not None:
+                consumer._on_message_callback = partial(self._run_callbacks, consumer, [consumer._on_message_callback])
+            consumer._callbacks = [partial(self._run_callbacks, consumer, consumer._callbacks)]
             await consumer.consume()
+
+    async def _run_callbacks(self, consumer, callbacks, *args):
+        """Run the callbacks of a consumer on a message, the last argument."""
+        awaitable = False
+        try:
+            for callback in callbacks:
+                result = callback(*args)
+                awaitable = awaitable or inspect.isawaitable(result)
+                if asyncio.iscoroutine(result):
+                    await result
+        except SystemExit as exc:
+            # The worker package imports this module.
+            from celery.worker import state
+
+            state.exit_soon(exc)
+            return
+        if not (awaitable or consumer._no_ack or args[-1].acknowledged or self._warned_about_ack):
+            self._warned_about_ack = True
+            logger.warning(
+                "Consumer step %s left a message unacknowledged. Its ack(), reject() and requeue() "
+                "are coroutines: await them in an `async def` callback.",
+                self.alias,
+            )
 
     async def stop(self, c):
         await self._close(c, cancel_consumers=True)
@@ -418,17 +447,21 @@ class ConsumerStep(StartStopStep):
     async def shutdown(self, c):
         await self._close(c, cancel_consumers=False)
 
+    def _own_channels(self, c):
+        """Return the channels of the consumers, without the one the task consumer sits on."""
+        # A consumer built on the connection instead of the channel uses the default one.
+        shared = getattr(c.connection, "_default_channel", None)
+        channels = {consumer._channel for consumer in self.consumers or []}
+        return [channel for channel in channels if channel and channel is not shared]
+
     async def _close(self, c, cancel_consumers=True):
-        channels = set()
         for consumer in self.consumers or []:
             if cancel_consumers:
                 try:
                     await consumer.cancel()
                 except Exception:
                     logger.debug("Error cancelling consumer during close", exc_info=True)
-            if consumer._channel:
-                channels.add(consumer._channel)
-        for channel in channels:
+        for channel in self._own_channels(c):
             try:
                 await channel.close()
             except Exception:
