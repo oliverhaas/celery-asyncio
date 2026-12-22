@@ -2085,6 +2085,61 @@ class TestTransport:
 
         assert await ch.drain_events(timeout=0) is False
 
+    @patch("kombu.transport.amqp.aio_pika")
+    async def test_a_late_retry_leaves_a_connection_replaced_in_place_alone(self, mock_aio_pika):
+        dead = _make_aio_connection()
+        alive = _make_aio_connection()
+        mock_aio_pika.connect = AsyncMock(side_effect=[dead, alive])
+        conn = Connection("amqp://localhost/")
+        await conn.connect()
+        attempts = []
+
+        async def attempt():
+            attempts.append(1)
+            if len(attempts) == 1:
+                dead.connected.clear()
+                await conn.transport.connect()
+                raise ConnectionResetError("gone")
+
+        await conn.Producer().ensure(attempt, interval_start=0)
+
+        assert len(attempts) == 2
+        assert conn._session is alive
+        alive.close.assert_not_awaited()
+
+    @patch("kombu.transport.amqp.aio_pika")
+    async def test_a_channel_does_not_reconnect_a_closed_transport(self, mock_aio_pika):
+        mock_aio_pika.connect = AsyncMock(return_value=_make_aio_connection())
+        t = Transport(url="amqp://localhost/")
+        await t.connect()
+        await t.close()
+
+        with pytest.raises(Transport.connection_errors):
+            await t.new_aio_channel()
+        assert mock_aio_pika.connect.await_count == 1
+
+    @pytest.mark.parametrize("operation", ["open", "reopen"])
+    @pytest.mark.parametrize("own_loop", [True, False])
+    @patch("kombu.transport.amqp.aio_pika")
+    async def test_a_refused_channel_is_a_lost_connection_only_on_the_loop_of_the_connection(
+        self,
+        mock_aio_pika,
+        own_loop,
+        operation,
+    ):
+        connection = _make_aio_connection()
+        mock_aio_pika.connect = AsyncMock(return_value=connection)
+        t = Transport(url="amqp://localhost/")
+        ch = await t.create_channel()
+        ch._aio_channel.is_closed = True
+        ch._aio_channel.reopen = connection.channel = AsyncMock(side_effect=RuntimeError("<Connection> closed"))
+        if not own_loop:
+            t._loop = object()
+
+        with pytest.raises(Exception, match="closed") as caught:
+            await (t.create_channel() if operation == "open" else ch.exchange_delete("ex"))
+        assert isinstance(caught.value, Transport.connection_errors) is own_loop
+
 
 # ---------------------------------------------------------------------------
 # Connection registration

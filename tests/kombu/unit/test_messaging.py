@@ -8,6 +8,7 @@ import pytest
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import ChannelError, ConnectionError, ContentDisallowed, DecodeError
 from kombu.messaging import Consumer, Producer
+from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.json import dumps as json_dumps
 
 
@@ -564,18 +565,18 @@ class test_Producer_retry:
         assert message.decode() == {"a": 1}
         await conn.close()
 
-    async def test_the_retry_policy_covers_the_first_connect(self):
+    async def test_the_retry_policy_covers_the_first_connect(self, monkeypatch):
         conn = Connection("memory://")
-        connect = conn.connect
+        connect = MemoryTransport.connect
         dials = []
 
-        async def flaky_connect():
+        async def flaky_connect(transport):
             dials.append(1)
             if len(dials) <= 2:
                 raise ConnectionError("broker down")
-            return await connect()
+            await connect(transport)
 
-        conn.connect = flaky_connect
+        monkeypatch.setattr(MemoryTransport, "connect", flaky_connect)
         async with conn.Producer(exchange=Exchange("ex", type="direct")) as producer:
             await producer.publish(
                 {"a": 1},
@@ -595,6 +596,39 @@ class test_Producer_retry:
                 await producer.publish({"a": 1}, routing_key="retry_q")
 
         assert len(attempts) == 1
+
+
+class test_Producer_shared_connection:
+    RETRY = {"retry": True, "retry_policy": {"max_retries": 3, "interval_start": 0, "interval_step": 0}}
+
+    async def test_publishes_that_fail_together_reconnect_once(self, network_transports):
+        conn = Connection("network://")
+        await conn.connect()
+        network_transports[0].lost = True
+
+        await asyncio.gather(*(conn.Producer().publish(i, routing_key="q", **self.RETRY) for i in range(20)))
+        await conn.Producer().publish("later", routing_key="q")
+
+        old, new = network_transports
+        assert (old.count("close"), new.count("close")) == (1, 0)
+        channel = await conn.default_channel()
+        assert channel._transport is new
+        assert channel._queues["q"].qsize() == 21
+        await conn.close()
+
+    async def test_a_producer_follows_a_reconnect_by_another_and_declares_its_exchange_again(self, network_transports):
+        conn = Connection("network://")
+        producer = conn.Producer(exchange=Exchange("ex", type="fanout"))
+        await producer.publish("before", routing_key="q")
+
+        await conn.Producer().revive()
+        await producer.publish("after", routing_key="q")
+        await producer.publish("again", routing_key="q")
+
+        channel = await conn.default_channel()
+        assert channel._transport is network_transports[1]
+        assert [name for name, *_ in channel.calls] == ["declare_exchange", "publish", "publish"]
+        await conn.close()
 
 
 class test_Consumer_prefetch_count:

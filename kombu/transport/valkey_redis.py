@@ -48,7 +48,8 @@ Transport Options
 * ``socket_timeout``: Socket timeout in seconds
 * ``socket_connect_timeout``: Socket connection timeout in seconds
 * ``health_check_interval``: Health check interval for connections
-* ``max_connections``: Maximum connections in pool
+* ``max_connections``: Maximum connections of each of the two pools (default: 100). A
+  command that finds them all busy waits for one.
 
 Binding lifetime
 ================
@@ -67,7 +68,7 @@ import math
 import urllib.parse
 import uuid
 from collections import deque
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -166,6 +167,9 @@ DEFAULT_BLOCK_TIMEOUT = 10.0
 # reply under its own socket timeout, and one shorter than the block aborts the consume.
 SOCKET_TIMEOUT_HEADROOM = 5.0
 
+# Sockets per client, of which each consuming channel keeps one in a blocking read.
+DEFAULT_MAX_CONNECTIONS = 100
+
 # How long past its `block_timeout` a consumer iteration may stay pending before
 # it is reported as stalled; Redis returns within BLOCK, so beyond this something hung.
 CONSUMER_STALL_HEADROOM = 30.0
@@ -243,6 +247,27 @@ def _parse_db_from_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
     path = parsed.path.strip("/")
     return path or "0"
+
+
+@cache
+def _pool_class(aiolib: Any) -> Any:
+    """The library's pool whose full state makes a command wait, but not past its close.
+
+    The library reconnects a closed pool for whoever still waits on it, and
+    nobody is left to close that connection.
+    """
+
+    class Pool(aiolib.BlockingConnectionPool):
+        closed = False
+
+        async def ensure_connection(self, connection: Any) -> None:
+            if not self.closed:
+                await super().ensure_connection(connection)
+            if self.closed:
+                await connection.disconnect()
+                raise InconsistencyError("The Redis transport was closed.")
+
+    return Pool
 
 
 def _duration_option(opts: dict, name: str, default: float) -> float:
@@ -494,12 +519,20 @@ class Channel:
     @property
     def client(self):
         """Main Redis client (BZMPOP, sorted set ops, publish)."""
-        return self._transport._client
+        return self._connected_client(self._transport._client)
 
     @property
     def subclient(self):
         """Dedicated client for XREAD BLOCK (fanout streams)."""
-        return self._transport._subclient
+        return self._connected_client(self._transport._subclient)
+
+    @staticmethod
+    def _connected_client(client: Any) -> Any:
+        if client is None:
+            # A connection error, so that a publish caught by somebody else's
+            # reconnect is retried.
+            raise InconsistencyError("The Redis transport is not connected.")
+        return client
 
     def _next_delivery_tag(self) -> str:
         self._delivery_tag_counter += 1
@@ -2307,6 +2340,7 @@ class Transport(BaseTransport):
     ) -> None:
         self._lib = resolve_lib(url)
         self._aiolib = resolve_async_lib(url)
+        self._pool_class = _pool_class(self._aiolib)
         self.driver_name = self._lib.__name__
 
         super().__init__(url, **options)
@@ -2350,6 +2384,7 @@ class Transport(BaseTransport):
         breaking the consume loop.
         """
         kwargs = {k: v for k, v in self._options.items() if k not in self._TRANSPORT_ONLY_OPTIONS}
+        kwargs.setdefault("max_connections", DEFAULT_MAX_CONNECTIONS)
         block_timeout = _duration_option(self._options, "block_timeout", DEFAULT_BLOCK_TIMEOUT)
         configured = self._configured_socket_timeout()
         if configured is None:
@@ -2421,9 +2456,10 @@ class Transport(BaseTransport):
             clients: list[Any] = []
             try:
                 for _ in range(2):
-                    clients.append(
-                        self._aiolib.from_url(self._url, decode_responses=False, **client_kw),
-                    )
+                    # No limit on the wait: running into one raises a connection
+                    # error, for which the client would close a healthy connection.
+                    pool = self._pool_class.from_url(self._url, decode_responses=False, timeout=None, **client_kw)
+                    clients.append(self._aiolib.Redis.from_pool(pool))
                     await clients[-1].ping()
             except BaseException:
                 await self._aclose_clients(clients)
@@ -2451,6 +2487,8 @@ class Transport(BaseTransport):
 
     @staticmethod
     async def _aclose_clients(clients: list[Any]) -> None:
+        for client in clients:
+            client.connection_pool.closed = True
         for client in clients:
             try:
                 await client.aclose()

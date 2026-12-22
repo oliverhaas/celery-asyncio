@@ -1824,13 +1824,13 @@ class test_broker_connection_reuse:
     """
 
     def _counting_connect(self, connected):
-        real_connect = Connection.connect
+        real_connect = Connection._connect
 
-        async def connect(conn, *args, **kwargs):
+        async def connect(conn):
             connected.append(conn)
-            return await real_connect(conn, *args, **kwargs)
+            await real_connect(conn)
 
-        return patch.object(Connection, "connect", connect)
+        return patch.object(Connection, "_connect", connect)
 
     def _app(self, name):
         app = self.Celery(set_as_current=False, broker="memory://")

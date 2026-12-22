@@ -303,9 +303,11 @@ class Channel:
             logger.info("Reopening AMQP channel")
             try:
                 await self._aio_channel.reopen()
-            except aiormq_exc.ChannelInvalidStateError as exc:
+            except RuntimeError as exc:
+                if self._transport is not None and not self._transport._on_own_loop:
+                    raise
                 # aio-pika refuses to reopen a channel whose connection has no
-                # transport any more, which means the connection went too.
+                # transport any more or was just lost, so the connection went too.
                 self.on_connection_closed(exc)
                 self._raise_if_connection_lost()
                 raise
@@ -954,11 +956,13 @@ class Transport(BaseTransport):
             )
         super().__init__(url, **options)
         self._connection: aio_pika.abc.AbstractConnection | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         # Weak: a channel the caller has dropped must not be kept alive just
         # so close() can walk it.
         self._channels: weakref.WeakSet[Channel] = weakref.WeakSet()
         # Held by connect and close, so callers racing for the first channel share one connection.
         self._lock = asyncio.Lock()
+        self._closed = False
 
     async def connect(self) -> None:
         """Open a connection, or replace one the broker has taken away.
@@ -969,17 +973,22 @@ class Transport(BaseTransport):
         ``Connection.ensure_connection`` mean anything on this transport.
         """
         async with self._lock:
-            if self.is_connected:
-                return
+            self._closed = False
+            await self._connect()
 
-            if self._connection is not None:
-                self._discard_connection()
+    async def _connect(self) -> None:
+        if self.is_connected:
+            return
 
-            url, kwargs = self._connect_arguments()
-            connection = await aio_pika.connect(url, **kwargs)
-            self._connection = connection
-            connection.close_callbacks.add(self._on_connection_closed)
-            logger.debug("Connected to AMQP broker at %s", maybe_sanitize_url(self._url))
+        if self._connection is not None:
+            self._discard_connection()
+
+        url, kwargs = self._connect_arguments()
+        connection = await aio_pika.connect(url, **kwargs)
+        self._connection = connection
+        self._loop = asyncio.get_running_loop()
+        connection.close_callbacks.add(self._on_connection_closed)
+        logger.debug("Connected to AMQP broker at %s", maybe_sanitize_url(self._url))
 
     def _connect_arguments(self) -> tuple[str, dict[str, Any]]:
         """Return the URL and the keyword arguments to connect with.
@@ -1036,6 +1045,7 @@ class Transport(BaseTransport):
 
     async def close(self) -> None:
         async with self._lock:
+            self._closed = True
             for channel in list(self._channels):
                 await channel.close()
             self._channels.clear()
@@ -1046,12 +1056,24 @@ class Transport(BaseTransport):
 
     async def new_aio_channel(self) -> aio_pika.abc.AbstractChannel:
         """Open an aio-pika channel with the transport's options applied."""
-        await self.connect()
+        async with self._lock:
+            if self._closed:
+                # Closed while a channel waited to move to a new connection,
+                # which nobody would be left to close.
+                raise _as_connection_error(None)
+            await self._connect()
 
         publisher_confirms = self._options.get("publisher_confirms", True)
-        aio_channel = await self._connection.channel(  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
-            publisher_confirms=publisher_confirms,
-        )
+        try:
+            aio_channel = await self._connection.channel(  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+                publisher_confirms=publisher_confirms,
+            )
+        except RuntimeError as exc:
+            if not self._on_own_loop:
+                raise
+            # aiormq refuses with a bare one when the connection was lost a
+            # moment ago and aio-pika has not reported it yet.
+            raise _as_connection_error(exc) from exc
 
         prefetch_count = self._options.get("prefetch_count", 0)
         if prefetch_count:
@@ -1059,6 +1081,7 @@ class Transport(BaseTransport):
         return aio_channel
 
     async def create_channel(self) -> _Channel:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
+        await self.connect()
         channel = Channel(
             await self.new_aio_channel(),
             transport=self,
@@ -1077,6 +1100,20 @@ class Transport(BaseTransport):
             and not connection.is_closed
             and connection.connected.is_set()
         )
+
+    @property
+    def _on_own_loop(self) -> bool:
+        """Whether the caller runs on the loop the connection was opened on.
+
+        On any other loop asyncio raises a RuntimeError too, and no reconnect
+        can cure that one.
+        """
+        return self._loop is asyncio.get_running_loop()
+
+    @property
+    def _session(self) -> object | None:
+        # Not the transport: connect() replaces a lost connection inside it.
+        return self._connection
 
     def driver_version(self) -> str:
         try:

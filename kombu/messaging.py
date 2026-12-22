@@ -62,6 +62,9 @@ class Producer:
     ):
         self._connection = connection
         self._channel = channel
+        # Without a channel of its own the producer uses the connection's
+        # default channel, which is another one after a reconnect.
+        self._use_default_channel = channel is None
         self._declared = False
 
         if isinstance(exchange, str):
@@ -80,17 +83,23 @@ class Producer:
 
     async def _ensure_channel(self) -> Channel:
         """Ensure we have a channel."""
-        if self._channel is None:
-            self._channel = await self._connection.default_channel()
-        return self._channel
+        if self._channel is not None and not self._use_default_channel:
+            return self._channel
+        channel = await self._connection.default_channel()
+        if channel is not self._channel:
+            self._channel = channel
+            self._declared = False
+        return channel
 
     async def declare(self) -> None:
-        """Declare the exchange."""
-        if self._declared:
-            return
+        """Declare the exchange, once per channel."""
         if self.exchange and self.exchange.name:
             channel = await self._ensure_channel()
+            if self._declared:
+                return
             await self.exchange.declare(channel)
+            if channel is not self._channel:
+                return  # replaced meanwhile, and not declared on the new one
         self._declared = True
 
     async def publish(
@@ -170,12 +179,18 @@ class Producer:
         retries = 0
         interval = interval_start
         reconnect = False
+        session = None
 
         while True:
             try:
                 # Inside the try, so a redial that fails counts as one more retry.
                 if reconnect:
-                    await self.revive()
+                    await self._reconnect(session)
+                # Connects first if it has to, so that there is a session to note.
+                await self._ensure_channel()
+                # A channel handed to this producer may be older than the
+                # connection, so its failure is no reason to close that.
+                session = self._connection._session if self._use_default_channel else None
                 await attempt()
                 return
             except recoverable as exc:
@@ -198,9 +213,14 @@ class Producer:
         The broker state this producer built up is gone with the connection, so
         the exchange is declared again on the next publish.
         """
+        await self._reconnect(self._connection._session)
+
+    async def _reconnect(self, session: object | None) -> None:
+        """Replace `session`, unless another user of the connection already has."""
         self._channel = None
+        self._use_default_channel = True
         self._declared = False
-        await self._connection.close()
+        await self._connection._close_session(session)
         await self._connection.connect()
 
     async def _publish(

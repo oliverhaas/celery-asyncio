@@ -104,6 +104,11 @@ class Connection:
         self._transport: BaseTransport | None = None
         self._default_channel: Channel | None = None
         self._default_channel_lock = asyncio.Lock()
+        # Held while the transport is opened or closed and while a channel is
+        # opened on it. Taken after _default_channel_lock, never before it.
+        self._lock = asyncio.Lock()
+        #: Why the last attempt to connect failed, None if it did not.
+        self._failure: Exception | None = None
         self._closed = False
 
         # Parse URL and validate scheme
@@ -122,11 +127,32 @@ class Connection:
         """Check if connection is established."""
         return self._transport is not None and self._transport.is_connected
 
+    @property
+    def _session(self) -> object | None:
+        """What the connection runs over right now, see ``Transport._session``."""
+        return getattr(self._transport, "_session", self._transport)
+
     async def connect(self) -> Connection:
         """Establish connection to the broker.
 
         Returns self for chaining.
         """
+        known = self._failure
+        async with self._lock:
+            self._share_failure(known)
+            await self._connect()
+        return self
+
+    def _share_failure(self, known: Exception | None) -> None:
+        """Raise the error of an attempt to connect that failed after `known`.
+
+        Whoever waited for that attempt shares its error. They would otherwise
+        try one after the other, each for a full timeout.
+        """
+        if self._failure is not None and self._failure is not known:
+            raise self._failure.with_traceback(None)
+
+    async def _connect(self) -> None:
         self._closed = False
         if self._transport is None:
             transport_class = _get_transport_class(self._scheme)
@@ -134,9 +160,13 @@ class Connection:
                 url=self._url,
                 **self._transport_options,
             )
-        await self._transport.connect()
+        try:
+            await self._transport.connect()
+        except Exception as exc:
+            self._failure = exc
+            raise
+        self._failure = None
         logger.debug("Connected to %s", self._url)
-        return self
 
     async def close(self) -> None:
         """Close the connection.
@@ -146,6 +176,20 @@ class Connection:
         closed first would have made a second :meth:`close` a no-op and left
         the transport running with nothing able to reach it.
         """
+        async with self._lock:
+            await self._close()
+
+    async def _close_session(self, session: object | None) -> None:
+        """Close the connection if it still runs over `session`.
+
+        Everybody sharing the connection sees it break. The first one to get
+        here closes it; the others must leave its replacement alone.
+        """
+        async with self._lock:
+            if session is not None and self._session is session:
+                await self._close()
+
+    async def _close(self) -> None:
         if self._closed:
             return
 
@@ -160,9 +204,14 @@ class Connection:
 
         Returns a Channel object that can be used for messaging operations.
         """
-        if not self.is_connected:
-            await self.connect()
-        ch = await self._transport.create_channel()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
+        # One lock for both: a transport asked for a channel while it is being
+        # closed connects again, with nothing left to close it.
+        known = self._failure
+        async with self._lock:
+            if not self.is_connected:
+                self._share_failure(known)
+                await self._connect()
+            ch = await self._transport.create_channel()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
         # Back-reference so channel.connection.client works
         ch.connection = self  # type: ignore[union-attr]  # ty: ignore[missing-attribute]
         return ch
@@ -176,8 +225,10 @@ class Connection:
         of them was left behind, still registered on the broker.
         """
         if self._default_channel is None:
+            known = self._failure
             async with self._default_channel_lock:
                 if self._default_channel is None:
+                    self._share_failure(known)
                     self._default_channel = await self.channel()
         return self._default_channel
 

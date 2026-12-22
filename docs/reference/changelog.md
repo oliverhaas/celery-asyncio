@@ -114,6 +114,23 @@
   lost. The header that marks the first message's base64 envelope went out again
   with the retry, whose body is not encoded that way. The memory, filesystem and
   PostgreSQL transports had the same error
+- A client that published many tasks at once no longer breaks for good after a
+  short broker outage. Every publish that failed closed and reopened the
+  connection they all share, also when another one had already reconnected.
+  With ten or more publishes in flight this could leave the client on a closed
+  Redis connection, where each later publish raised `AttributeError: 'NoneType'
+  object has no attribute 'pipeline'` until the process restarted. The first
+  failed publish now reconnects and the others use the new connection. This
+  also fixes failed publishes and connections left open on RabbitMQ, and
+  connections left open on PostgreSQL
+- Bursts of more than 100 publishes at once on Redis no longer fail with
+  `MaxConnectionsError` or send tasks twice. redis-py 8 limits its pool to 100
+  connections, and the client took the error for a lost connection. A publish
+  now waits until a connection is free. `max_connections` changes the limit,
+  which is now 100 with valkey-py too
+- On RabbitMQ, a publish at the moment the connection is lost is now retried.
+  It could raise a plain `RuntimeError: <Connection ...> closed`, which the
+  retry policy does not cover
 
 ## v6.0.0a7
 

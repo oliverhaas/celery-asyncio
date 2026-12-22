@@ -12,6 +12,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
+from kombu.exceptions import ConnectionError
 from kombu.message import Message
 from kombu.transport.base import Channel as BaseChannel
 from kombu.transport.base import Transport as BaseTransport
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
 
     from kombu.entity import Exchange, Queue
 
-__all__ = ("ContextMock", "MockChannel", "MockTransport")
+__all__ = ("ContextMock", "MockChannel", "MockTransport", "NetworkMockTransport")
 
 
 class _ContextMock(Mock):
@@ -359,6 +360,57 @@ class MockTransport(BaseTransport):
 
     def driver_version(self) -> str:
         return "mock-1.0"
+
+
+class NetworkMockChannel(MockChannel):
+    """Mock channel that works as long as its transport is up."""
+
+    async def publish(self, message: bytes, exchange: str, routing_key: str, **kwargs: Any) -> None:
+        for _ in range(2):
+            self._transport.check()
+            await asyncio.sleep(0)
+        self._transport.check()
+        await super().publish(message, exchange, routing_key, **kwargs)
+
+
+class NetworkMockTransport(MockTransport):
+    """Mock transport that leaves the loop to others where a real one waits.
+
+    As the network transports do, it stops being connected when a close starts
+    and reconnects when it is asked for a channel then. Set `lost` to make
+    every publish fail, as after a lost connection.
+    """
+
+    def __init__(self, url: str = "network://", **options: Any):
+        super().__init__(url, **options)
+        self.lost = False
+        self.up = False
+
+    def check(self) -> None:
+        if self.lost or not self.up:
+            raise ConnectionError("connection lost")
+
+    async def connect(self) -> None:
+        self._track("connect")
+        await asyncio.sleep(0)
+        self._connected = self.up = True
+
+    async def close(self) -> None:
+        self._track("close")
+        self._connected = False
+        await asyncio.sleep(0)
+        self.up = False
+        await asyncio.sleep(0)
+
+    async def create_channel(self) -> MockChannel:
+        self._track("create_channel")
+        if not self._connected:
+            await self.connect()
+        return NetworkMockChannel(transport=self)
+
+    def count(self, method: str) -> int:
+        """How often `method` was called."""
+        return sum(name == method for name, _args, _kwargs in self.calls)
 
 
 def _topic_match(pattern: str, routing_key: str) -> bool:

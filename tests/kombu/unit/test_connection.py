@@ -5,6 +5,8 @@ import asyncio
 import pytest
 
 from kombu import Connection
+from kombu.exceptions import ConnectionError
+from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.eventloop import default_loop_runner
 
 
@@ -322,6 +324,34 @@ class test_Connection_default_channel:
             assert opened == 1
         finally:
             await conn.close()
+
+    async def test_a_channel_asked_for_during_a_close_is_on_the_new_connection(self, network_transports):
+        conn = Connection("network://")
+        await conn.connect()
+
+        _, channel = await asyncio.gather(conn.close(), conn.default_channel())
+
+        assert channel._transport is conn.transport
+        await conn.Producer().publish("a", routing_key="q")
+        old, _new = network_transports
+        assert [name for name, *_ in old.calls] == ["connect", "close"]
+        await conn.close()
+
+    @pytest.mark.parametrize("operation", ["connect", "channel", "default_channel"])
+    async def test_callers_that_wait_for_a_failing_connect_share_its_error(self, monkeypatch, operation):
+        dials = []
+
+        async def refuse(transport):
+            dials.append(transport)
+            await asyncio.sleep(0)
+            raise ConnectionError(f"refused {len(dials)}")
+
+        monkeypatch.setattr(MemoryTransport, "connect", refuse)
+        conn = Connection("memory://")
+
+        for refused in ("refused 1", "refused 2"):
+            errors = await asyncio.gather(*(getattr(conn, operation)() for _ in range(5)), return_exceptions=True)
+            assert [str(error) for error in errors] == [refused] * 5
 
 
 class test_Connection_close:

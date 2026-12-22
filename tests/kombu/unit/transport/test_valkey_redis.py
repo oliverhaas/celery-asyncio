@@ -1213,14 +1213,14 @@ class TestTransport:
         mock_aiolib = MagicMock()
         mock_client = AsyncMock()
         mock_subclient = AsyncMock()
-        mock_aiolib.from_url.side_effect = [mock_client, mock_subclient]
+        mock_aiolib.Redis.from_pool.side_effect = [mock_client, mock_subclient]
         mock_client.ping = AsyncMock()
         mock_subclient.ping = AsyncMock()
         t._aiolib = mock_aiolib
 
         await t.connect()
         assert t._connected is True
-        assert mock_aiolib.from_url.call_count == 2
+        assert mock_aiolib.Redis.from_pool.call_count == 2
 
     async def test_close(self):
         t = _make_transport()
@@ -1257,7 +1257,7 @@ class TestTransport:
 class TestTransportLifecycle:
     @staticmethod
     def _transport_with_clients(pings):
-        """Build an unconnected transport whose from_url hands out `pings`."""
+        """Build an unconnected transport whose from_pool hands out `pings`."""
         t = Transport(url="redis://localhost:6379")
         clients = []
         for ping in pings:
@@ -1266,7 +1266,7 @@ class TestTransportLifecycle:
             client.aclose = AsyncMock()
             clients.append(client)
         t._aiolib = MagicMock()
-        t._aiolib.from_url = MagicMock(side_effect=list(clients))
+        t._aiolib.Redis.from_pool = MagicMock(side_effect=list(clients))
         return t, clients
 
     async def test_a_failed_second_ping_leaves_no_client_connected(self):
@@ -1289,7 +1289,7 @@ class TestTransportLifecycle:
         retry = [AsyncMock(), AsyncMock()]
         for client in retry:
             client.ping = AsyncMock()
-        t._aiolib.from_url = MagicMock(side_effect=retry)
+        t._aiolib.Redis.from_pool = MagicMock(side_effect=retry)
 
         await t.connect()
         assert t._connected is True
@@ -1304,7 +1304,7 @@ class TestTransportLifecycle:
 
         await asyncio.gather(t.connect(), t.connect(), t.connect())
 
-        assert t._aiolib.from_url.call_count == 2
+        assert t._aiolib.Redis.from_pool.call_count == 2
         assert t._client is clients[0]
         assert t._subclient is clients[1]
 
@@ -1347,6 +1347,18 @@ class TestTransportLifecycle:
         assert seen == [client]
         assert t._client is None
         client.aclose.assert_awaited_once()
+
+    async def test_a_channel_of_a_closed_transport_reports_a_lost_connection(self):
+        t = _make_transport()
+        t._client.aclose = AsyncMock()
+        t._subclient.aclose = AsyncMock()
+        channel = await t.create_channel()
+        await t.close()
+
+        with pytest.raises(Transport.connection_errors, match="not connected"):
+            await channel.publish(b'{"properties": {}}', exchange="", routing_key="q")
+        with pytest.raises(Transport.connection_errors, match="not connected"):
+            channel.subclient
 
     async def test_a_closed_channel_is_dropped_from_the_transport(self):
         t = _make_transport()
@@ -1423,15 +1435,12 @@ class TestDocumentedTransportOptions:
 
     async def test_the_client_accepts_every_forwarded_option(self):
         t = Transport(url="redis://localhost:6379/0", **_OPTION_VALUES)
-        client = t._aiolib.from_url(t._url, decode_responses=False, **t._client_kwargs())
-        try:
-            kwargs = client.connection_pool.connection_kwargs
-            assert kwargs["socket_timeout"] == 2.0
-            assert kwargs["socket_connect_timeout"] == 2.0
-            assert kwargs["health_check_interval"] == 5
-            assert client.connection_pool.max_connections == 4
-        finally:
-            await client.aclose()
+        pool = t._pool_class.from_url(t._url, decode_responses=False, **t._client_kwargs())
+        kwargs = pool.connection_kwargs
+        assert kwargs["socket_timeout"] == 2.0
+        assert kwargs["socket_connect_timeout"] == 2.0
+        assert kwargs["health_check_interval"] == 5
+        assert pool.max_connections == 4
 
     def test_every_transport_only_option_is_read_by_a_channel(self):
         ch = _make_channel(**{name: _OPTION_VALUES[name] for name in Transport._TRANSPORT_ONLY_OPTIONS})
@@ -3620,7 +3629,7 @@ class TestTransportEdgeCases:
         mock_aiolib = MagicMock()
         mock_client = AsyncMock()
         mock_subclient = AsyncMock()
-        mock_aiolib.from_url.side_effect = [mock_client, mock_subclient]
+        mock_aiolib.Redis.from_pool.side_effect = [mock_client, mock_subclient]
         mock_client.ping = AsyncMock()
         mock_subclient.ping = AsyncMock()
         t._aiolib = mock_aiolib

@@ -387,6 +387,15 @@ class Transport(ABC):
         """Check if transport is connected."""
         ...
 
+    @property
+    def _session(self) -> object | None:
+        """What stands for the current connection to the broker, None without one.
+
+        Compared by identity, to tell whether somebody has reconnected. A
+        transport that reconnects without being closed has to override this.
+        """
+        return self if self.is_connected else None
+
     def driver_version(self) -> str:
         """Return the version of the underlying driver."""
         return "N/A"

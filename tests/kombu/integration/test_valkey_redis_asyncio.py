@@ -81,6 +81,38 @@ class TestConnection:
         assert channel.client is not None
 
 
+@pytest.mark.parametrize("scheme", ["redis", "valkey"])
+class TestFullPool:
+    @pytest.fixture
+    async def small_connection(self, scheme):
+        url = REDIS_URL.replace("redis://", f"{scheme}://")
+        async with Connection(url, transport_options={"max_connections": 2}) as conn:
+            yield conn
+
+    async def test_more_publishes_than_max_connections_wait_and_none_fails(self, small_connection):
+        channel = await small_connection.default_channel()
+        await channel.queue_purge("test_full_pool")
+
+        await asyncio.gather(*(small_connection.Producer().publish(i, routing_key="test_full_pool") for i in range(50)))
+
+        assert await channel.queue_purge("test_full_pool") == 50
+
+    async def test_a_command_waiting_for_a_connection_fails_when_the_transport_closes(self, small_connection):
+        channel = await small_connection.default_channel()
+        client = channel.client
+        commands = [asyncio.create_task(client.blpop("test_full_pool_empty", 5)) for _ in range(2)]
+        commands += [asyncio.create_task(client.ping()) for _ in range(5)]
+        await asyncio.sleep(0.1)
+
+        await small_connection.close()
+
+        for command in commands[2:]:
+            with pytest.raises(small_connection.connection_errors, match="closed"):
+                await asyncio.wait_for(command, 1)
+        await asyncio.gather(*commands, return_exceptions=True)
+        assert not any(c.is_connected for c in client.connection_pool._available_connections)
+
+
 class TestChannel:
     """Test Channel class."""
 

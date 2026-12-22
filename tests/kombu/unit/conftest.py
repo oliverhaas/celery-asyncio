@@ -2,7 +2,8 @@
 
 import pytest
 
-from tests.kombu.mocks import MockChannel, MockTransport
+from kombu import connection
+from tests.kombu.mocks import MockChannel, MockTransport, NetworkMockTransport
 
 
 @pytest.fixture
@@ -15,6 +16,22 @@ def mock_transport():
 def mock_channel(mock_transport):
     """Create a MockChannel instance."""
     return MockChannel(transport=mock_transport)
+
+
+@pytest.fixture
+def network_transports(monkeypatch):
+    """Serve ``network://`` URLs, and list the transports made for them."""
+    made = []
+
+    def make(**kwargs):
+        made.append(NetworkMockTransport(**kwargs))
+        return made[-1]
+
+    make.connection_errors = NetworkMockTransport.connection_errors
+    make.channel_errors = NetworkMockTransport.channel_errors
+    connection._get_transport_class("memory")
+    monkeypatch.setitem(connection.TRANSPORT_REGISTRY, "network", make)
+    return made
 
 
 @pytest.fixture(autouse=True)
