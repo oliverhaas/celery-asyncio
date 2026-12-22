@@ -1,5 +1,7 @@
 import asyncio
+import contextlib
 import gc
+import itertools
 import os
 import threading
 import time
@@ -7,13 +9,15 @@ import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from functools import partial
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
 from celery import Celery, states
 from celery.app.task import Context
-from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC
+from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC, _store_retry
 from celery.backends.postgres import PostgresBackend
 from celery.exceptions import TimeoutError
 from celery.result import AsyncResult, GroupResult
@@ -386,6 +390,66 @@ async def test_chord_runs_body_once_under_concurrent_async_returns(make_app):
         assert dispatched == [[i + 1 for i in range(header_size)]]
     finally:
         await backend.aclose()
+
+
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.parametrize("variant", ["sync", "async"])
+@pytest.mark.parametrize("nth_use", range(5), ids=["size", "record and claim", "restore", "extend", "release"])
+async def test_chord_body_is_sent_once_when_one_reply_of_the_server_is_lost(
+    make_app, monkeypatch, caplog, variant, nth_use
+):
+    app = make_app()
+    backend = app.backend
+    group_id = str(uuid.uuid4())
+    dispatched = []
+    uses = itertools.count()
+
+    @app.task(name="test.pg.lossy_body")
+    def body_task(values):
+        return values
+
+    async def fake_aapply_async(args=(), _kwargs=None, **_options):
+        dispatched.append(args[0])
+
+    body_task.apply_async = lambda args=(), _kwargs=None, **_options: dispatched.append(args[0])
+    body_task.aapply_async = fake_aapply_async
+
+    def lose_reply():
+        if next(uses) == nth_use:
+            raise psycopg.OperationalError("connection lost")
+
+    @contextlib.contextmanager
+    def lossy_connection(pool):
+        with pool.connection() as conn:
+            yield conn
+        lose_reply()
+
+    @contextlib.asynccontextmanager
+    async def lossy_async_connection(pool):
+        async with pool.connection() as conn:
+            yield conn
+        lose_reply()
+
+    request = Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=body_task.s())
+    token = _store_retry.set((10.0, None))
+    try:
+        if variant == "sync":
+            pool = Mock(connection=partial(lossy_connection, backend._get_sync_pool()))
+            monkeypatch.setattr(backend, "_get_sync_pool", lambda: pool)
+            backend.set_chord_size(group_id, 1)
+            backend.on_chord_part_return(request, states.SUCCESS, 1)
+        else:
+            pool = Mock(connection=partial(lossy_async_connection, await backend._get_async_pool()))
+            monkeypatch.setattr(backend, "_get_async_pool", AsyncMock(return_value=pool))
+            await backend.aset_chord_size(group_id, 1)
+            await backend.aon_chord_part_return(request, states.SUCCESS, 1)
+    finally:
+        _store_retry.reset(token)
+        monkeypatch.undo()
+        await backend.aclose()
+
+    assert dispatched == [[1]]
+    assert "lost its dispatch claim" not in caplog.text
 
 
 def test_chord_redelivery_does_not_double_count_and_duplicate_frozen_sig_counts_twice(make_app):

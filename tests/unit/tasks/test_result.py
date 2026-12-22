@@ -1,5 +1,6 @@
 import copy
 from datetime import UTC, datetime
+import time
 import traceback
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -935,6 +936,25 @@ class test_GroupResult:
             ajoined = await ts.aget(propagate=False, disable_sync_subtasks=False)
 
         assert repr(joined) == repr(ajoined) == "[0, [1, ValueError('failed')]]"
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    async def test_the_timeout_of_a_join_covers_its_nested_groups(self, variant):
+        waits = []
+
+        def wait(timeout=None, **kwargs):
+            waits.append(timeout)
+            time.sleep(0.1)
+
+        children = [Mock(get=wait, aget=AsyncMock(side_effect=wait)) for _ in range(2)]
+        ts = self.app.GroupResult(uuid(), [self.app.GroupResult(uuid(), children)])
+        if variant == "sync":
+            ts.join_native(timeout=0.1)
+        else:
+            await ts.ajoin_native(timeout=0.1)
+
+        first, second = waits
+        assert 0 < first <= 0.1
+        assert second == 0
 
     def test_failed_join_report(self):
         res = Mock()

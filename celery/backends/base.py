@@ -847,25 +847,52 @@ class Backend:
         then retry operation with an exponential backoff until a limit has been reached.
         """
         result = self.encode_result(result, state)
+        store = partial(self._store_result, task_id, result, state, traceback, request=request, **kwargs)
+        try:
+            self._with_store_retry(store)
+        except Exception as exc:
+            if self.always_retry and self.exception_safe_to_retry(exc):
+                raise_with_context(
+                    BackendStoreError("failed to store result on the backend", task_id=task_id, state=state),
+                )
+            raise
+        return result
+
+    def _with_store_retry(self, fn, safe_to_retry=None):
+        """Return ``fn()``, called again as long as a store may be retried after its error.
+
+        ``safe_to_retry(exc)`` replaces :meth:`exception_safe_to_retry`.
+        """
+        safe_to_retry = safe_to_retry or self.exception_safe_to_retry
         deadline = self._store_retry_deadline()
         retries = 0
-
         while True:
             try:
-                self._store_result(task_id, result, state, traceback, request=request, **kwargs)
-                return result
+                return fn()
+            except Exception as exc:
+                if not safe_to_retry(exc):
+                    raise
+                sleep_amount = self._store_retry_sleep(exc, retries, deadline)
+                if sleep_amount is None:
+                    raise
+                retries += 1
+                self._sleep(sleep_amount)
+
+    async def _awith_store_retry(self, fn):
+        """Async version of _with_store_retry."""
+        deadline = self._store_retry_deadline()
+        retries = 0
+        while True:
+            try:
+                return await fn()
             except Exception as exc:
                 if not self.exception_safe_to_retry(exc):
                     raise
                 sleep_amount = self._store_retry_sleep(exc, retries, deadline)
                 if sleep_amount is None:
-                    if self.always_retry:
-                        raise_with_context(
-                            BackendStoreError("failed to store result on the backend", task_id=task_id, state=state),
-                        )
                     raise
                 retries += 1
-                self._sleep(sleep_amount)
+                await asyncio.sleep(sleep_amount)
 
     def _store_retry_deadline(self):
         """Return the :func:`time.monotonic` time to stop retrying a store by, or None."""
@@ -1111,24 +1138,16 @@ class Backend:
     async def astore_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
         """Async version of store_result."""
         result = self.encode_result(result, state)
-        deadline = self._store_retry_deadline()
-        retries = 0
-        while True:
-            try:
-                await self._astore_result(task_id, result, state, traceback, request=request, **kwargs)
-                return result
-            except Exception as exc:
-                if not self.exception_safe_to_retry(exc):
-                    raise
-                sleep_amount = self._store_retry_sleep(exc, retries, deadline)
-                if sleep_amount is None:
-                    if self.always_retry:
-                        raise_with_context(
-                            BackendStoreError("failed to store result on the backend", task_id=task_id, state=state),
-                        )
-                    raise
-                retries += 1
-                await asyncio.sleep(sleep_amount)
+        store = partial(self._astore_result, task_id, result, state, traceback, request=request, **kwargs)
+        try:
+            await self._awith_store_retry(store)
+        except Exception as exc:
+            if self.always_retry and self.exception_safe_to_retry(exc):
+                raise_with_context(
+                    BackendStoreError("failed to store result on the backend", task_id=task_id, state=state),
+                )
+            raise
+        return result
 
     async def _astore_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
         """Async version of _store_result. Default uses sync_to_async."""
@@ -1233,6 +1252,21 @@ class Backend:
         Backends with native async support should override this.
         """
         return await sync_to_async(self.on_chord_part_return, thread_sensitive=False)(request, state, result, **kwargs)
+
+    def _join_chord_header(self, header_result, get_parts):
+        """Join the saved header of a chord whose encoded parts ``get_parts()`` returns."""
+        join = header_result.join_native if header_result.supports_native_join else header_result.join
+
+        def safe_to_retry(exc):
+            # A failed header task's own error, which the join raises too, can look like a lost connection.
+            return self.exception_safe_to_retry(exc) and not any(
+                self.decode(part)[2] in states.PROPAGATE_STATES for part in self._with_store_retry(get_parts)
+            )
+
+        with allow_join_result():
+            return self._with_store_retry(
+                partial(join, timeout=self.app.conf.result_chord_join_timeout, propagate=True), safe_to_retry
+            )
 
     def set_chord_size(self, group_id, chord_size):
         pass

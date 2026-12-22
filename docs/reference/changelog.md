@@ -181,6 +181,19 @@
   for more than about 10 seconds longer is still finished, but the message of an
   `acks_late` task is no longer acknowledged, so the task and its errback can
   run again
+- A result backend connection that drops no longer fails a chord whose header
+  tasks all succeeded. Storing a result was tried again, but the chord
+  bookkeeping right after it was not. The chord body was stored with "Join
+  error" or never ran, and with PostgreSQL the chord could stay `PENDING`. With
+  Valkey, Redis and PostgreSQL each bookkeeping step is now tried again as long
+  as storing a result is, and `result_backend_always_retry` applies to it too.
+  The chord body is still sent only once
+- The timeout of `GroupResult.get()` and of `result_chord_join_timeout` now also
+  covers a group inside the group. When a nested task had been lost, the wait
+  for it never ended, and in a chord it blocked a worker thread for good
+- A chord with Redis or Valkey no longer stays `PENDING` when an async header
+  task reaches its time limit while the worker sends the chord body, for example
+  because the broker does not answer. The body is now stored as failed
 
 ## v6.0.0a7
 

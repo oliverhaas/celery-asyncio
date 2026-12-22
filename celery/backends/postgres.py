@@ -10,6 +10,7 @@ import time
 import weakref
 from collections.abc import Callable
 from datetime import timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any, LiteralString
 
 from asgiref.sync import sync_to_async
@@ -21,7 +22,7 @@ from celery.backends.base import _create_chord_error_with_cause
 from celery.canvas import maybe_signature
 from celery.exceptions import ChordError, ImproperlyConfigured
 from celery.exceptions import TimeoutError as CeleryTimeoutError
-from celery.result import GroupResult, ResultSet, allow_join_result, result_from_tuple
+from celery.result import GroupResult, ResultSet, result_from_tuple
 from celery.utils.functional import _regen
 from celery.utils.log import get_logger
 
@@ -1185,6 +1186,9 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 )
 
     def set_chord_size(self, group_id: Any, chord_size: int) -> None:
+        self._with_store_retry(partial(self._set_chord_size_sync, group_id, chord_size))
+
+    def _set_chord_size_sync(self, group_id: Any, chord_size: int) -> None:
         gid = _id_to_str(group_id)
         params = {"gid": gid, "size": int(chord_size), "expires": self._chord_expires_seconds()}
         with self._get_sync_pool().connection() as conn, conn.transaction():
@@ -1204,6 +1208,9 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 return
 
     async def aset_chord_size(self, group_id: Any, chord_size: int) -> None:
+        await self._awith_store_retry(partial(self._set_chord_size_async, group_id, chord_size))
+
+    async def _set_chord_size_async(self, group_id: Any, chord_size: int) -> None:
         gid = _id_to_str(group_id)
         params = {"gid": gid, "size": int(chord_size), "expires": self._chord_expires_seconds()}
         pool = await self._get_async_pool()
@@ -1241,6 +1248,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         part_key: str,
         group_index: int,
         encoded: bytes,
+        claim: str,
     ) -> tuple[str | None, list[bytes] | None]:
         chord_ttl = self._chord_expires_seconds()
         group_key = _id_to_str(self.get_key_for_group(gid))
@@ -1271,7 +1279,6 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             ready_count = conn.execute(self._sql.chord_count_parts, {"gid": gid}).fetchone()[0]
             if ready_count != size + total_diff:
                 return None, None
-            claim = uuid()
             claimed = conn.execute(
                 self._sql.chord_claim,
                 {"gid": gid, "claim": claim, "claim_ttl": self._chord_claim_expires()},
@@ -1287,6 +1294,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         part_key: str,
         group_index: int,
         encoded: bytes,
+        claim: str,
     ) -> tuple[str | None, list[bytes] | None]:
         chord_ttl = self._chord_expires_seconds()
         group_key = _id_to_str(self.get_key_for_group(gid))
@@ -1319,7 +1327,6 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             ready_count = (await cursor.fetchone())[0]
             if ready_count != size + total_diff:
                 return None, None
-            claim = uuid()
             cursor = await conn.execute(
                 self._sql.chord_claim,
                 {"gid": gid, "claim": claim, "claim_ttl": self._chord_claim_expires()},
@@ -1331,15 +1338,32 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             rows = await cursor.fetchall()
             return claim, [bytes(row[0]) for row in rows]
 
+    def _extend_chord_claim_sync(self, gid: str, claim: str) -> Any:
+        with self._get_sync_pool().connection() as conn:
+            return conn.execute(
+                self._sql.chord_extend_claim,
+                {"gid": gid, "claim": claim, "claim_ttl": self._chord_claim_expires()},
+            ).fetchone()
+
+    async def _extend_chord_claim_async(self, gid: str, claim: str) -> Any:
+        pool = await self._get_async_pool()
+        async with pool.connection() as conn:
+            cursor = await conn.execute(
+                self._sql.chord_extend_claim,
+                {"gid": gid, "claim": claim, "claim_ttl": self._chord_claim_expires()},
+            )
+            return await cursor.fetchone()
+
     def _release_chord_claim_sync(self, gid: str, claim: str, *, finished: bool, clear_parts: bool) -> None:
         """Give up the dispatch claim; ``finished`` also ends the chord, so a late header copy cannot run it."""
         done_ttl = self._chord_done_expires()
-        try:
+
+        def release() -> bool:
             with self._get_sync_pool().connection() as conn, conn.transaction():
                 if not finished:
                     # Interrupted before the body went out: a redelivered header task can dispatch it.
                     conn.execute(self._sql.chord_drop_claim, {"gid": gid, "claim": claim})
-                    return
+                    return True
                 released = conn.execute(
                     self._sql.chord_release,
                     {
@@ -1354,6 +1378,10 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                         conn.execute(self._sql.chord_delete_parts, {"gid": gid})
                     else:
                         conn.execute(self._sql.chord_expire_parts, {"gid": gid, "done_ttl": done_ttl})
+                return released is not None
+
+        try:
+            released = self._with_store_retry(release)
         except Exception:
             logger.exception("Chord %r state not cleaned up; it will expire on cleanup", gid)
             return
@@ -1363,13 +1391,14 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     async def _release_chord_claim_async(self, gid: str, claim: str, *, finished: bool, clear_parts: bool) -> None:
         """Give up the dispatch claim; ``finished`` also ends the chord, so a late header copy cannot run it."""
         done_ttl = self._chord_done_expires()
-        try:
+
+        async def release() -> bool:
             pool = await self._get_async_pool()
             async with pool.connection() as conn, conn.transaction():
                 if not finished:
                     # Interrupted before the body went out: a redelivered header task can dispatch it.
                     await conn.execute(self._sql.chord_drop_claim, {"gid": gid, "claim": claim})
-                    return
+                    return True
                 cursor = await conn.execute(
                     self._sql.chord_release,
                     {
@@ -1385,6 +1414,10 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                         await conn.execute(self._sql.chord_delete_parts, {"gid": gid})
                     else:
                         await conn.execute(self._sql.chord_expire_parts, {"gid": gid, "done_ttl": done_ttl})
+                return released is not None
+
+        try:
+            released = await self._awith_store_retry(release)
         except Exception:
             logger.exception("Chord %r state not cleaned up; it will expire on cleanup", gid)
             return
@@ -1410,30 +1443,28 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
         encoded_result = self.encode_result(result, state)
         encoded = ensure_bytes(self.encode([1, tid_str, state, encoded_result, group_index]))
-        claim, raw_parts = self._chord_record_and_claim_sync(gid_str, f"{tid_str}:{group_index}", group_index, encoded)
+        part_key = f"{tid_str}:{group_index}"
+        # One token for all tries: a commit whose reply was lost may have taken the claim.
+        record_and_claim = partial(
+            self._chord_record_and_claim_sync, gid_str, part_key, group_index, encoded, claim=uuid()
+        )
+        claim, raw_parts = self._with_store_retry(record_and_claim)
         if claim is None:
             return None
 
         join_failed = finished = False
         callback = maybe_signature(request.chord, app=app)
         try:
-            header_result = GroupResult.restore(gid_str, app=app)
+            header_result = self._with_store_retry(partial(GroupResult.restore, gid_str, app=app))
             if header_result is not None:
                 header_result.on_ready()
-                join_func = header_result.join_native if header_result.supports_native_join else header_result.join
-                with allow_join_result():
-                    resl = join_func(timeout=app.conf.result_chord_join_timeout, propagate=True)
+                resl = self._join_chord_header(header_result, lambda: raw_parts or ())
             else:
                 decoded = [self.decode(raw) for raw in raw_parts or ()]
                 decoded.sort(key=lambda d: d[4])
                 resl = [self._unpack_chord_result(d) for d in decoded]
 
-            with self._get_sync_pool().connection() as conn:
-                extended = conn.execute(
-                    self._sql.chord_extend_claim,
-                    {"gid": gid_str, "claim": claim, "claim_ttl": self._chord_claim_expires()},
-                ).fetchone()
-            if not extended:
+            if not self._with_store_retry(partial(self._extend_chord_claim_sync, gid_str, claim)):
                 logger.warning("Chord callback for %r not published: another worker took over its dispatch", gid_str)
                 claim = None
                 return None
@@ -1482,38 +1513,30 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
         encoded_result = self.encode_result(result, state)
         encoded = ensure_bytes(self.encode([1, tid_str, state, encoded_result, group_index]))
-        claim, raw_parts = await self._chord_record_and_claim_async(
-            gid_str, f"{tid_str}:{group_index}", group_index, encoded
+        part_key = f"{tid_str}:{group_index}"
+        # One token for all tries: a commit whose reply was lost may have taken the claim.
+        record_and_claim = partial(
+            self._chord_record_and_claim_async, gid_str, part_key, group_index, encoded, claim=uuid()
         )
+        claim, raw_parts = await self._awith_store_retry(record_and_claim)
         if claim is None:
             return None
 
         join_failed = finished = False
         callback = maybe_signature(request.chord, app=app)
         try:
-            header_result = await self.arestore_group(gid_str)
+            header_result = await self._awith_store_retry(partial(self.arestore_group, gid_str))
             if header_result is not None:
                 header_result.on_ready()
-                join_func = header_result.join_native if header_result.supports_native_join else header_result.join
-
-                def _join_in_thread() -> Any:
-                    with allow_join_result():
-                        return join_func(timeout=app.conf.result_chord_join_timeout, propagate=True)
-
-                resl = await sync_to_async(_join_in_thread, thread_sensitive=False)()
+                resl = await sync_to_async(self._join_chord_header, thread_sensitive=False)(
+                    header_result, lambda: raw_parts or ()
+                )
             else:
                 decoded = [self.decode(raw) for raw in raw_parts or ()]
                 decoded.sort(key=lambda d: d[4])
                 resl = [self._unpack_chord_result(d) for d in decoded]
 
-            pool = await self._get_async_pool()
-            async with pool.connection() as conn:
-                cursor = await conn.execute(
-                    self._sql.chord_extend_claim,
-                    {"gid": gid_str, "claim": claim, "claim_ttl": self._chord_claim_expires()},
-                )
-                extended = await cursor.fetchone()
-            if not extended:
+            if not await self._awith_store_retry(partial(self._extend_chord_claim_async, gid_str, claim)):
                 logger.warning("Chord callback for %r not published: another worker took over its dispatch", gid_str)
                 claim = None
                 return None
@@ -1958,7 +1981,7 @@ class _Statements:
             "  claim_expires_at = now() + %(claim_ttl)s * interval '1 second'"
             " WHERE group_id = %(gid)s"
             "  AND NOT done"
-            "  AND (claim_token IS NULL OR claim_expires_at <= now())"
+            "  AND (claim_token IS NULL OR claim_token = %(claim)s OR claim_expires_at <= now())"
             " RETURNING group_id"
         )
         self.chord_get_parts = q(
@@ -1994,7 +2017,7 @@ class _Statements:
             " SET done = true,"
             "  size = NULL,"
             "  total_diff = CASE WHEN %(clear_parts)s THEN 0 ELSE total_diff END,"
-            "  claim_token = NULL,"
+            # The token stays: a release whose reply was lost is repeated.
             "  claim_expires_at = NULL,"
             "  expires_at = now() + %(done_ttl)s * interval '1 second'"
             " WHERE group_id = %(gid)s AND claim_token = %(claim)s"

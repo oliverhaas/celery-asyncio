@@ -1044,11 +1044,18 @@ class ResultSet(ResultBase):
             assert_will_not_block()
         order_index = None if callback else {result.id: i for i, result in enumerate(self.results)}
         acc = None if callback else [None for _ in range(len(self))]
+        deadline = None if timeout is None else time.monotonic() + timeout
         for task_id, meta in self.iter_native(timeout, interval, no_ack, on_message, on_interval):
             if isinstance(meta, list):
                 value = []
                 for children_result in meta:
-                    value.append(children_result.get(propagate=propagate, disable_sync_subtasks=disable_sync_subtasks))
+                    # A spent budget clamps to 0, which polls once, as in join().
+                    remaining = None if deadline is None else max(deadline - time.monotonic(), 0.0)
+                    value.append(
+                        children_result.get(
+                            timeout=remaining, propagate=propagate, disable_sync_subtasks=disable_sync_subtasks
+                        )
+                    )
             else:
                 value = meta["result"]
                 if propagate and meta["status"] in states.PROPAGATE_STATES:
@@ -1165,6 +1172,7 @@ class ResultSet(ResultBase):
             assert_will_not_block()
         order_index = None if callback else {result.id: i for i, result in enumerate(self.results)}
         acc = None if callback else [None for _ in range(len(self))]
+        deadline = None if timeout is None else time.monotonic() + timeout
 
         # Use backend's async iter_native
         results = await self.backend.aiter_native(
@@ -1181,8 +1189,12 @@ class ResultSet(ResultBase):
                 # Nested ResultSet - need to await each child
                 value = []
                 for children_result in meta:
+                    # A spent budget clamps to 0, which polls once, as in ajoin().
+                    remaining = None if deadline is None else max(deadline - time.monotonic(), 0.0)
                     value.append(
-                        await children_result.aget(propagate=propagate, disable_sync_subtasks=disable_sync_subtasks)
+                        await children_result.aget(
+                            timeout=remaining, propagate=propagate, disable_sync_subtasks=disable_sync_subtasks
+                        )
                     )
             else:
                 value = meta["result"]

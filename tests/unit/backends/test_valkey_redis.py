@@ -10,7 +10,7 @@ import types
 from contextlib import contextmanager
 from datetime import timedelta
 from pickle import dumps, loads
-from unittest.mock import ANY, AsyncMock, Mock, call, patch
+from unittest.mock import ANY, DEFAULT, AsyncMock, Mock, call, patch
 
 import pytest
 from kombu.utils.encoding import ensure_bytes
@@ -22,7 +22,7 @@ except ImportError:
     CredentialProvider = None
 
 from celery import signature, states, uuid
-from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC
+from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC, _store_retry
 from celery.canvas import Signature
 from celery.exceptions import (
     BackendStoreError,
@@ -165,8 +165,14 @@ class Redis(conftest.MockCallbacks):
     def release_chord_claim(self, keys, args):
         claim_key, *chord_keys = keys
         token, done_expires = args
-        if self.keyspace.get(claim_key) != token:
+        owner = self.keyspace.get(claim_key)
+        if owner == "done":
+            return 1
+        if owner != token:
             return 0
+        if not chord_keys:
+            del self.keyspace[claim_key]
+            return 1
         for key in chord_keys:
             self.keyspace.pop(key, None)
         self.keyspace[claim_key] = "done"
@@ -2259,6 +2265,86 @@ class test_RedisBackend_aon_chord_part_return:
         ):
             await self.b.aon_chord_part_return(request, states.FAILURE, KeyError(10))
         assert loops == [None]
+
+    async def test_a_chord_cancelled_before_its_body_is_sent_can_still_be_failed(self):
+        with (
+            self._chord("gid-cancelled", 1) as ((request,), callback_sig),
+            patch.object(self.b, "chord_error_from_stack") as fail,
+        ):
+            callback_sig.adelay.side_effect = asyncio.CancelledError
+            with pytest.raises(asyncio.CancelledError):
+                await self.b.aon_chord_part_return(request, states.SUCCESS, 10)
+            self.b.on_chord_part_return(request, states.FAILURE, KeyError(10))
+        fail.assert_called_once()
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    @pytest.mark.parametrize("lost", ["request", "reply"])
+    @pytest.mark.parametrize(
+        "nth_call", range(7), ids=["reopen", "size", "record", "claim", "read", "extend", "release"]
+    )
+    async def test_a_chord_body_is_sent_once_when_one_call_loses_its_connection(self, caplog, variant, lost, nth_call):
+        client, async_client = self.b.client, self.b.async_client
+        calls = itertools.count()
+
+        def lossy(call):
+            def run(*args, **kwargs):
+                hit = next(calls) == nth_call
+                reply = None if hit and lost == "request" else call(*args, **kwargs)
+                if hit:
+                    raise self.b.connection_errors[0]("connection lost")
+                return reply
+
+            return run
+
+        with self._chord("gid-lossy", 1) as ((request,), callback_sig):
+            register_script = client.register_script
+            client.register_script = lambda script: lossy(register_script(script))
+            for name in ("delete", "setex", "hset", "hvals"):
+                setattr(client, name, lossy(getattr(client, name)))
+                setattr(async_client, name, AsyncMock(side_effect=getattr(client, name)))
+            token = _store_retry.set((10.0, None))
+            try:
+                if variant == "sync":
+                    self.b.set_chord_size("gid-lossy", 1)
+                    self.b.on_chord_part_return(request, states.SUCCESS, 10)
+                else:
+                    await self.b.aset_chord_size("gid-lossy", 1)
+                    await self.b.aon_chord_part_return(request, states.SUCCESS, 10)
+            finally:
+                _store_retry.reset(token)
+
+        publish = callback_sig.delay if variant == "sync" else callback_sig.adelay
+        publish.assert_called_once_with([10])
+        assert client.keyspace[self.b.get_key_for_group("gid-lossy", ".c")] == "done"
+        assert self.b.get_key_for_group("gid-lossy", ".j") not in client.keyspace
+        assert "lost its dispatch claim" not in caplog.text
+
+    @pytest.mark.parametrize(("failing", "retries"), [("backend", 1), ("header task", 0)])
+    def test_only_a_connection_error_of_the_backend_repeats_the_join_of_a_saved_header(self, failing, retries):
+        self.app._backend_cache = self.b
+        error = self.b.connection_errors[0]("connection lost")
+        state, result = (states.FAILURE, error) if failing == "header task" else (states.SUCCESS, 7)
+        callback_sig = Mock(name="callback")
+        self.b.set_chord_size("gid-join", 1)
+        self.b.save_group("gid-join", self.app.GroupResult("gid-join", [self.app.AsyncResult("tid0")]))
+        self.b.store_result("tid0", result, state)
+        if failing == "backend":
+            self.b.client.mget = Mock(wraps=self.b.client.mget, side_effect=[error, DEFAULT])
+
+        token = _store_retry.set((10.0, None))
+        try:
+            with (
+                patch("celery.backends.valkey_redis.maybe_signature", return_value=callback_sig),
+                patch.object(self.b, "chord_error_from_stack") as fail,
+                patch.object(self.b, "_sleep") as sleep,
+            ):
+                self.b.on_chord_part_return(self._make_request("tid0", "gid-join", 0, callback_sig), state, result)
+        finally:
+            _store_retry.reset(token)
+
+        assert sleep.call_count == retries
+        assert fail.called == (failing == "header task")
+        assert callback_sig.delay.call_args_list == ([call([7])] if failing == "backend" else [])
 
     async def test_chord_applied_again(self):
         with self._chord("gid-again", 1) as ((request,), callback_sig):

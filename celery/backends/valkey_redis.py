@@ -69,7 +69,7 @@ from celery import states
 from celery.backends.base import _create_chord_error_with_cause
 from celery.canvas import maybe_signature
 from celery.exceptions import BackendStoreError, ChordError, ImproperlyConfigured, TimeoutError
-from celery.result import GroupResult, allow_join_result, result_from_tuple
+from celery.result import GroupResult, result_from_tuple
 from celery.utils.functional import _regen, dictfilter
 from celery.utils.log import get_logger
 from celery.utils.time import humanize_seconds
@@ -242,10 +242,11 @@ end
 return won
 """
 
-    #: Extends the dispatch claim KEYS[1] on a chord's body to ARGV[2] seconds
-    #: while the token ARGV[1] still holds it, or takes it again when it lapsed
-    #: and the chord is still open (its size KEYS[2] exists). Returns 1 when the
-    #: token holds the claim afterwards, else 0.
+    #: Takes the dispatch claim KEYS[1] on a chord's body for ARGV[2] seconds
+    #: if nobody holds it and the chord is still open (its size KEYS[2] exists),
+    #: or extends it while the token ARGV[1] holds it, so a call whose reply was
+    #: lost can be repeated. Returns 1 when the token holds the claim afterwards,
+    #: else 0.
     _CHORD_CLAIM_EXTEND_LUA = """\
 local owner = redis.call('GET', KEYS[1])
 if owner == ARGV[1] then
@@ -261,10 +262,20 @@ return 0
 
     #: Deletes a finished chord's keys KEYS[2] and on while the token ARGV[1]
     #: still holds its dispatch claim KEYS[1], and leaves "done" in the claim
-    #: for ARGV[2] seconds. Returns 1 if it did, else 0.
+    #: for ARGV[2] seconds. Without KEYS[2] the chord stays open and only the
+    #: claim goes. Returns 0 if another token holds the claim or nobody does,
+    #: else 1, also for "done", which a call whose reply was lost leaves.
     _CHORD_RELEASE_LUA = """\
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+local owner = redis.call('GET', KEYS[1])
+if owner == 'done' then
+    return 1
+end
+if owner ~= ARGV[1] then
     return 0
+end
+if #KEYS == 1 then
+    redis.call('DEL', KEYS[1])
+    return 1
 end
 redis.call('DEL', unpack(KEYS, 2))
 redis.call('SET', KEYS[1], 'done', 'EX', ARGV[2])
@@ -742,9 +753,12 @@ return 1
         return retval
 
     def set_chord_size(self, group_id, chord_size):
-        # Reapplying a frozen chord reuses its group id, so the last run's dispatch claim goes.
-        self.delete(self.get_key_for_group(group_id, ".c"))
-        self.set(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
+        def store():
+            # Reapplying a frozen chord reuses its group id, so the last run's dispatch claim goes.
+            self.delete(self.get_key_for_group(group_id, ".c"))
+            self.set(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
+
+        self._with_store_retry(store)
 
     def apply_chord(self, header_result_args, body, **kwargs):
         # If any of the child results of this chord are complex (ie. group
@@ -786,17 +800,19 @@ return 1
         ckey = self.get_key_for_group(gid, ".c")
         result = self.encode_result(result, state)
         encoded = self.encode([1, tid, state, result, group_index])
-        with client.pipeline() as pipe:
-            pipeline = pipe.hset(jkey, f"{tid}:{group_index}", encoded).hlen(jkey).get(tkey).get(skey)
-            expires = self.chord_expires
-            if expires:
-                pipeline = pipeline.expire(jkey, expires).expire(tkey, expires).expire(skey, expires)
-                if self.expires:
-                    # The group key can hold a GroupResult the user saved, so it is never shortened.
-                    pipeline = pipeline.expire(self.get_key_for_group(gid), max(expires, self.expires))
 
-            _, readycount, totaldiff, chord_size_bytes = pipeline.execute()[:4]
+        def record_part():
+            with client.pipeline() as pipe:
+                pipeline = pipe.hset(jkey, f"{tid}:{group_index}", encoded).hlen(jkey).get(tkey).get(skey)
+                expires = self.chord_expires
+                if expires:
+                    pipeline = pipeline.expire(jkey, expires).expire(tkey, expires).expire(skey, expires)
+                    if self.expires:
+                        # The group key can hold a GroupResult the user saved, so it is never shortened.
+                        pipeline = pipeline.expire(self.get_key_for_group(gid), max(expires, self.expires))
+                return pipeline.execute()[:4]
 
+        _, readycount, totaldiff, chord_size_bytes = self._with_store_retry(record_part)
         totaldiff = int(totaldiff or 0)
 
         if chord_size_bytes:
@@ -807,11 +823,14 @@ return 1
                 total = int(chord_size_bytes) + totaldiff
                 if readycount == total:
                     claim = uuid()
-                    if not client.set(ckey, claim, nx=True, ex=self._chord_claim_expires()):
+                    hold_claim = partial(
+                        self._chord_claim_extend_script, keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
+                    )
+                    if not self._with_store_retry(hold_claim):
                         # Another worker dispatches the body, or already has.
                         claim = None
                         return None
-                    header_result = GroupResult.restore(gid, app=app)
+                    header_result = self._with_store_retry(partial(GroupResult.restore, gid, app=app))
                     if header_result is not None:
                         # If we manage to restore a `GroupResult`, then it must
                         # have been complex and saved by `apply_chord()` earlier.
@@ -822,20 +841,14 @@ return 1
                         # We'll `join()` it to get the results and ensure they are
                         # structured as intended rather than the flattened version
                         # we'd construct without any other information.
-                        join_func = (
-                            header_result.join_native if header_result.supports_native_join else header_result.join
-                        )
-                        with allow_join_result():
-                            resl = join_func(timeout=app.conf.result_chord_join_timeout, propagate=True)
+                        resl = self._join_chord_header(header_result, partial(client.hvals, jkey))
                     else:
                         # Otherwise extract and decode the results we stashed
                         # along the way and order them by group_index.
-                        decoded = [self.decode(v) for v in client.hvals(jkey)]
+                        decoded = [self.decode(v) for v in self._with_store_retry(partial(client.hvals, jkey))]
                         decoded.sort(key=lambda d: d[4])
                         resl = [self._unpack_chord_result(d) for d in decoded]
-                    if not self._chord_claim_extend_script(
-                        keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
-                    ):
+                    if not self._with_store_retry(hold_claim):
                         logger.warning(
                             "Chord callback for %r not published: another worker took over its dispatch", gid
                         )
@@ -878,7 +891,9 @@ return 1
     def _release_chord_claim(self, gid, keys, claim):
         """Delete a finished chord's keys and mark it done, if `claim` still holds its dispatch."""
         try:
-            released = self._chord_release_script(keys=keys, args=[claim, self._chord_done_expires()])
+            released = self._with_store_retry(
+                partial(self._chord_release_script, keys=keys, args=[claim, self._chord_done_expires()])
+            )
         except Exception:
             logger.exception("Chord %r keys not cleaned up; they expire on their own", gid)
             return
@@ -910,60 +925,56 @@ return 1
         result = self.encode_result(result, state)
         encoded = self.encode([1, tid, state, result, group_index])
 
-        async with client.pipeline() as pipe:
-            pipe.hset(jkey, f"{tid}:{group_index}", encoded)
-            pipe.hlen(jkey)
-            pipe.get(tkey)
-            pipe.get(skey)
-            expires = self.chord_expires
-            if expires:
-                pipe.expire(jkey, expires)
-                pipe.expire(tkey, expires)
-                pipe.expire(skey, expires)
-                if self.expires:
-                    # The group key can hold a GroupResult the user saved, so it is never shortened.
-                    pipe.expire(self.get_key_for_group(gid), max(expires, self.expires))
-            pipe_results = await pipe.execute()
+        async def record_part():
+            async with client.pipeline() as pipe:
+                pipe.hset(jkey, f"{tid}:{group_index}", encoded)
+                pipe.hlen(jkey)
+                pipe.get(tkey)
+                pipe.get(skey)
+                expires = self.chord_expires
+                if expires:
+                    pipe.expire(jkey, expires)
+                    pipe.expire(tkey, expires)
+                    pipe.expire(skey, expires)
+                    if self.expires:
+                        # The group key can hold a GroupResult the user saved, so it is never shortened.
+                        pipe.expire(self.get_key_for_group(gid), max(expires, self.expires))
+                return (await pipe.execute())[:4]
 
-        _, readycount, totaldiff, chord_size_bytes = pipe_results[:4]
+        _, readycount, totaldiff, chord_size_bytes = await self._awith_store_retry(record_part)
         totaldiff = int(totaldiff or 0)
 
         if chord_size_bytes:
             claim = None
-            join_failed = False
+            join_failed = interrupted = False
             try:
                 callback = maybe_signature(request.chord, app=app)
                 total = int(chord_size_bytes) + totaldiff
                 if readycount == total:
                     claim = uuid()
-                    if not await client.set(ckey, claim, nx=True, ex=self._chord_claim_expires()):
+                    hold_claim = partial(
+                        self._achord_claim_extend_script, keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
+                    )
+                    if not await self._awith_store_retry(hold_claim):
                         # Another worker dispatches the body, or already has.
                         claim = None
                         return None
                     # Try to restore a saved GroupResult (only exists for
                     # complex nested headers saved by apply_chord()).
-                    header_result = await self.arestore_group(gid)
+                    header_result = await self._awith_store_retry(partial(self.arestore_group, gid))
                     if header_result is not None:
                         header_result.on_ready()
-                        join_func = (
-                            header_result.join_native if header_result.supports_native_join else header_result.join
-                        )
-
                         # join() is sync, offload to thread to avoid blocking the loop.
-                        def _join_in_thread():
-                            with allow_join_result():
-                                return join_func(timeout=app.conf.result_chord_join_timeout, propagate=True)
-
-                        resl = await sync_to_async(_join_in_thread, thread_sensitive=False)()
+                        resl = await sync_to_async(self._join_chord_header, thread_sensitive=False)(
+                            header_result, partial(self.client.hvals, jkey)
+                        )
                     else:
                         # Common fast path: read all values and order by group_index.
-                        raw_values = await client.hvals(jkey)
+                        raw_values = await self._awith_store_retry(partial(client.hvals, jkey))
                         decoded = [self.decode(v) for v in raw_values]
                         decoded.sort(key=lambda d: d[4])
                         resl = [self._unpack_chord_result(d) for d in decoded]
-                    if not await self._achord_claim_extend_script(
-                        keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
-                    ):
+                    if not await self._awith_store_retry(hold_claim):
                         logger.warning(
                             "Chord callback for %r not published: another worker took over its dispatch", gid
                         )
@@ -978,6 +989,9 @@ return 1
                             callback,
                             ChordError(f"Callback error: {exc!r}"),
                         )
+            except asyncio.CancelledError:
+                interrupted = True
+                raise
             except ChordError as exc:
                 join_failed = True
                 logger.exception("Chord %r raised: %r", request.group, exc)
@@ -995,6 +1009,9 @@ return 1
                 # A chord whose header failed keeps its saved results; dropping its size is enough.
                 if claim is not None:
                     keys = [ckey, skey] if join_failed else [ckey, jkey, tkey, skey]
+                    if interrupted:
+                        # A time limit passed before the body went out: reporting that failure ends the chord.
+                        keys = [ckey]
                     await self._arelease_chord_claim(gid, keys, claim)
 
     @cached_property
@@ -1008,7 +1025,9 @@ return 1
     async def _arelease_chord_claim(self, gid, keys, claim):
         """Async version of _release_chord_claim."""
         try:
-            released = await self._achord_release_script(keys=keys, args=[claim, self._chord_done_expires()])
+            released = await self._awith_store_retry(
+                partial(self._achord_release_script, keys=keys, args=[claim, self._chord_done_expires()])
+            )
         except Exception:
             logger.exception("Chord %r keys not cleaned up; they expire on their own", gid)
             return
@@ -1017,8 +1036,12 @@ return 1
 
     async def aset_chord_size(self, group_id, chord_size):
         """Async version of set_chord_size."""
-        await self.adelete(self.get_key_for_group(group_id, ".c"))
-        await self.aset(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
+
+        async def store():
+            await self.adelete(self.get_key_for_group(group_id, ".c"))
+            await self.aset(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
+
+        await self._awith_store_retry(store)
 
     def _create_client(self, **params):
         return self._get_client()(
