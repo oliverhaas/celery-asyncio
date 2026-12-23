@@ -4,6 +4,7 @@
 
 import asyncio
 import atexit
+import contextlib
 import os
 import sys
 
@@ -15,7 +16,7 @@ from celery import concurrency
 from celery.bin.base import COMMA_SEPARATED_LIST, LOG_LEVEL, CeleryDaemonCommand, CeleryOption, handle_preload_options
 from celery.concurrency.base import BasePool
 from celery.exceptions import SecurityError, WorkerTerminate
-from celery.platforms import EX_FAILURE, EX_OK, detached, maybe_drop_privileges
+from celery.platforms import EX_FAILURE, EX_OK, START_DIR, detached, maybe_drop_privileges
 from celery.utils.log import get_logger
 from celery.utils.nodenames import default_nodename, host_format, node_format
 
@@ -91,6 +92,9 @@ LIMIT_SETTINGS = {
     "max_memory_per_child": "worker_max_memory_per_child",
 }
 
+#: The pid of a worker that has detached. ``-D`` may still reach it, in ``-DE`` or from the environment.
+DETACHED = "_CELERY_DETACHED"
+
 #: Flags the re-executed worker must not see again: it is already detached.
 _DETACH_FLAGS = frozenset({"--detach", "-D"})
 
@@ -157,6 +161,11 @@ def detach(
         try:
             if executable is not None:
                 path = executable
+            if START_DIR:
+                with contextlib.suppress(OSError):
+                    # --workdir comes again, and may be relative.
+                    os.chdir(START_DIR)
+            os.environ[DETACHED] = str(os.getpid())
             os.execv(path, [path] + argv)
             return EX_OK
         except Exception:
@@ -386,7 +395,7 @@ def worker(
                 raise click.UsageError(
                     f"Unable to parse extra configuration from command line.\nReason: {e}", ctx=ctx
                 ) from e
-        if kwargs.get("detach", False):
+        if kwargs.get("detach", False) and os.environ.get(DETACHED) != str(os.getpid()):
             argv = ["-m", "celery"] + strip_detach_options(sys.argv[1:])
 
             return detach(

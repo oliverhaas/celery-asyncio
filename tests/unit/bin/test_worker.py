@@ -6,10 +6,11 @@ from unittest.mock import Mock, patch
 import pytest
 from click.testing import CliRunner
 
+from celery import platforms
 from celery.app.log import Logging
 from celery.apps.worker import Worker, on_hard_shutdown
 from celery.bin.celery import celery
-from celery.bin.worker import exit_past_stuck_threads, strip_detach_options
+from celery.bin.worker import DETACHED, detach, exit_past_stuck_threads, strip_detach_options
 
 from .proj.app import app as proj_app
 
@@ -219,3 +220,28 @@ def test_detach_reexecutes_without_the_uid_and_gid_values(cli_runner: CliRunner)
     assert detach.call_args.args[1] == ["-m", "celery", "-A", "tests.unit.bin.proj.app", "worker"]
     assert detach.call_args.kwargs["uid"] == "1000"
     assert detach.call_args.kwargs["gid"] == "2000"
+
+
+@pytest.mark.usefixtures("logging_already_set_up")
+@pytest.mark.parametrize("argv", [["-DE"], ["-D"]])
+def test_a_detached_worker_does_not_detach_again(argv, monkeypatch, cli_runner: CliRunner, restore_app_conf):
+    monkeypatch.setenv(DETACHED, str(os.getpid()))
+
+    with patch("celery.bin.worker.detach") as detach_again:
+        run_worker(cli_runner, argv)
+
+    detach_again.assert_not_called()
+
+
+def test_detach_starts_the_worker_where_a_relative_path_of_its_command_line_counts_from(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(platforms.DaemonContext, "_detach", lambda self: self)
+    monkeypatch.setattr(platforms, "close_open_fds", lambda keep: None)
+    monkeypatch.setattr(os, "dup2", lambda *fds: None)
+    monkeypatch.setenv(DETACHED, "")
+    monkeypatch.setattr(os, "execv", lambda path, argv: started.append((os.getcwd(), os.environ[DETACHED])))
+
+    detach(sys.executable, ["-m", "celery"], hostname="worker@example.com")
+
+    assert started == [(platforms.START_DIR, str(os.getpid()))]

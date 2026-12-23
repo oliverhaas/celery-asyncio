@@ -295,6 +295,12 @@ class test_check_restart_conditions(LoopCase):
 
         assert _check_restart_conditions(obj, FakePool()) == "max tasks per child (10) reached"
 
+    async def test_no_limit_restarts_the_program_a_worker_is_embedded_in(self):
+        obj = self.make_obj(worker_max_tasks_per_child=10)
+        state.all_total_count[0] = 10
+
+        assert await asyncio.to_thread(_check_restart_conditions, obj, FakePool(stuck_thread_count=1)) is None
+
     def test_max_memory_per_child_exceeded(self, monkeypatch):
         monkeypatch.setattr(loops, "_get_rss_kib", lambda: 2048)
         obj = self.make_obj(worker_max_tasks_per_child=None, worker_max_memory_per_child=1024)

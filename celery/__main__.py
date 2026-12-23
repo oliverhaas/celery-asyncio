@@ -16,6 +16,10 @@ def main() -> None:
         # command installs its own handlers, exit as every other process does by default.
         signal.signal(signal.SIGTERM, lambda signum, frame: os._exit(128 + signum))
 
+        from celery.platforms import unblock_stop_signals
+
+        unblock_stop_signals()
+
     from celery.bin.celery import main as _main
 
     sys.exit(_main())

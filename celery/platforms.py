@@ -109,6 +109,15 @@ if IS_macOS or SYSTEM in {"DragonFly", "FreeBSD"}:
 else:
     _FD_DIR = "/proc/self/fd"
 
+#: Where the process was started. A relative path in its command line counts from there.
+try:
+    START_DIR: str | None = os.getcwd()
+except OSError:
+    START_DIR = None
+
+#: The signals that stop a worker.
+STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGQUIT")
+
 PIDFILE_FLAGS = os.O_CREAT | os.O_EXCL | os.O_WRONLY
 PIDFILE_MODE = ((os.R_OK | os.W_OK) << 6) | ((os.R_OK) << 3) | (os.R_OK)
 
@@ -471,6 +480,9 @@ def maybe_drop_privileges(uid=None, gid=None):
             raise SecurityError("contact support")
     uid = uid and parse_uid(uid)
     gid = gid and parse_gid(gid)
+    if uid and os.getuid() == os.geteuid() == uid and (not gid or os.getgid() == os.getegid() == gid):
+        # As in a worker that dropped them, then restarted itself.
+        return
 
     if uid:
         if not gid and pwd:
@@ -550,6 +562,24 @@ class Signals:
 
 
 signals = Signals()
+
+
+def release_stop_signals():
+    """Leave the signals that stop a worker to the program this process is about to become.
+
+    Until that program has handlers they end the process, as at every other start.
+    """
+    if os.getpid() == 1:
+        # The kernel drops a signal that PID 1 has no handler for, and keeps a blocked one.
+        _signal.pthread_sigmask(_signal.SIG_BLOCK, map(signals.signum, STOP_SIGNALS))
+    else:
+        signals.reset(*STOP_SIGNALS)
+
+
+def unblock_stop_signals():
+    """Receive what :func:`release_stop_signals` blocked before this program started."""
+    if os.getpid() == 1:
+        _signal.pthread_sigmask(_signal.SIG_UNBLOCK, map(signals.signum, STOP_SIGNALS))
 
 
 def strargv(argv):

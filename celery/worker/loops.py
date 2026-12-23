@@ -5,8 +5,11 @@ The old Hub-based asynloop and blocking synloop are removed.
 """
 
 import asyncio
+import os
 import sys
+import threading
 import time
+from multiprocessing import parent_process
 
 from celery.bootsteps import RUN
 from celery.platforms import EX_OK
@@ -57,20 +60,24 @@ def _get_rss_kib() -> int:
 
 
 def _trigger_restart(reason: str) -> None:
-    """Register os.execv atexit handler and set should_stop."""
+    """Have the process start again once the worker has shut down, and shut it down."""
     global _restart_registered
 
     if _restart_registered:
         return
 
-    import atexit
-
-    from celery.apps.worker import _reload_current_worker
+    from celery.apps.worker import SELF_RESTART, restart_at_exit
 
     logger.info("Worker restart: %s", reason)
-    atexit.register(_reload_current_worker)
+    os.environ[SELF_RESTART] = str(os.getpid())
+    restart_at_exit()
     _restart_registered = True
     state.should_stop = EX_OK
+
+
+def _owns_process() -> bool:
+    """Return whether the worker is the program of this process, or runs embedded in another one."""
+    return threading.current_thread() is threading.main_thread() and parent_process() is None
 
 
 async def _enter_draining(connection, consumer, reason: str) -> None:
@@ -99,6 +106,9 @@ def _check_restart_conditions(obj, pool) -> str | None:
     """
     if state.shutdown_requested():
         # Told to stop, which the loop acts on next. A restart would undo it.
+        return None
+    if not _owns_process():
+        # A restart would start the program around the worker again.
         return None
 
     app = obj.app

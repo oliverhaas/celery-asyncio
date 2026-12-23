@@ -10,6 +10,7 @@ platform tweaks, and so on.
 """
 
 import atexit
+import contextlib
 import logging
 import os
 import platform as _platform
@@ -33,7 +34,7 @@ from celery.platforms import EX_FAILURE, EX_OK, check_privileges, current_proces
 from celery.utils import static, term
 from celery.utils.debug import cry
 from celery.utils.imports import qualname
-from celery.utils.log import get_logger, in_sighandler, set_in_sighandler
+from celery.utils.log import get_logger, in_sighandler
 from celery.utils.text import pluralize
 from celery.utils.time import humanize_seconds
 from celery.worker import WorkController
@@ -46,6 +47,12 @@ logger = get_logger(__name__)
 
 #: Set by a worker that restarts itself: its pid, and the file descriptor of what is revoked.
 REVOKED_HANDOVER = "_CELERY_REVOKED_HANDOVER"
+
+#: The pid of a worker that restarted itself at one of its limits, not at the wish of its user.
+SELF_RESTART = "_CELERY_SELF_RESTART"
+
+#: Set while the end of this process is a restart. A signal to stop takes it back.
+_restart_at_exit = False
 
 ARTLINES = [
     " --------------",
@@ -113,7 +120,8 @@ class Worker(WorkController):
     def on_after_init(self, purge=False, no_color=None, redirect_stdouts=None, redirect_stdouts_level=None, **kwargs):
         self.redirect_stdouts = self.app.either("worker_redirect_stdouts", redirect_stdouts)
         self.redirect_stdouts_level = self.app.either("worker_redirect_stdouts_level", redirect_stdouts_level)
-        self.purge = purge
+        # What is in the queues now was sent to this worker, or is what it gave back.
+        self.purge = os.environ.pop(SELF_RESTART, "") != str(os.getpid()) and purge
         self.no_color = no_color
         self._isatty = isatty(sys.stdout)
         self.colored = self.app.log.colored(self.logfile, enabled=not no_color if no_color is not None else no_color)
@@ -294,6 +302,7 @@ class Worker(WorkController):
         install_worker_term_hard_handler(worker)
         install_worker_int_handler(worker)
         install_cry_handler()
+        platforms.unblock_stop_signals()
 
     def macOS_proxy_detection_workaround(self):
         """See https://github.com/celery/celery/issues#issue/161."""
@@ -322,6 +331,9 @@ def _shutdown_handler(worker: Worker, sig="SIGTERM", how="Warm", callback=None, 
     """
 
     def _handle_request(*args):
+        global _restart_at_exit
+
+        _restart_at_exit = False
         with in_sighandler():
             from celery.worker import state
 
@@ -531,7 +543,18 @@ def _take_over_revoked():
         state.revoked_stamps.update(stamps)
 
 
+def restart_at_exit():
+    """Start this process again, as it was started, once the worker has shut down."""
+    global _restart_at_exit
+
+    _restart_at_exit = True
+    atexit.unregister(_reload_current_worker)
+    atexit.register(_reload_current_worker)
+
+
 def _reload_current_worker():
+    if not _restart_at_exit:
+        return
     keep = [sys.__stdin__, sys.__stdout__, sys.__stderr__]
     try:
         keep.append(_hand_over_revoked())
@@ -541,17 +564,25 @@ def _reload_current_worker():
     # one, such as the statedb save, would never run past the exec.
     atexit.unregister(_reload_current_worker)
     atexit._run_exitfuncs()
+    platforms.release_stop_signals()
+    if not _restart_at_exit:
+        return
     platforms.close_open_fds(keep)
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    # sys.argv has lost `-m` and the options of the interpreter, and a relative
+    # path in the command line counts from the first working directory.
+    if platforms.START_DIR:
+        with contextlib.suppress(OSError):
+            os.chdir(platforms.START_DIR)
+    os.execv(sys.executable, [sys.executable, *(sys.orig_argv[1:] if sys.orig_argv else sys.argv)])
 
 
 def install_worker_restart_handler(worker, sig="SIGHUP"):
 
     def restart_worker_sig_handler(*args):
         """Signal handler restarting the current python program."""
-        set_in_sighandler(True)
-        safe_say(f"Restarting celery worker ({' '.join(sys.argv)})", sys.__stdout__)
-        atexit.register(_reload_current_worker)
+        with in_sighandler():
+            safe_say(f"Restarting celery worker ({' '.join(sys.argv)})", sys.__stdout__)
+        restart_at_exit()
         from celery.worker import state
 
         state.should_stop = EX_OK

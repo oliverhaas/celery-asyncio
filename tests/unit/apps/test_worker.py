@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -14,11 +15,13 @@ from kombu.transport import memory
 from celery import platforms, signals
 from celery.apps.worker import (
     REVOKED_HANDOVER,
+    SELF_RESTART,
     Worker,
     _hand_over_revoked,
     _take_over_revoked,
     during_soft_shutdown,
     install_worker_int_handler,
+    install_worker_restart_handler,
     install_worker_term_hard_handler,
     install_worker_term_handler,
     on_cold_shutdown,
@@ -26,6 +29,7 @@ from celery.apps.worker import (
 from celery.exceptions import WorkerTerminate
 from celery.platforms import EX_FAILURE, EX_OK, current_process
 from celery.utils.collections import LimitedSet
+from celery.utils.log import LoggingProxy
 from celery.worker import components, state
 from celery.worker.components import stop_pool
 
@@ -100,6 +104,12 @@ class test_Worker_on_start(WorkerCase):
         await worker.on_start()
 
         worker.app.control.apurge.assert_not_called()
+
+    def test_does_not_purge_again_after_it_restarted_itself(self, monkeypatch):
+        monkeypatch.setenv(SELF_RESTART, str(os.getpid()))
+
+        assert not self.create_worker(purge=True).purge
+        assert self.create_worker(purge=True).purge
 
 
 class test_Worker_blueprint(WorkerCase):
@@ -202,7 +212,7 @@ class test_Worker_setup_defaults(WorkerCase):
 class test_shutdown_signals(WorkerCase):
     @pytest.fixture(autouse=True)
     def _restore(self):
-        names = ("SIGTERM", "SIGINT", "SIGQUIT")
+        names = ("SIGTERM", "SIGINT", "SIGQUIT", "SIGHUP")
         saved = {name: platforms.signals[name] for name in names}
         process_name = current_process()._name
         current_process()._name = "MainProcess"
@@ -232,6 +242,15 @@ class test_shutdown_signals(WorkerCase):
         assert [(a["sig"], a["how"], a["exitcode"]) for a in announced] == [("SIGTERM", "Warm", EX_OK)]
         assert state.should_stop == EX_OK
         assert state.should_terminate is None
+
+    def test_the_tasks_can_still_print_after_sighup(self, monkeypatch, caplog):
+        monkeypatch.setattr("celery.apps.worker.restart_at_exit", Mock())
+        install_worker_restart_handler(self.create_worker())
+
+        self.raise_signal("SIGHUP")
+        LoggingProxy(logging.getLogger("tests.sighup"), logging.WARNING).write("still here")
+
+        assert "still here" in caplog.text
 
     def test_sigterm_stops_the_worker_when_stdout_is_a_closed_pipe(self, monkeypatch):
         read_fd, write_fd = os.pipe()
@@ -334,6 +353,74 @@ class test_shutdown_signals(WorkerCase):
 
 
 class test_restart:
+    @pytest.mark.parametrize(
+        "command", [["prog.py"], ["-m", "prog"], ["-O", "-m", "prog"]], ids=["script", "module", "options"]
+    )
+    def test_the_new_process_is_started_as_the_first_one(self, tmp_path, command):
+        (tmp_path / "prog.py").write_text(
+            textwrap.dedent(
+                """
+                import os
+                import sys
+
+                from celery.apps.worker import restart_at_exit
+
+                print(sys.flags.optimize, os.getcwd(), sys.argv, sys.path[0], flush=True)
+                if not os.environ.get("RESTARTED"):
+                    os.environ["RESTARTED"] = "1"
+                    os.chdir("/")
+                    restart_at_exit()
+                """
+            )
+        )
+
+        done = subprocess.run(
+            [sys.executable, *command, "--workdir", "proj"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            cwd=tmp_path,
+        )
+
+        first, again = done.stdout.splitlines()
+        assert again == first, done.stderr
+
+    @pytest.mark.parametrize("when", ["before the exit", "during the exit handlers"])
+    @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGQUIT"])
+    def test_a_signal_to_stop_takes_it_back(self, tmp_path, name, when):
+        script = tmp_path / "restart.py"
+        script.write_text(
+            textwrap.dedent(
+                f"""
+                import atexit
+                import os
+                import signal
+                from unittest.mock import Mock
+
+                from celery.apps import worker
+
+                if os.environ.get("RESTARTED"):
+                    print("exec", flush=True)
+                else:
+                    os.environ["RESTARTED"] = "1"
+                    worker.install_worker_term_handler(Mock())
+                    worker.install_worker_int_handler(Mock())
+                    worker.install_worker_term_hard_handler(Mock())
+                    if {when!r} == "during the exit handlers":
+                        atexit.register(signal.raise_signal, signal.{name})
+                    worker.restart_at_exit()
+                    if {when!r} == "before the exit":
+                        signal.raise_signal(signal.{name})
+                """
+            )
+        )
+
+        done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False)
+
+        assert "shutdown (MainProcess)" in done.stdout, done.stderr
+        assert "exec" not in done.stdout
+
     def test_runs_the_exit_handlers_registered_before_it(self, tmp_path):
         script = tmp_path / "restart.py"
         script.write_text(
@@ -378,7 +465,7 @@ class test_restart:
                 import os
 
                 from celery import Celery
-                from celery.apps.worker import Worker, _reload_current_worker
+                from celery.apps.worker import Worker, restart_at_exit
                 from celery.worker import state
 
                 if os.environ.get("RESTARTED"):
@@ -389,7 +476,7 @@ class test_restart:
                     state.revoked.update(f"id-{{n}}" for n in range(20_000))
                     state.revoked_stamps["customer"] = [7]
                     {before}
-                    _reload_current_worker()
+                    restart_at_exit()
                 """
             )
         )
