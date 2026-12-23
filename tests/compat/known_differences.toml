@@ -856,15 +856,6 @@ worker_enable_soft_shutdown_on_idle, wait before a cold shutdown [True] idle: wa
 '''
 
 [[difference]]
-cause = "celery result does not wait and does not fail"
-kind = "bug"
-reason = "It prints an empty line for a task that is not done, and the text of the error with exit code 0 for one that failed."
-behaviour = '''
-celery result [failed]: raises ValueError -> [0, 'why']
-celery result [not_done]: waits -> [0, '']
-'''
-
-[[difference]]
 cause = "A failed chord raises the error of its task instead of ChordError"
 kind = "undecided"
 reason = "Decision 4 of the compatibility report. Our unit tests want it like this, but no page of the docs says so."
