@@ -349,6 +349,33 @@ class test_LoopWorker:
         assert listeners[0].cancelled()
         assert not caplog.records
 
+    def test_a_task_that_exits_at_the_stop_does_not_cut_off_the_others(self):
+        started, cleaned_up = threading.Event(), threading.Event()
+
+        async def exits():
+            try:
+                await asyncio.sleep(60)
+            finally:
+                raise SystemExit(1)
+
+        async def cleans_up():
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                await asyncio.sleep(0.1)
+                cleaned_up.set()
+
+        w = LoopWorker(concurrency=5, app=Mock(), index=0)
+        w.start()
+        w.submit(exits)
+        w.submit(cleans_up)
+        assert started.wait(timeout=5)
+        w.stop()
+
+        assert cleaned_up.is_set()
+        assert w._loop.is_closed()
+
     def test_stop_is_idempotent(self):
         w = LoopWorker(concurrency=5, app=Mock(), index=0)
         w.start()
@@ -1355,6 +1382,30 @@ class test_async_task_shutdown(AioPoolCase):
         assert not marks["cleaned_up"].is_set()
         assert isinstance(rec.failure, Terminated)
 
+    def test_a_job_that_catches_every_cancel_is_reported_cancelled(self, caplog):
+        started = threading.Event()
+
+        @self.app.task(name="aio.catches_every_cancel", shared=False)
+        async def catches_every_cancel():
+            started.set()
+            while True:
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    pass
+
+        pool = self.start_pool()
+        rec = Recorder()
+        self.apply(pool, "aio.catches_every_cancel", rec)
+        assert started.wait(10)
+
+        with patch("celery.concurrency.aio._CLEANUP_GRACE", 0.1):
+            pool.stop()
+        gc.collect()
+
+        assert isinstance(rec.failure, Terminated)
+        assert not [record for record in caplog.records if record.name == "asyncio"]
+
     @pytest.mark.parametrize("error", [None, OSError("rollback failed")])
     def test_a_cancelled_job_does_not_report_how_its_body_ends(self, error):
         started = threading.Event()
@@ -1448,11 +1499,15 @@ class test_flush(AioPoolCase):
 
 
 class test_async_task_exits(AioPoolCase):
-    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt, CustomBaseException])
-    def test_a_task_exiting_leaves_its_loop_worker_running(self, exc_type):
+    @pytest.mark.parametrize("in_child", [False, True])
+    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt, CustomBaseException, asyncio.CancelledError])
+    def test_a_task_exiting_leaves_its_loop_worker_running(self, exc_type, in_child):
+        async def leave():
+            raise exc_type("from the task")
+
         @self.app.task(name="aio.exiting", shared=False)
         async def exiting():
-            raise exc_type("from the task")
+            await (asyncio.gather(leave()) if in_child else leave())
 
         @self.app.task(name="aio.after_the_exit", shared=False)
         async def after_the_exit():

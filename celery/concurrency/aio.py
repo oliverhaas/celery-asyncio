@@ -19,7 +19,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
 from contextlib import suppress
@@ -101,6 +101,10 @@ class AsyncApplyResult:
             self._task = None
         self._on_done(self)
 
+    @property
+    def terminated(self) -> bool:
+        return self._terminated
+
     def start(self) -> bool:
         """Claim the job for running, unless it was discarded first.
 
@@ -178,6 +182,7 @@ class LoopWorker:
         self._active_count_lock = Lock()
         self._ready = threading.Event()
         self._tasks: dict[asyncio.Task, AsyncApplyResult | None] = {}
+        self._stopped = False
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -198,26 +203,45 @@ class LoopWorker:
         exitcode = 1
         try:
             signals.worker_process_init.send(sender=self._hostname)
-            self._loop.run_forever()
-            self._loop.run_until_complete(self._finish_reports())
+            self._run_until(self._loop, lambda: self._stopped)
+            self._complete(self._loop, self._finish_reports())
             exitcode = 0
         finally:
             # Only the owning thread can close the loop, and an unclosed one
             # leaks its self-pipe until __del__ raises from the GC.
             try:
-                self._loop.run_until_complete(self._cancel_leftovers())
-                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+                self._complete(self._loop, self._cancel_leftovers())
+                self._complete(self._loop, self._loop.shutdown_asyncgens())
+                self._close_leftovers(self._loop)
             finally:
                 self._loop.close()
                 signals.worker_process_shutdown.send(sender=self._hostname, pid=os.getpid(), exitcode=exitcode)
+
+    def _run_until(self, loop: asyncio.AbstractEventLoop, done: Callable[[], bool]) -> None:
+        """Run the loop until it is stopped and ``done()``.
+
+        asyncio passes a SystemExit or KeyboardInterrupt of any task or callback on to here, also one of a child
+        task that a job started. The task has it as its outcome, so the loop goes on for the other jobs.
+        """
+        while not done():
+            try:
+                loop.run_forever()
+            except (SystemExit, KeyboardInterrupt) as exc:
+                logger.warning("Loop worker %s keeps running after %r in a child task", self._index, exc, exc_info=exc)
+
+    def _complete(self, loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, None]) -> None:
+        """Run the loop until ``coro`` is done, as run_until_complete(), which the exit of another task would end."""
+        task = loop.create_task(coro)
+        task.add_done_callback(lambda _: loop.stop())
+        self._run_until(loop, task.done)
+        task.result()
 
     async def _finish_reports(self) -> None:
         """Wait for the jobs that are past their body: their errbacks run in threads, which stop() can overtake.
 
         There is no limit, as closing the loop under such a job would report it, and run its errbacks, again.
         """
-        reporting = [task for task, job in self._tasks.items() if job is not None and job.past_body]
-        if reporting:
+        while reporting := [task for task, job in self._tasks.items() if job is not None and job.past_body]:
             await asyncio.wait(reporting)
 
     async def _cancel_leftovers(self) -> None:
@@ -231,6 +255,27 @@ class LoopWorker:
             task.cancel()
         if leftovers:
             await asyncio.wait(leftovers, timeout=_CLEANUP_GRACE)
+
+    def _close_leftovers(self, loop: asyncio.AbstractEventLoop) -> None:
+        """End the tasks that caught every cancel, each in its own context.
+
+        The garbage collector would end them in another one, where resetting a
+        context variable fails, and that error would be reported for the job.
+        """
+        leftovers = asyncio.all_tasks(loop)
+        if leftovers:
+            logger.warning(
+                "Loop worker %s: %d asyncio task(s) did not stop when cancelled", self._index, len(leftovers)
+            )
+        for task in leftovers:
+            coro = task.get_coro()
+            if coro is None:
+                continue
+            task._log_destroy_pending = False  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+            try:
+                task.get_context().run(coro.close)
+            except BaseException as exc:
+                logger.debug("asyncio task %s raised %r as it was closed", task.get_name(), exc)
 
     def submit(self, coro_factory: Callable, *args: Any, job: AsyncApplyResult | None = None) -> None:
         """Submit a coroutine to this loop worker (thread-safe).
@@ -315,9 +360,13 @@ class LoopWorker:
         for task in left:
             task.cancel()
         if left:
-            loop.call_later(_CLEANUP_GRACE, loop.stop)
+            loop.call_later(_CLEANUP_GRACE, self._halt)
         else:
-            loop.stop()
+            self._halt()
+
+    def _halt(self) -> None:
+        self._stopped = True
+        asyncio.get_running_loop().stop()
 
     def stop(self) -> None:
         """Cancel the jobs still in their body, stop the event loop, and join the thread."""
@@ -864,10 +913,19 @@ class TaskPool(BasePool):
                     await call_in_thread(callback, result, drop_cancel=True)
                 else:
                     callback(result)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            if self._cancel_requested(uuid):
+                self._report_terminated(uuid, error_callback)
+                # Report, then let the cancellation carry on outwards: swallowing it
+                # here leaves the task looking like it completed and stalls shutdown.
+                raise
+            # The task or a library raised it, which fails the task as it fails a sync one.
+            await call_in_thread(
+                self._handle_task_exit, uuid, error_callback, exc, callback, outcomes, drop_cancel=True
+            )
+        except GeneratorExit:
+            # The loop closes under a task that caught every cancel.
             self._report_terminated(uuid, error_callback)
-            # Report, then let the cancellation carry on outwards: swallowing it
-            # here leaves the task looking like it completed and stalls shutdown.
             raise
         except _TaskExited as exited:
             await call_in_thread(
@@ -879,6 +937,15 @@ class TaskPool(BasePool):
             from celery.exceptions import ExceptionInfo
 
             await call_in_thread(self._report_failure, uuid, error_callback, ExceptionInfo(), drop_cancel=True)
+
+    def _cancel_requested(self, uuid: str) -> bool:
+        """Whether the pool cancelled the job of the calling asyncio task."""
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            return True
+        with self._jobs_lock:
+            job = self._async_jobs.get(uuid)
+        return job is not None and job.terminated
 
     def _handle_task_exit(
         self,
