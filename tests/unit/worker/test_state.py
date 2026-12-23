@@ -94,7 +94,8 @@ class test_maybe_shutdown:
 @pytest.mark.usefixtures("reset_state")
 class test_Persistent:
     @pytest.fixture
-    def p(self):
+    def p(self, monkeypatch):
+        monkeypatch.setattr(MyPersistent, "storage", MockShelve())
         return MyPersistent(state, filename="celery-state")
 
     def test_close_twice(self, p):

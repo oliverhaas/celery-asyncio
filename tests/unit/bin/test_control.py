@@ -23,12 +23,13 @@ _INSPECT_OPTIONS = ["--timeout", "0"]  # Avoid waiting for the zero workers to r
 def custom_remote_commands():
     """Keep the commands of the app under test out of the global registry.
 
-    The app registers them when it is imported, which happens once per session,
-    and they stayed in `Panel` afterwards: a later test asserting that every
-    registered command has a client method then failed on them.
+    The app registers them when it is imported, and they stayed in `Panel`
+    afterwards: a later test asserting that every registered command has a
+    client method then failed on them. The reload registers them again when
+    this module gets its turn a second time, as in a random order.
     """
     data, meta = dict(Panel.data), dict(Panel.meta)
-    importlib.import_module("tests.unit.bin.proj.app_with_custom_cmds")
+    importlib.reload(importlib.import_module("tests.unit.bin.proj.app_with_custom_cmds"))
     yield
     Panel.data.clear()
     Panel.data.update(data)

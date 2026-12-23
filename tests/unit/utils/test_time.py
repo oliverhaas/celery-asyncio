@@ -95,7 +95,7 @@ class test_iso8601:
 )
 def test_delta_resolution(delta, expected):
     dt = datetime(2010, 3, 30, 11, 50, 58, 41065)
-    assert delta_resolution(dt, delta) == expected or dt
+    assert delta_resolution(dt, delta) == (expected or dt)
 
 
 @pytest.mark.parametrize(

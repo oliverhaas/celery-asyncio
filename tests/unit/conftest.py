@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 from click.testing import CliRunner
 from kombu import Queue
+from kombu.transport.memory import Transport as MemoryTransport
 
 from celery.app.log import Logging
 from celery.backends.cache import _DUMMY_CLIENT_CACHE, CacheBackend
@@ -26,6 +27,7 @@ from celery.backends.cache import _DUMMY_CLIENT_CACHE, CacheBackend
 from celery.contrib.pytest import celery_app, celery_enable_logging, celery_parameters, depends_on_current_app
 from celery.contrib.testing.app import TestApp
 from celery.contrib.testing.mocks import TaskMessage, TaskMessage1, task_message_from_sig
+from celery.worker import state as worker_state
 
 # Tricks flake8 into silencing redefining fixtures warnings.
 __all__ = ("celery_app", "celery_enable_logging", "depends_on_current_app", "celery_parameters")
@@ -80,6 +82,14 @@ def reset_cache_backend_state(celery_app):
     backend = celery_app.__dict__.get("backend")
     if isinstance(backend, CacheBackend):
         backend._cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def reset_process_state():
+    """Drop what a test left in memory queues and worker requests, which the whole process shares."""
+    yield
+    MemoryTransport.reset_state()
+    worker_state.reset_state()
 
 
 @contextmanager

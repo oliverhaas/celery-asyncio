@@ -128,10 +128,8 @@ def test_cwd_in_path(tmp_path, monkeypatch):
 
 
 class test_gen_task_name:
-    def test_no_module(self):
-        app = Mock()
-        app.name == "__main__"
-        assert gen_task_name(app, "foo", "axsadaewe")
+    def test_a_module_that_was_not_imported(self):
+        assert gen_task_name(Mock(), "foo", "axsadaewe") == "axsadaewe.foo"
 
     def test_main_module_uses_app_main(self):
         app = Mock()

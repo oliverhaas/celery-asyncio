@@ -515,18 +515,6 @@ class test_State:
         assert r.state.tasks[r.tid2].root is r.state.tasks[r.tid]
         assert r.state.tasks[r.tid2].parent is r.state.tasks[r.tid]
 
-    def assertStateEmpty(self, state):
-        assert not state.tasks
-        assert not state.workers
-        assert not state.event_count
-        assert not state.task_count
-
-    def assertState(self, state):
-        assert state.tasks
-        assert state.workers
-        assert state.event_count
-        assert state.task_count
-
     def test_freeze_while(self):
         s = State()
         r = ev_snapshot(s)

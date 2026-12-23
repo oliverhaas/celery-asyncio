@@ -4,7 +4,6 @@ import socket
 import tempfile
 import warnings
 from contextlib import contextmanager
-from datetime import datetime
 from typing import TYPE_CHECKING
 from unittest.mock import ANY, MagicMock, Mock, patch, sentinel
 
@@ -1166,33 +1165,6 @@ class test_tasks(TasksCase):
         result = self.retry_task.AsyncResult(task_id)
         assert result.backend == self.retry_task.backend
         assert result.id == task_id
-
-    def assert_next_task_data_equal(
-        self, consumer, presult, task_name, test_eta=False, test_expires=False, properties=None, headers=None, **kwargs
-    ):
-        next_task = consumer.queues[0].get(accept=["pickle", "json"])
-        task_properties = next_task.properties
-        task_headers = next_task.headers
-        task_body = next_task.decode()
-        task_args, task_kwargs, embed = task_body
-        assert task_headers["id"] == presult.id
-        assert task_headers["task"] == task_name
-        if test_eta:
-            assert isinstance(task_headers.get("eta"), str)
-            to_datetime = datetime.fromisoformat(task_headers.get("eta"))
-            assert isinstance(to_datetime, datetime)
-        if test_expires:
-            assert isinstance(task_headers.get("expires"), str)
-            to_datetime = datetime.fromisoformat(task_headers.get("expires"))
-            assert isinstance(to_datetime, datetime)
-        properties = properties or {}
-        for arg_name, arg_value in properties.items():
-            assert task_properties.get(arg_name) == arg_value
-        headers = headers or {}
-        for arg_name, arg_value in headers.items():
-            assert task_headers.get(arg_name) == arg_value
-        for arg_name, arg_value in kwargs.items():
-            assert task_kwargs.get(arg_name) == arg_value
 
     def test_incomplete_task_cls(self):
 

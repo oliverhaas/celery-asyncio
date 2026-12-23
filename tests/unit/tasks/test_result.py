@@ -435,12 +435,11 @@ class test_AsyncResult:
         assert await self.app.AsyncResult(uuid()).aexists() is False
 
     def test_del(self):
-        with patch("celery.result.AsyncResult.backend") as backend:
-            result = self.app.AsyncResult(self.task1["id"])
-            result.backend = backend
-            result_clone = copy.copy(result)
-            del result
-            backend.remove_pending_result.assert_called_once_with(result_clone)
+        backend = Mock(name="backend")
+        result = self.app.AsyncResult(self.task1["id"], backend=backend)
+        result_clone = copy.copy(result)
+        del result
+        backend.remove_pending_result.assert_called_once_with(result_clone)
 
         result = self.app.AsyncResult(self.task1["id"])
         result.backend = None
@@ -502,12 +501,11 @@ class test_AsyncResult:
         assert result.get("date_done") == date
 
     def test_forget_remove_pending_result(self):
-        with patch("celery.result.AsyncResult.backend") as backend:
-            result = self.app.AsyncResult(self.task1["id"])
-            result.backend = backend
-            result_clone = copy.copy(result)
-            result.forget()
-            backend.remove_pending_result.assert_called_once_with(result_clone)
+        backend = Mock(name="backend")
+        result = self.app.AsyncResult(self.task1["id"], backend=backend)
+        result_clone = copy.copy(result)
+        result.forget()
+        backend.remove_pending_result.assert_called_once_with(result_clone)
 
         result = self.app.AsyncResult(self.task1["id"])
         result.backend = None
