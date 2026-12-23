@@ -223,6 +223,12 @@ def add_to_all_to_chord(self, nums, val):
 
 
 @shared_task(bind=True)
+def add_signature_to_chord(self, sig):
+    self.add_to_chord(self.app.signature(sig))
+    return 0
+
+
+@shared_task(bind=True)
 def add_chord_to_chord(self, nums, val):
     subtasks = [add.s(num, val) for num in nums]
     self.add_to_chord(group(subtasks) | tsum.s())

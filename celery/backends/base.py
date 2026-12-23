@@ -1431,15 +1431,20 @@ class Backend:
             return [self._unpack_chord_result(part) for part in parts]
         part_of = {str(part[1]): part for part in parts}
 
-        def unpack(results):
-            return [
-                unpack(result.results)
-                if isinstance(result, ResultSet)
-                else self._unpack_chord_result(part_of[str(result.id)])
-                for result in results
-            ]
+        in_header = set()
 
-        return unpack(header_result.results)
+        def unpack(result):
+            if not isinstance(result, ResultSet):
+                in_header.add(str(result.id))
+                return self._unpack_chord_result(part_of[str(result.id)])
+            if result.parent is not None:
+                # The task before an empty group at the end of a chain returns to the chord in its place.
+                in_header.add(str(result.parent.id))
+            return [unpack(child) for child in result.results]
+
+        results = [unpack(result) for result in header_result.results]
+        # The other parts were added with Task.add_to_chord().
+        return results + [self._unpack_chord_result(part) for part in parts if str(part[1]) not in in_header]
 
     def _unpack_chord_result(
         self, decoded, EXCEPTION_STATES=states.EXCEPTION_STATES, PROPAGATE_STATES=states.PROPAGATE_STATES

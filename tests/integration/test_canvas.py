@@ -24,6 +24,7 @@ from .tasks import (
     add,
     add_chord_to_chord,
     add_replaced,
+    add_signature_to_chord,
     add_to_all,
     add_to_all_to_chord,
     build_chain_inside_task,
@@ -3197,6 +3198,20 @@ class test_chord:
             raise pytest.skip(e.args[0])
 
         assert workflow().apply_async().get(timeout=10) == expected
+
+    @pytest.mark.parametrize(
+        ("header_task", "result"),
+        [(lambda: identity.si(4), 4), (lambda: chain(identity.si([4]), both()), [[4], 4])],
+        ids=["task", "chain-with-group"],
+    )
+    def test_every_result_of_an_added_canvas_reaches_the_body(self, manager, header_task, result):
+        if not manager.app.conf.result_backend.startswith(("redis", "valkey")):
+            raise pytest.skip("Requires valkey/redis result backend.")
+        added = chain(numbers(1, 2), both())
+
+        results = chord([add_signature_to_chord.s(added), header_task()], identity.s())().get(timeout=10)
+
+        assert sorted(results, key=str) == sorted([0, [1, 2], 3, result], key=str)
 
     def test_a_failed_chord_in_a_generator_header_fails_the_outer_chord(self, manager):
         try:

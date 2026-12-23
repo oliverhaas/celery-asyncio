@@ -1,3 +1,4 @@
+import threading
 from contextlib import contextmanager
 from unittest.mock import Mock, PropertyMock, patch, sentinel
 
@@ -553,6 +554,47 @@ class test_add_to_chord:
         first, second = c.apply(propagate=False).get()
         assert first == 0
         assert isinstance(second, KeyError)
+
+    @pytest.mark.parametrize(
+        ("make_added", "parts"),
+        [
+            (lambda add: canvas.chain(add.s(1, 1), add.s(3)), [5]),
+            (lambda add: canvas.group(add.s(1, 1), add.s(2, 2)), [2, 4]),
+            (lambda add: canvas.chain(add.s(1, 1), canvas.group(add.s(1), add.s(2))), [3, 4]),
+            (lambda add: canvas.chord([add.s(1, 1)], canvas.group(add.s([1]), add.s([2]))), [[2, 1], [2, 2]]),
+        ],
+        ids=["chain", "group", "chain_with_group", "chord"],
+    )
+    @pytest.mark.parametrize("eager", [False, True])
+    def test_a_canvas_added_to_a_chord_adds_every_result_it_ends_with(self, make_added, parts, eager):
+        adds, added = self.adds, make_added(self.add)
+        if eager:
+
+            @self.app.task(shared=False, bind=True)
+            def add_canvas(self):
+                self.add_to_chord(added)
+                return "header"
+
+            assert canvas.chord([add_canvas.s()], self.identity.s()).apply().get() == ["header", *parts]
+            return
+        self.app.backend.add_to_chord = Mock(name="add_to_chord")
+        adds.request.update(id=uuid(), group="gid", chord=self.identity.s())
+
+        adds.run(added, lazy=True)
+
+        results = [call.args for call in self.app.backend.add_to_chord.call_args_list]
+        assert [group_id for group_id, _ in results] == ["gid"] * len(parts)
+        assert len({result.id for _, result in results}) == len(parts)
+
+    async def test_aadd_to_chord_does_not_block_the_loop(self):
+        threads = []
+        self.app.backend.add_to_chord = Mock(side_effect=lambda *args: threads.append(threading.get_ident()))
+        self.adds.request.update(id=uuid(), group="gid", chord=self.identity.s())
+
+        await self.adds.aadd_to_chord(self.add.s(1, 1), lazy=True)
+
+        assert threads
+        assert threading.get_ident() not in threads
 
     @patch("celery.Celery.backend", new=PropertyMock(name="backend"))
     def test_add_to_chord(self):

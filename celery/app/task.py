@@ -29,7 +29,7 @@ from celery.exceptions import (
     Retry,
 )
 from celery.local import class_property
-from celery.result import EagerResult, allow_join_result, denied_join_result
+from celery.result import EagerResult, ResultSet, allow_join_result, denied_join_result
 from celery.utils import abstract, deprecated
 from celery.utils.eventloop import current_loop, default_loop_runner
 from celery.utils.functional import mattrgetter, maybe_list
@@ -169,6 +169,15 @@ def _end_with_one_task(sig, accumulate):
     elif isinstance(sig, _chord) and sig.body is not None:
         sig.body = _end_with_one_task(sig.body, accumulate)
     return sig
+
+
+def _chord_parts(result):
+    """Yield the results that a chord waits for: a group has one for each of its tasks."""
+    if isinstance(result, ResultSet):
+        for child in result.results:
+            yield from _chord_parts(child)
+    else:
+        yield result
 
 
 def _reprtask(task, fmt=None, flags=None):
@@ -1727,10 +1736,10 @@ class Task:
         if added is not None:
             # The added task is a member of the eager chord too.
             result = sig.apply(_eager_chord_added=added)
-            added.append(result)
+            added.extend(_chord_parts(result))
             return result
-        result = self._prepare_add_to_chord(sig)
-        self.backend.add_to_chord(self.request.group, result)
+        for part in self._prepare_add_to_chord(sig):
+            self.backend.add_to_chord(self.request.group, part)
         return sig if lazy else _publish_from_any_context(sig)
 
     async def aadd_to_chord(self, sig, lazy=False):
@@ -1741,10 +1750,11 @@ class Task:
         added = self._eager_chord_added(lazy)
         if added is not None:
             result = await sig.aapply(_eager_chord_added=added)
-            added.append(result)
+            added.extend(_chord_parts(result))
             return result
-        result = self._prepare_add_to_chord(sig)
-        await sync_to_async(self.backend.add_to_chord, thread_sensitive=False)(self.request.group, result)
+        for part in self._prepare_add_to_chord(sig):
+            # The backends only have a sync client for this.
+            await sync_to_async(self.backend.add_to_chord, thread_sensitive=False)(self.request.group, part)
         return sig if lazy else await sig.aapply_async()
 
     def _eager_chord_added(self, lazy):
@@ -1756,16 +1766,17 @@ class Task:
         return added
 
     def _prepare_add_to_chord(self, sig):
-        """Stamp `sig` with the current chord and freeze it."""
+        """Freeze `sig` as a member of the current chord and return the results the chord then waits for."""
         if not self.request.chord:
             raise ValueError("Current task is not member of any chord")
-        sig.set(
+        # As a header task is frozen: the last task of a canvas returns to the chord, not the first.
+        result = sig.freeze(
             group_id=self.request.group,
-            group_index=self.request.group_index,
             chord=self.request.chord,
             root_id=self.request.root_id,
+            group_index=self.request.group_index,
         )
-        return sig.freeze()
+        return list(_chord_parts(result))
 
     def update_state(self, task_id=None, state=None, meta=None, **kwargs):
         """Update task state.

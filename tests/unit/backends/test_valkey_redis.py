@@ -2406,6 +2406,22 @@ class test_RedisBackend_aon_chord_part_return:
         publish = callback_sig.adelay if is_async else callback_sig.delay
         publish.assert_called_once_with([[0, 1], 2])
 
+    async def test_tasks_added_to_a_header_with_groups_come_after_them(self):
+        self.app._backend_cache = self.b
+        gid = uuid()
+        callback_sig = Mock(name="callback", adelay=AsyncMock())
+        nested = self.app.GroupResult(uuid(), [self.app.AsyncResult("tid0"), self.app.AsyncResult("tid0")])
+        empty = self.app.GroupResult(uuid(), [], parent=self.app.AsyncResult("tid1"))
+        self.b.apply_chord((gid, [nested, empty]), callback_sig)
+        self.b.set_chord_size(gid, 3)
+
+        with patch("celery.backends.valkey_redis.maybe_signature", return_value=callback_sig):
+            for index in (2, 1, 0):
+                request = self._make_request(f"tid{index}", gid, index, callback_sig)
+                await self.b.aon_chord_part_return(request, states.SUCCESS, index)
+
+        callback_sig.adelay.assert_called_once_with([[0, 0], [], 2])
+
     @contextmanager
     def _chord(self, gid, size):
         callback_sig = Mock(name="callback")
