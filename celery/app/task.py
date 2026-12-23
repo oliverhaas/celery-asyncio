@@ -13,7 +13,7 @@ from kombu.utils.uuid import uuid
 
 from celery import current_app, states
 from celery._state import _task_stack
-from celery.canvas import _chain, group, signature
+from celery.canvas import _chain, _chord, group, signature
 from celery.exceptions import (
     ExceptionInfo,
     ExceptionWithTraceback,
@@ -92,6 +92,22 @@ def _publish_from_any_context(sig):
     if current_loop() is None:
         return sig.apply_async()
     return default_loop_runner().run_from_any_thread(sig.aapply_async())
+
+
+def _end_with_one_task(sig, accumulate):
+    """Return `sig` with a group at its end linked to `accumulate`.
+
+    A replacement takes the id of the task it replaces and returns one part to
+    its chord. A group does neither: no result is stored under its id, and each
+    of its tasks returns a part.
+    """
+    if isinstance(sig, group):
+        return sig | accumulate
+    if isinstance(sig, _chain) and sig.tasks:
+        sig.tasks = [*sig.tasks[:-1], _end_with_one_task(sig.tasks[-1], accumulate)]
+    elif isinstance(sig, _chord) and sig.body is not None:
+        sig.body = _end_with_one_task(sig.body, accumulate)
+    return sig
 
 
 def _reprtask(task, fmt=None, flags=None):
@@ -1496,13 +1512,7 @@ class Task:
             raise ImproperlyConfigured("Cannot replace with an empty chain")
 
         # Ensure callbacks or errbacks from the replaced signature are retained
-        if isinstance(sig, group):
-            # Groups get uplifted to a chord so that we can link onto the body
-            sig |= self.app.tasks["celery.accumulate"].s(index=0)
-        if isinstance(sig, _chain) and isinstance(sig.tasks[-1], group):
-            # The chain's last task takes this task's id, which a group never stores a result under
-            sig.tasks = list(sig.tasks)
-            sig.tasks[-1] |= self.app.tasks["celery.accumulate"].s(index=0)
+        sig = _end_with_one_task(sig, self.app.tasks["celery.accumulate"].s(index=0))
         for callback in maybe_list(self.request.callbacks) or []:
             sig.link(callback)
         for errback in maybe_list(self.request.errbacks) or []:
@@ -1516,8 +1526,9 @@ class Task:
             final_task_links.extend(maybe_list(sig.options.pop("link")))
         # We need to freeze the replacement signature with the current task's
         # ID to ensure that we don't disassociate it from the existing task IDs
-        # which would break previously constructed results objects.
-        sig.freeze(self.request.id)
+        # which would break previously constructed results objects. The chord
+        # goes to the task that returns the result, as in a chord header.
+        sig.freeze(self.request.id, group_id=self.request.group, chord=chord, group_index=self.request.group_index)
         # Ensure the important options from the original signature are retained
         replaced_task_nesting = self.request.get("replaced_task_nesting", 0) + 1
         sig.set(

@@ -135,6 +135,11 @@ def add_replaced(self, x, y):
 
 
 @shared_task(bind=True)
+def replace_with(self, sig):
+    return self.replace(self.app.signature(sig))
+
+
+@shared_task(bind=True)
 def replace_with_chain(self, *args, link_msg=None):
     c = chain(identity.s(*args), identity.s())
     link_sig = redis_echo.s()

@@ -41,6 +41,7 @@ from .tasks import (
     redis_count,
     redis_echo,
     redis_echo_group_id,
+    replace_with,
     replace_with_chain,
     replace_with_chain_which_raises,
     replace_with_empty_chain,
@@ -3058,6 +3059,52 @@ class test_chord:
         # Check if the message appears in the logs (it shouldn't)
         error_found = check_for_logs(caplog=caplog, message="ValueError: task_id must not be empty")
         assert not error_found, "The 'task_id must not be empty' error was found in the logs"
+
+    @pytest.mark.parametrize(
+        "header_task",
+        [
+            lambda: chord([chord([fail.si()], add.si(1, 1))], group(add.si(2, 2), add.si(3, 3))),
+            lambda: chain(fail.si(), group(add.si(1, 1), add.si(2, 2))),
+            lambda: chain(fail.si(), group(chain(add.si(1, 1), add.si(2, 2)), add.si(3, 3))),
+            lambda: chain(fail.si(), chord([add.si(1, 1)], group(add.si(2, 2), add.si(3, 3)))),
+        ],
+        ids=[
+            "chord-chord-group",
+            "chain-group",
+            "chain-group-chain",
+            "chain-chord-group",
+        ],
+    )
+    def test_a_failure_in_a_nested_canvas_fails_the_outer_chord(self, manager, header_task):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        result = chord([identity.si(1), header_task()], identity.s()).apply_async()
+
+        result.get(timeout=10, propagate=False)
+        assert result.failed()
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            (lambda: chain(identity.s(), identity.s()), [2]),
+            (lambda: chain(identity.s(), group(identity.s(), identity.s())), [[2], [2]]),
+            (lambda: group(identity.s(), identity.s()), [[2], [2]]),
+            (lambda: chord([identity.s()], group(identity.s(), identity.s())), [[[2]], [[2]]]),
+        ],
+        ids=["chain", "chain-group", "group", "chord-group"],
+    )
+    def test_a_header_task_replaced_with_a_chord_returns_to_the_chord(self, manager, body, expected):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        workflow = chord([identity.si(1), replace_with.s(chord([identity.si(2)], body()))], identity.s())
+
+        assert workflow.apply_async().get(timeout=10) == [1, expected]
 
 
 class test_signature_serialization:
