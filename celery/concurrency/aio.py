@@ -201,6 +201,7 @@ class LoopWorker:
             # Only the owning thread can close the loop, and an unclosed one
             # leaks its self-pipe until __del__ raises from the GC.
             try:
+                self._loop.run_until_complete(self._cancel_leftovers())
                 self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             finally:
                 self._loop.close()
@@ -214,6 +215,18 @@ class LoopWorker:
         reporting = [task for task, job in self._tasks.items() if job is not None and job.past_body]
         if reporting:
             await asyncio.wait(reporting)
+
+    async def _cancel_leftovers(self) -> None:
+        """Cancel what still runs on the loop, such as the listener of a result backend, as asyncio.run() does.
+
+        A generator cannot be closed while a task is inside it. The wait is
+        short, as a task can ignore its cancel.
+        """
+        leftovers = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in leftovers:
+            task.cancel()
+        if leftovers:
+            await asyncio.wait(leftovers, timeout=_CLEANUP_GRACE)
 
     def submit(self, coro_factory: Callable, *args: Any, job: AsyncApplyResult | None = None) -> None:
         """Submit a coroutine to this loop worker (thread-safe).

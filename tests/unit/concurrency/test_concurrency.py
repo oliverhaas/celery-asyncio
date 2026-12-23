@@ -317,6 +317,32 @@ class test_LoopWorker:
         w.stop()
         assert w._loop.is_closed()
 
+    def test_stop_ends_what_a_task_left_running_before_the_generators_close(self, caplog):
+        started = threading.Event()
+
+        async def items():
+            started.set()
+            await asyncio.sleep(60)
+            yield
+
+        async def listen():
+            async for _ in items():
+                pass
+
+        listeners = []
+
+        async def leave_a_listener():
+            listeners.append(asyncio.create_task(listen()))
+
+        w = LoopWorker(concurrency=5, app=Mock(), index=0)
+        w.start()
+        w.submit(leave_a_listener)
+        assert started.wait(timeout=5)
+        w.stop()
+
+        assert listeners[0].cancelled()
+        assert not caplog.records
+
     def test_stop_is_idempotent(self):
         w = LoopWorker(concurrency=5, app=Mock(), index=0)
         w.start()
