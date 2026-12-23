@@ -85,8 +85,8 @@ def purge(ctx, force, queues, exclude_queues, **kwargs):
         except Exception as exc:
             handle_remote_command_error("purge", exc)
 
-        for queue, exc in failed:
-            ctx.obj.error(f"Cannot purge {queue}: {exc}", fg="red")
+        for queue, reason in failed:
+            ctx.obj.error(f"Cannot purge {queue}: {reason}", fg="red")
 
         if messages:
             messages_headline = text.pluralize(messages, "message")

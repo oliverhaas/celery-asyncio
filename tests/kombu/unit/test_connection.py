@@ -574,4 +574,4 @@ class test_connect_timeout:
         pytest.importorskip("psycopg")
         connection = Connection("postgresql://h/d?connect_timeout=9", connect_timeout=3)
         transport = PostgresTransport(connection._url, **connection._options_with_timeout())
-        assert transport._connection_kwargs["connect_timeout"] == 9
+        assert transport.connect_timeout == 9
