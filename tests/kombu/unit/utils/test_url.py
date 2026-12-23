@@ -31,6 +31,7 @@ def test_as_url(urltuple, expected):
         "redis://user:pass@host:6379/0?ssl_cert_reqs=CERT_REQUIRED&ssl_ca_certs=/var/ssl/myca.pem",
         "amqp://user:pass@host:5672/vhost",
         "redis://host:6379/0?ssl_cert_reqs=none",
+        "postgresql://user:pass@db1,db2:5432/app",
     ],
 )
 def test_as_url_round_trips_url_to_parts(url):
@@ -52,6 +53,7 @@ def test_sanitize_url_keeps_the_query_string():
         ("http://u:p@e.com//foo", "http://u:**@e.com//foo"),
         ("redis://:p1@a:1/0;redis://u:p;2@b:2/0", "redis://:**@a:1/0;redis://u:**@b:2/0"),
         ("postgresql://u:p@a:1,b:2/db?sslpassword=p", "postgresql://u:**@a:1,b:2/db?sslpassword=**"),
+        ("postgresql://u:p@[::1]:1,[fe80::1]:2,c/db", "postgresql://u:**@[::1]:1,[fe80::1]:2,c/db"),
         ("postgresql://a/db?user=u&password=p&sslmode=require", "postgresql://a/db?user=u&password=**&sslmode=require"),
         ("redis://a/0?ssl_password=p", "redis://a/0?ssl_password=**"),
         ("redis://:p/w@a:1/0", "<unparsable url>"),

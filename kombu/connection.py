@@ -26,7 +26,7 @@ from .log import get_logger
 from .transport.base import Transport as BaseTransport  # noqa: TC001
 from .utils.awaiting import must_await
 from .utils.eventloop import default_loop_runner
-from .utils.url import maybe_sanitize_url, split_urls, url_to_parts, urlparts
+from .utils.url import maybe_sanitize_url, only_first_server, split_urls, url_to_parts, urlparts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator, Sequence
@@ -71,8 +71,11 @@ def _get_transport_class(scheme: str) -> type[BaseTransport]:
     """
     if scheme not in TRANSPORT_REGISTRY:
         if scheme not in _TRANSPORT_MODULES:
+            # As in SQLAlchemy URLs, such as postgresql+psycopg2://.
+            name = scheme.partition("+")[0]
+            hint = f"Use {name}:// instead. " if name in _TRANSPORT_MODULES else ""
             raise ValueError(
-                f"Unsupported transport scheme: {scheme}. "
+                f"Unsupported transport scheme: {scheme}. {hint}"
                 f"Supported schemes: {', '.join(sorted({*_TRANSPORT_MODULES, *TRANSPORT_REGISTRY}))}",
             )
         module = import_module(f"kombu.transport.{_TRANSPORT_MODULES[scheme]}")
@@ -106,6 +109,11 @@ def _get_failover_strategy(strategy: str | _FailoverStrategy) -> _FailoverStrate
             f"Unknown failover strategy {strategy!r}: use a function or one of {', '.join(failover_strategies)}."
         )
     return failover_strategies[strategy]
+
+
+def _scheme_of(url: str) -> str:
+    # Only the scheme: the rest can be more than urlparse() knows, as a list of servers is.
+    return urlparse(url.partition("//")[0]).scheme
 
 
 class Connection:
@@ -172,15 +180,15 @@ class Connection:
         self._closed = False
 
         # Fails here rather than on the first use if no transport takes the scheme.
-        transports = {_get_transport_class(urlparse(url).scheme) for url in urls}
+        transports = {_get_transport_class(_scheme_of(url)) for url in urls}
         if len(transports) > 1:
             # The options and the error classes are those of one transport.
-            schemes = ", ".join(dict.fromkeys(urlparse(url).scheme for url in urls))
+            schemes = ", ".join(dict.fromkeys(_scheme_of(url) for url in urls))
             raise ValueError(f"The broker URLs of one connection need the same transport, got {schemes}.")
 
     @property
     def _scheme(self) -> str:
-        return urlparse(self._url).scheme
+        return _scheme_of(self._url)
 
     @property
     def transport(self) -> BaseTransport | None:
@@ -603,7 +611,7 @@ class Connection:
 
     @property
     def _parts(self) -> urlparts:
-        return url_to_parts(self._url)
+        return url_to_parts(only_first_server(self._url))
 
     @property
     def hostname(self) -> str:

@@ -18,7 +18,11 @@ _NEXT_URL = re.compile(r";\s*(?=[A-Za-z][A-Za-z0-9+.-]*://)")
 
 #: Several servers in one URL, as in ``cache+memcached://h1:11211;h2:11211/``
 #: and ``postgresql://h1:5432,h2:5433/db``.
-_SERVERS = re.compile(r"[^:;,@]+(?::\d+)?(?:[;,][^:;,@]+(?::\d+)?)*")
+_SERVER = r"(?:\[[\w:.%]+\]|[^:;,@]+)(?::\d+)?"
+_SERVERS = re.compile(f"{_SERVER}(?:[;,]{_SERVER})*")
+
+#: What ends the part of a URL with the user and the servers.
+_AUTHORITY_END = re.compile("[/?#]")
 
 #: The password of a server without a scheme, as in ``sentinel://h1:1/0;:pw@h2:2/0``.
 _SERVER_PASSWORD = re.compile(r"((?:^|;)[^:;/@]*:)(?!//).*@")
@@ -55,6 +59,14 @@ def parsed_port(url: ParseResult) -> int | None:
         return url.port
     except ValueError:
         raise ValueError("The port of the URL is not valid. In a password, quote `/`, `#` and `?`.") from None
+
+
+def only_first_server(url: str) -> str:
+    """Drop the other servers of a URL such as ``postgresql://h1:5432,h2:5433/db``."""
+    scheme, separator, rest = url.partition("://")
+    authority = _AUTHORITY_END.split(rest, maxsplit=1)[0]
+    userinfo, at, servers = authority.rpartition("@")
+    return "".join([scheme, separator, userinfo, at, servers.partition(",")[0], rest[len(authority) :]])
 
 
 def url_to_parts(url: str) -> urlparts:
@@ -102,7 +114,7 @@ def as_url(
                 parts.extend([":", safequote(password)])
         parts.append("@")
     if host:
-        parts.append(f"[{quote(host, safe=':')}]" if ":" in host else safequote(host))
+        parts.append(f"[{quote(host, safe=':')}]" if ":" in host else quote(host, safe=","))
     if port:
         parts.extend([":", port])
     parts.extend(["/", path])
@@ -131,7 +143,7 @@ def _mask_query(url: str, mask: str) -> str:
 def _sanitize_servers(url: str, mask: str) -> str:
     """Mask a URL that lists several servers, which is one bad port to ``urlparse``."""
     scheme, _, rest = url.partition("://")
-    authority = re.split("[/?#]", rest, maxsplit=1)[0]
+    authority = _AUTHORITY_END.split(rest, maxsplit=1)[0]
     # Up to the last `@`, as for one host: `;` and `@` can be in a password.
     userinfo, at, servers = authority.rpartition("@")
     if not _SERVERS.fullmatch(servers):

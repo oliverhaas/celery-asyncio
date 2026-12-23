@@ -49,6 +49,12 @@ asyncio.run(main())
         with pytest.raises(ValueError, match="Unsupported transport scheme"):
             Connection("ftp://localhost")
 
+    def test_an_unsupported_driver_names_the_scheme_to_use(self):
+        with pytest.raises(ValueError, match="Use redis:// instead") as error:
+            Connection("redis+other://user:secret@localhost")
+
+        assert "secret" not in str(error.value)
+
     def test_init_default_url(self):
         conn = Connection()
         assert conn._url == "redis://localhost:6379"
@@ -306,6 +312,15 @@ asyncio.run(main())
         assert "transport" in info
         assert info["transport"] == "memory"
         assert "is_connected" in info
+
+    @pytest.mark.parametrize(
+        ("servers", "hostname", "port"),
+        [("db1:5433,db2:5432", "db1", 5433), ("[::1]:5433,[::2]:5432", "::1", 5433), ("db1", "db1", 6379)],
+    )
+    def test_info_names_the_first_server(self, servers, hostname, port):
+        info = Connection(f"redis://user:secret@{servers}/0").info()
+
+        assert (info["hostname"], info["port"]) == (hostname, port)
 
     async def test_info_connected(self):
         async with Connection("memory://") as conn:
