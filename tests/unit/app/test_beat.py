@@ -373,6 +373,14 @@ class test_Scheduler:
         connection_for_write.assert_not_called()
         assert scheduler.sent
 
+    def test_a_subclass_can_pass_the_producer_attribute_of_celery(self):
+        scheduler = mScheduler(app=self.app)
+        entry = scheduler.add(name="entry", task="t", schedule=always_due)
+
+        scheduler.apply_entry(entry, producer=scheduler.producer)
+
+        assert len(scheduler.sent) == 1
+
     def test_install_default_entries(self):
         self.app.conf.result_expires = None
         self.app.conf.beat_schedule = {}
@@ -542,6 +550,60 @@ class test_Scheduler:
         now_utc += timedelta(seconds=1)
         assert scheduler.tick() > 0
         assert len(scheduler.sent) == 1
+
+    @pytest.mark.parametrize("every", [schedule(10), crontab()], ids=["interval", "crontab"])
+    def test_tick_after_the_clock_was_set_back(self, monkeypatch, every):
+        now = 1_800_000_030.0
+        every.nowfun = lambda: datetime.fromtimestamp(now, UTC)
+        monkeypatch.setattr(beat.time, "time", lambda: now)
+        scheduler = mScheduler(app=self.app)
+        entry = scheduler.add(name="entry", task="t", schedule=every)
+        scheduler.tick()
+
+        now -= 86400
+        assert 0 < scheduler.tick() <= 30
+        assert scheduler.sent == []
+        assert entry.last_run_at == every.now()
+
+    def test_tick_after_a_small_step_of_the_clock_does_not_run_a_crontab_twice(self, monkeypatch):
+        now = 1_800_000_000.1
+        every = crontab(nowfun=lambda: datetime.fromtimestamp(now, UTC))
+        monkeypatch.setattr(beat.time, "time", lambda: now)
+        scheduler = mScheduler(app=self.app)
+        scheduler.add(name="entry", task="t", schedule=every)
+
+        now -= 0.5
+        scheduler.tick()
+        now += 0.5
+        scheduler.tick()
+
+        assert scheduler.sent == []
+
+    def test_tick_keeps_a_last_run_that_was_set_ahead_on_purpose(self):
+        scheduler = mScheduler(app=self.app)
+        ahead = self.app.now() + timedelta(hours=1)
+        entry = scheduler.add(name="entry", task="t", schedule=schedule(10), last_run_at=ahead)
+
+        scheduler.tick()
+        scheduler.tick()
+
+        assert entry.last_run_at == ahead
+        assert scheduler.sent == []
+
+    @pytest.mark.parametrize("how", ["merge_inplace", "assignment"])
+    def test_tick_notices_a_schedule_that_changed_in_place_after_a_run(self, how):
+        scheduler = mScheduler(app=self.app)
+        yesterday = self.app.now() - timedelta(days=1)
+        scheduler.add(name="entry", task="t", schedule=schedule(3600), last_run_at=yesterday)
+        assert scheduler.tick() == 0
+        assert scheduler.tick() > 10
+
+        if how == "merge_inplace":
+            scheduler.merge_inplace({"entry": {"task": "t", "schedule": 10}})
+        else:
+            scheduler.schedule["entry"].schedule = schedule(10, app=self.app)
+
+        assert 0 < scheduler.tick() <= 10
 
     def test_ticks_schedule_change(self):
         # initialise schedule and check heap is not initialized

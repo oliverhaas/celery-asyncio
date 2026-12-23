@@ -663,6 +663,22 @@ class test_crontab_parser:
         with pytest.raises(ParseException):
             crontab_parser(60).parse("-20")
 
+    @pytest.mark.parametrize("spec", ["10-20-30", "1-5 / 2", "10-20/2/3", "*/2-5", "mon-fri-sun", "mon tue"])
+    def test_parse_errors_on_text_after_the_expression(self, spec):
+        with pytest.raises(ValueError):
+            crontab_parser(60).parse(spec)
+
+    def test_parse_ignores_spaces_around_a_group(self):
+        assert crontab_parser(60).parse("1-3 , */30 ") == {0, 1, 2, 3, 30}
+
+    @pytest.mark.parametrize("name", ["mon", "Monday", "mon.", "mondayish"])
+    def test_parse_name_by_its_first_three_letters(self, name):
+        assert crontab_parser(7).parse(name) == {1}
+        assert crontab_parser(7).parse(f"sun-{name}") == {0, 1}
+
+    def test_none_is_every_minute(self):
+        assert self.crontab(minute=None) == self.crontab(minute="*")
+
     def test_parse_errors_on_lt_min(self):
         crontab_parser(min_=1).parse("1")
         with pytest.raises(ValueError):

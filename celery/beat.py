@@ -16,6 +16,7 @@ import traceback
 from calendar import timegm
 from collections import namedtuple
 from functools import total_ordering
+from operator import attrgetter
 from pickle import UnpicklingError
 from threading import Event, Thread
 
@@ -51,6 +52,10 @@ debug, info, error, warning = (logger.debug, logger.info, logger.error, logger.w
 
 DEFAULT_MAX_INTERVAL = 300  # 5 minutes
 
+# Seconds. After a smaller step back the schedule just waits for the clock, or a
+# crontab would run twice in the same minute.
+CLOCK_SET_BACK = 60
+
 
 class SchedulingError(Exception):
     """An error occurred while scheduling a task."""
@@ -82,6 +87,9 @@ class BeatLazyFunc:
 
     def delay(self):
         return self._func(*self._func_params["args"], **self._func_params["kwargs"])
+
+
+_editable_fields = attrgetter("task", "args", "kwargs", "options", "schedule")
 
 
 @total_ordering
@@ -209,10 +217,8 @@ class ScheduleEntry:
         return NotImplemented
 
     def editable_fields_equal(self, other):
-        for attr in ("task", "args", "kwargs", "options", "schedule"):
-            if getattr(self, attr) != getattr(other, attr):
-                return False
-        return True
+        # A tuple does not compare fields that both entries share, as they do after a run.
+        return _editable_fields(self) == _editable_fields(other)
 
     def __eq__(self, other):
         """Test schedule entries equality.
@@ -262,8 +268,13 @@ class Scheduler:
     #: How many tasks can be called before a sync is forced.
     sync_every_tasks = None
 
+    #: Subclasses written for Celery pass this to :meth:`apply_entry`. With :const:`None` the
+    #: publish finds its own connection.
+    producer = None
+
     _last_sync = None
     _tasks_since_sync = 0
+    _last_tick = 0.0
 
     logger = logger  # compat
 
@@ -336,6 +347,16 @@ class Scheduler:
 
         return mktime(as_now.utctimetuple()) + as_now.microsecond / 1e6 + (adjust(next_time_to_run) or 0)
 
+    def _forget_future_runs(self):
+        """Let entries count from now on that ran before the clock was set back."""
+        for entry in self.schedule.values():
+            if entry.last_run_at is None:
+                continue
+            now = entry.default_now()
+            ahead = maybe_make_aware(entry.last_run_at).timestamp() - maybe_make_aware(now).timestamp()
+            if ahead > CLOCK_SET_BACK:
+                entry.last_run_at = now
+
     def populate_heap(self, event_t=event_t, heapify=heapq.heapify):
         """Populate the heap with the data contained in the schedule."""
         priority = 5
@@ -363,6 +384,13 @@ class Scheduler:
             # The heap holds absolute timestamps and the entry keeps its own clock,
             # which `is_due()` can move. Re-read it, don't reuse `now`.
             return min(event[0] - self._when(event[2], 0), max_interval)
+
+        clock = time.time()
+        if clock < self._last_tick - CLOCK_SET_BACK:
+            # The heap and the entries hold times of the clock before it was set back.
+            self._forget_future_runs()
+            self._heap = None
+        self._last_tick = clock
 
         if self._heap is None or not self.schedules_equal(self.old_schedulers, self.schedule):
             self.old_schedulers = copy.copy(self.schedule)
@@ -421,7 +449,7 @@ class Scheduler:
             new_entry = new_schedules.get(name)
             if not new_entry:
                 return False
-            if new_entry != old_entry:
+            if new_entry is not old_entry and new_entry != old_entry:
                 return False
         return True
 

@@ -306,6 +306,9 @@ class crontab_parser:
     _range = r"(\w+?)-(\w+)"
     _steps = r"/(\w+)?"
     _star = r"\*"
+    _name = r"([^\W\d]\w*)"
+    #: After an expression this is a part that got lost. Other text, as in ``mon.``, is ignored.
+    _lost = re.compile(r"[\w*/-]")
 
     def __init__(self, max_: int = 60, min_: int = 0):
         self.max_ = max_
@@ -315,11 +318,12 @@ class crontab_parser:
             (re.compile(self._range), self._expand_range),
             (re.compile(self._star + self._steps), self._star_steps),
             (re.compile("^" + self._star + "$"), self._expand_star),
+            (re.compile(self._name), self._expand_range),
         )
 
     def parse(self, spec: str) -> set[int]:
         acc = set()
-        for part in spec.split(","):
+        for part in map(str.strip, spec.split(",")):
             if not part:
                 raise self.ParseException("empty part")
             acc |= set(self._parse_part(part))
@@ -329,7 +333,10 @@ class crontab_parser:
         for regex, handler in self.pats:
             m = regex.match(part)
             if m:
-                return handler(m.groups())
+                numbers = handler(m.groups())
+                if self._lost.search(part, m.end()):
+                    raise ValueError(f"Invalid text {part[m.end() :]!r} after {m[0]!r}.")
+                return numbers
         return self._expand_range((part,))
 
     def _expand_range(self, toks: Sequence[str]) -> list[int]:
@@ -460,11 +467,11 @@ class crontab(BaseSchedule):
 
     def __init__(
         self,
-        minute: Cronspec = "*",
-        hour: Cronspec = "*",
-        day_of_week: Cronspec = "*",
-        day_of_month: Cronspec = "*",
-        month_of_year: Cronspec = "*",
+        minute: Cronspec | None = "*",
+        hour: Cronspec | None = "*",
+        day_of_week: Cronspec | None = "*",
+        day_of_month: Cronspec | None = "*",
+        month_of_year: Cronspec | None = "*",
         **kwargs: Any,
     ) -> None:
         self._orig_minute = cronfield(minute)
@@ -473,11 +480,11 @@ class crontab(BaseSchedule):
         self._orig_day_of_month = cronfield(day_of_month)
         self._orig_month_of_year = cronfield(month_of_year)
         self._orig_kwargs = kwargs
-        self.hour = self._expand_cronspec(hour, 24)
-        self.minute = self._expand_cronspec(minute, 60)
-        self.day_of_week = self._expand_cronspec(day_of_week, 7)
-        self.day_of_month = self._expand_cronspec(day_of_month, 31, 1)
-        self.month_of_year = self._expand_cronspec(month_of_year, 12, 1)
+        self.hour = self._expand_cronspec(self._orig_hour, 24)
+        self.minute = self._expand_cronspec(self._orig_minute, 60)
+        self.day_of_week = self._expand_cronspec(self._orig_day_of_week, 7)
+        self.day_of_month = self._expand_cronspec(self._orig_day_of_month, 31, 1)
+        self.month_of_year = self._expand_cronspec(self._orig_month_of_year, 12, 1)
         if not any(day <= CRON_DAYS_IN_MONTH[month] for month in self.month_of_year for day in self.day_of_month):
             raise ValueError(
                 CRON_INVALID_DATE.format(
