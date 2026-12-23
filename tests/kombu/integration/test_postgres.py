@@ -16,6 +16,7 @@ import pytest
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import InconsistencyError
 from kombu.transport.postgres import Transport
+from kombu.utils.postgres import SyncPool
 from tests.proxy import Proxy
 
 psycopg = pytest.importorskip("psycopg")
@@ -679,6 +680,35 @@ class TestLostServer:
         await publish(conn, direct_queue(), 1)
 
         assert rows(prefix) == 1
+
+
+class TestPool:
+    async def test_threads_get_the_connections_in_the_order_they_asked(self):
+        served = []
+
+        def use(pool, name):
+            with pool.connection():
+                served.append(name)
+
+        with SyncPool(POSTGRES_URL, connect_timeout=5, min_size=0, max_size=1) as pool:
+            async with asyncio.TaskGroup() as group:
+                with pool.connection():
+                    for name in range(4):
+                        group.create_task(asyncio.to_thread(use, pool, name))
+                        await asyncio.sleep(0.2)
+
+        assert served == [0, 1, 2, 3]
+
+    async def test_all_threads_that_wait_learn_at_once_why_connecting_failed(self):
+        missing = urlsplit(POSTGRES_URL)._replace(path="/no_such_database").geturl()
+
+        with SyncPool(missing, connect_timeout=5, min_size=0, max_size=1) as pool:
+            async with asyncio.timeout(10):
+                errors = await asyncio.gather(
+                    *(asyncio.to_thread(pool.getconn) for _ in range(5)), return_exceptions=True
+                )
+
+        assert [type(error) for error in errors] == [psycopg.OperationalError] * 5
 
 
 class TestTables:

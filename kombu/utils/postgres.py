@@ -6,7 +6,6 @@ import copy
 import math
 import selectors
 import socket
-import time
 from collections.abc import AsyncGenerator, Generator, Iterable
 from typing import Any, LiteralString
 
@@ -49,8 +48,6 @@ CHANNEL_ERRORS: tuple[type[Exception], ...] = (
 ANSWER_TIMEOUT = 60.0
 #: Seconds to wait for one of the connections of a pool that are all in use.
 POOL_TIMEOUT = 30.0
-#: Seconds between two looks of a thread that waits for a connection at whether connecting failed.
-CONNECT_CHECK_INTERVAL = 0.25
 
 _SET_CONFIG: LiteralString = (
     "SELECT set_config(name, value, false) FROM unnest(%s::text[], %s::text[]) AS setting(name, value)"
@@ -100,21 +97,9 @@ def connection_options(url: str, connect_timeout: float) -> dict[str, Any]:
 
 
 class _Connecting:
-    """What the callers waiting for a connection of a pool have to know."""
+    """Tells a pool why its last connection attempt failed."""
 
-    def __init__(self) -> None:
-        self.error: Exception | None = None
-        self.failures = 0
-        #: The connections in use. A waiting caller gets one when it is returned.
-        self.used: set[Any] = set()
-        self.waits: set[asyncio.Timeout] = set()
-
-    def failed(self, exc: Exception) -> None:
-        self.error = exc
-        self.failures += 1
-        if not self.used:
-            while self.waits:
-                self.waits.pop().reschedule(0)
+    error: Exception | None = None
 
 
 class AsyncConnection(psycopg.AsyncConnection):
@@ -134,7 +119,7 @@ class AsyncConnection(psycopg.AsyncConnection):
             if conn is not None:
                 await conn.close()
             if connecting is not None and isinstance(exc, Exception):
-                connecting.failed(exc)
+                connecting.error = exc
             raise
         return conn
 
@@ -181,7 +166,7 @@ class SyncConnection(psycopg.Connection):
             if conn is not None:
                 conn.close()
             if connecting is not None and isinstance(exc, Exception):
-                connecting.failed(exc)
+                connecting.error = exc
             raise
         return conn
 
@@ -221,6 +206,8 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
         self, url: str, *, connect_timeout: float, min_size: int, synchronous_commit: str | None = None, **kwargs: Any
     ) -> None:
         self._connecting = connecting = _Connecting()
+        self._waits: set[asyncio.Timeout] = set()
+        self._used: set[AsyncConnection] = set()
         self._connect_timeout = connect_timeout
         self._keep = min_size
         self._notify_lock = asyncio.Lock()
@@ -229,6 +216,7 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
             url,
             connection_class=AsyncConnection,
             check=self._check_idle,
+            reconnect_failed=self._connecting_failed,
             **_pool_options(url, connecting, connect_timeout, synchronous_commit),
             **kwargs,
         )
@@ -243,27 +231,32 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
             await self.drain()
             raise
 
+    def _connecting_failed(self, _pool: Any) -> None:
+        # A connection that is left goes to those who wait when it is returned.
+        if not self.get_stats()["pool_size"]:
+            while self._waits:
+                self._waits.pop().reschedule(0)
+
     async def getconn(self, timeout: float | None = None) -> AsyncConnection:
-        connecting = self._connecting
         wait = asyncio.timeout(None)
         try:
             async with wait:
-                connecting.waits.add(wait)
+                self._waits.add(wait)
                 conn = await super().getconn(timeout)
-                connecting.used.add(conn)
+                self._used.add(conn)
                 return conn
         except TimeoutError:
-            if connecting.error is None or not wait.expired():
+            if self._connecting.error is None or not wait.expired():
                 raise
-            raise copy.copy(connecting.error) from None
+            raise copy.copy(self._connecting.error) from None
         finally:
-            connecting.waits.discard(wait)
+            self._waits.discard(wait)
 
     async def putconn(self, conn: AsyncConnection) -> None:
         try:
             await super().putconn(conn)
         finally:
-            self._connecting.used.discard(conn)
+            self._used.discard(conn)
         if self.min_size < self._keep:
             await self.resize(self._keep, self.max_size)
 
@@ -307,7 +300,7 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
 
     def hang_up(self) -> None:
         """End the connections in use."""
-        for conn in list(self._connecting.used):
+        for conn in list(self._used):
             conn.hang_up()
 
 
@@ -323,6 +316,7 @@ class SyncPool(ConnectionPool[SyncConnection]):
             url,
             connection_class=SyncConnection,
             check=self._check_idle,
+            reconnect_failed=self._connecting_failed,
             **_pool_options(url, connecting, connect_timeout, synchronous_commit),
             **kwargs,
         )
@@ -336,28 +330,20 @@ class SyncPool(ConnectionPool[SyncConnection]):
             self.drain()
             raise
 
-    def getconn(self, timeout: float | None = None) -> SyncConnection:
-        connecting = self._connecting
-        failures = connecting.failures
-        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
-        while True:
-            remaining = deadline - time.monotonic()
-            try:
-                conn = super().getconn(min(remaining, CONNECT_CHECK_INTERVAL))
-            except PoolTimeout:
-                if connecting.error is not None and connecting.failures != failures and not connecting.used:
-                    raise copy.copy(connecting.error) from None
-                if remaining <= CONNECT_CHECK_INTERVAL:
-                    raise
-            else:
-                connecting.used.add(conn)
-                return conn
+    def _connecting_failed(self, _pool: Any) -> None:
+        error = self._connecting.error
+        if error is None or self.get_stats()["pool_size"]:
+            return
+        # psycopg_pool has no call for this. In a version without these names the threads wait out their timeout.
+        if hasattr(self, "_lock") and hasattr(self, "_waiting"):
+            with self._lock:
+                waiting = list(self._waiting)
+                self._waiting.clear()
+            for client in waiting:
+                client.fail(copy.copy(error))
 
     def putconn(self, conn: SyncConnection) -> None:
-        try:
-            super().putconn(conn)
-        finally:
-            self._connecting.used.discard(conn)
+        super().putconn(conn)
         if self.min_size < self._keep:
             self.resize(self._keep, self.max_size)
 
