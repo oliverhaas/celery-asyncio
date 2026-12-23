@@ -36,6 +36,7 @@ from celery.exceptions import (
     WorkerShutdown,
     WorkerTerminate,
 )
+from celery.local import Proxy
 from celery.result import AsyncResult
 from celery.utils import uuid
 from celery.worker import state as worker_state
@@ -1136,26 +1137,81 @@ class test_sync_task_termination(AioPoolCase):
         assert revoked == []
         assert self.meta(req.id)["status"] == states.SUCCESS
 
-    def test_a_lock_that_the_termination_left_held_is_released(self):
+    @pytest.mark.parametrize("caught", [False, True])
+    def test_a_lock_that_an_interrupt_left_held_is_released(self, caught):
         lock, held = threading.RLock(), threading.Event()
 
-        @self.app.task(name="sync.holds_a_lock", shared=False)
-        def holds_a_lock():
+        def hold():
             lock.acquire()
             held.set()
             while not self.release.is_set():
                 time.sleep(0.01)
 
+        @self.app.task(name="sync.holds_a_lock", shared=False)
+        def holds_a_lock():
+            try:
+                hold()
+            except SoftTimeLimitExceeded as exc:
+                raise KeyError("gave up") from exc
+
         pool = self.start_pool(sync_workers=1)
         rec = Recorder()
-        task_id = self.apply(pool, "sync.holds_a_lock", rec)
+        task_id = self.apply(pool, "sync.holds_a_lock", rec, soft_timeout=0.1 if caught else None)
         assert held.wait(10)
 
-        assert pool.terminate_job(task_id)
+        assert caught or pool.terminate_job(task_id)
 
         assert rec.done.wait(10)
         assert lock.acquire(timeout=5)
         lock.release()
+
+    def test_a_lock_that_a_hook_holds_is_left_to_the_hook(self):
+        lock, released = threading.RLock(), []
+
+        def acquire(task, *args):
+            lock.acquire()
+
+        def release(task, *args):
+            lock.release()
+            released.append(True)
+
+        @self.app.task(name="sync.runs_under_a_lock", shared=False, before_start=acquire, after_return=release)
+        def runs_under_a_lock():
+            assert lock._is_owned()
+            wait()
+
+        def wait():
+            while not self.release.is_set():
+                time.sleep(0.01)
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        self.apply(pool, "sync.runs_under_a_lock", rec, soft_timeout=0.1)
+
+        assert rec.done.wait(10)
+        assert isinstance(rec.result[1].exception, SoftTimeLimitExceeded)
+        assert released == [True]
+
+    def test_the_search_for_left_locks_runs_no_code_of_the_task(self):
+        evaluated = []
+
+        class Unusual:
+            __dict__ = property(lambda self: evaluated.append("dict"))
+
+        @self.app.task(name="sync.has_unusual_variables", shared=False)
+        def has_unusual_variables():
+            lazy, unusual = Proxy(lambda: evaluated.append("proxy")), Unusual()
+            while not self.release.is_set():
+                time.sleep(0.01)
+            return lazy, unusual
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        self.apply(pool, "sync.has_unusual_variables", rec, soft_timeout=0.1)
+
+        assert rec.done.wait(10)
+        assert isinstance(rec.result[1].exception, SoftTimeLimitExceeded)
+        assert evaluated == []
 
     def test_a_logging_lock_that_a_caught_soft_limit_left_held_is_released(self):
         handler = logging.StreamHandler()

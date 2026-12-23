@@ -24,6 +24,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
 from contextlib import suppress
 from functools import partial
+from inspect import getattr_static
 from threading import Lock
 from typing import Any
 
@@ -445,26 +446,47 @@ _RLock: Any = type(threading.RLock())
 def _release_left_locks(exc: BaseException | None) -> None:
     """Release the reentrant locks that an interrupt has left held by the calling thread.
 
-    It can land between the acquire and the ``with`` block. The traceback of ``exc`` leads to that lock. Those of
-    logging are checked in any case, as the task can have caught the interrupt. A plain lock has no owner to check.
+    It can land between the acquire of a lock and its ``with`` block. Those of logging are checked in any case, as
+    the task can have caught the interrupt. A plain lock has no owner to check.
     """
     # Not gc.get_objects(): its list keeps objects of other threads alive, and what they drop meanwhile ends in
     # this thread, where a generator cannot release the lock it holds.
-    module = vars(logging)
-    handlers = [ref() for ref in module["_handlerList"]]
-    scopes = [module, *(vars(handler) for handler in handlers if handler is not None)]
-    tb = exc.__traceback__ if exc is not None else None
-    while tb is not None:
-        scopes += [tb.tb_frame.f_globals, tb.tb_frame.f_locals]
-        for value in tb.tb_frame.f_locals.values():
-            # A proxy raises here when there is nothing behind it.
-            with suppress(Exception):
-                scopes += [vars(type(value)), vars(value)]
+    locks: list[Any] = []
+    with suppress(Exception):
+        handlers = [ref() for ref in getattr(logging, "_handlerList", ())]
+        locks = [getattr(logging, "_lock", None), *(getattr_static(handler, "lock", None) for handler in handlers)]
+    for lock in locks:
+        while type(lock) is _RLock and lock._is_owned():
+            lock.release()
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        with suppress(Exception):
+            for lock in _locks_of_interrupted_code(exc):
+                if lock._is_owned():
+                    lock.release()
+        exc = exc.__context__
+
+
+def _locks_of_interrupted_code(exc: BaseException) -> list[Any]:
+    """Return the reentrant locks that the function ``exc`` interrupted uses, as a variable or an attribute of one.
+
+    Its callers have left their ``with`` blocks, and can have the frame of another thread among them, which is not
+    safe to read. A lock that the function does not name was taken elsewhere, as by ``before_start``.
+    """
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    tb = exc.__traceback__
+    if tb is None or not isinstance(exc, (_SyncInterrupt, SoftTimeLimitExceeded)):
+        return []
+    while tb.tb_next is not None:
         tb = tb.tb_next
-    for scope in scopes:
-        for value in list(scope.values()):
-            while type(value) is _RLock and value._is_owned():
-                value.release()
+    frame = tb.tb_frame
+    names = frame.f_code.co_names
+    variables = [*frame.f_locals.values(), *(frame.f_globals.get(name) for name in names)]
+    # A static lookup runs no property and no lazy proxy.
+    attributes = [getattr_static(variable, name, None) for variable in variables for name in names]
+    return list({id(value): value for value in variables + attributes if type(value) is _RLock}.values())
 
 
 class _SyncInterrupt(BaseException):
