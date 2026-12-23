@@ -22,6 +22,7 @@ from celery.backends.postgres import PostgresBackend
 from celery.exceptions import TimeoutError
 from celery.result import AsyncResult, GroupResult
 from celery.worker.control import UNSTARTED_STATES
+from tests.proxy import Proxy
 
 psycopg = pytest.importorskip("psycopg")
 from psycopg_pool import AsyncConnectionPool, PoolClosed
@@ -48,9 +49,9 @@ def prefix():
 def make_app(prefix):
     created = []
 
-    def _make(*, transport_options=None, **conf):
+    def _make(*, url=POSTGRES_URL, transport_options=None, **conf):
         options = {"table_prefix": prefix, **(transport_options or {})}
-        app = Celery("pg-result-integration", backend=POSTGRES_URL)
+        app = Celery("pg-result-integration", backend=url)
         app.conf.update(result_backend_transport_options=options, **conf)
         created.append(app)
         return app
@@ -60,6 +61,13 @@ def make_app(prefix):
         backend = app._backend
         if isinstance(backend, PostgresBackend):
             backend.close()
+
+
+@pytest.fixture
+def proxy():
+    proxy = Proxy(POSTGRES_URL, 5432)
+    yield proxy
+    proxy.close()
 
 
 def _table_count(prefix, table):
@@ -147,6 +155,60 @@ async def test_dropped_idle_connections_are_replaced(make_app, prefix, monkeypat
             await backend.aclose()
         else:
             await asyncio.to_thread(backend.forget, task_id)
+
+
+def test_threads_share_the_connections_of_one_pool(make_app, prefix, monkeypatch):
+    monkeypatch.setenv("PGAPPNAME", prefix)
+    app = make_app(transport_options={"pool_max_size": 2})
+    read_together = threading.Barrier(8)
+
+    def read_result():
+        read_together.wait()
+        return AsyncResult(str(uuid.uuid4()), app=app).state
+
+    with ThreadPoolExecutor(8) as threads:
+        reads = [threads.submit(read_result) for _ in range(8)]
+        assert [read.result() for read in reads] == [states.PENDING] * 8
+        with psycopg.connect(POSTGRES_URL) as conn:
+            (connections,) = conn.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = %s AND pid <> pg_backend_pid()",
+                (prefix,),
+            ).fetchone()
+
+    assert connections <= 2
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("is_group", [False, True])
+async def test_a_wait_for_results_survives_a_restart_of_the_server(make_app, proxy, is_group, is_async):
+    waiting, storing = make_app(url=proxy.url), make_app()
+    result = AsyncResult(str(uuid.uuid4()), app=waiting)
+    if is_group:
+        result = GroupResult(str(uuid.uuid4()), [result], app=waiting)
+    task_id = result.results[0].id if is_group else result.id
+    wait = asyncio.ensure_future(result.aget(timeout=20) if is_async else asyncio.to_thread(result.get, timeout=20))
+    await asyncio.sleep(1)
+
+    proxy.go_away()
+    await asyncio.to_thread(storing.backend.mark_as_done, task_id, 42)
+    await asyncio.sleep(2.5)
+    proxy.come_back()
+
+    assert await wait == ([42] if is_group else 42)
+    await waiting.backend.aclose()
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_get_without_a_server_fails_within_its_timeout(make_app, is_async):
+    parts = urlsplit(POSTGRES_URL)
+    app = make_app(url=parts._replace(netloc=f"{parts.username}@127.0.0.1:1").geturl())
+    result = AsyncResult(str(uuid.uuid4()), app=app)
+
+    async with asyncio.timeout(4):
+        with pytest.raises((psycopg.OperationalError, TimeoutError)):
+            await (result.aget(timeout=1) if is_async else asyncio.to_thread(result.get, timeout=1))
+
+    await app.backend.aclose()
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -398,6 +460,67 @@ def test_chord_runs_body_once_under_concurrent_sync_returns(make_app):
     backend.on_chord_part_return(late_req, states.SUCCESS, 999)
 
     assert dispatched == [[i * 2 for i in range(header_size)]]
+
+
+@pytest.fixture
+def chord_body():
+    dispatched = []
+
+    def body(app):
+        @app.task(name="test.pg.body")
+        def body_task(values):
+            return values
+
+        def apply_async(args=(), _kwargs=None, **_options):
+            dispatched.append(args[0])
+
+        body_task.apply_async = apply_async
+        body_task.aapply_async = AsyncMock(side_effect=apply_async)
+        return body_task.s()
+
+    body.dispatched = dispatched
+    return body
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_header_returns_wait_for_each_other_under_a_stricter_default_isolation(
+    make_app, prefix, chord_body, monkeypatch, is_async
+):
+    monkeypatch.setenv("PGOPTIONS", "-c default_transaction_isolation=serializable")
+    app = make_app()
+    group_id = str(uuid.uuid4())
+    app.backend.set_chord_size(group_id, 1)
+    request = Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=chord_body(app))
+
+    with psycopg.connect(POSTGRES_URL) as other_return:
+        other_return.execute(f'UPDATE "{prefix}chord" SET expires_at = expires_at')
+        if is_async:
+            returning = asyncio.ensure_future(app.backend.aon_chord_part_return(request, states.SUCCESS, 1))
+        else:
+            returning = asyncio.ensure_future(
+                asyncio.to_thread(app.backend.on_chord_part_return, request, states.SUCCESS, 1)
+            )
+        await asyncio.sleep(0.5)
+    await returning
+
+    assert chord_body.dispatched == [[1]]
+    await app.backend.aclose()
+
+
+def test_a_chord_that_was_open_at_the_upgrade_still_runs_its_body(make_app, prefix, chord_body):
+    app = make_app()
+    group_id = str(uuid.uuid4())
+    app.backend.set_chord_size(group_id, 2)
+    body = chord_body(app)
+    requests = [Context(id=str(uuid.uuid4()), group=group_id, group_index=index, chord=body) for index in range(2)]
+    app.backend.on_chord_part_return(requests[0], states.SUCCESS, "before")
+    with psycopg.connect(POSTGRES_URL) as conn:
+        conn.execute(f'ALTER TABLE "{prefix}chord" DROP COLUMN parts')
+
+    upgraded = make_app()
+    upgraded.backend.on_chord_part_return(requests[1], states.SUCCESS, "after")
+
+    assert chord_body.dispatched == [["before", "after"]]
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -723,38 +846,24 @@ def test_chord_staggered_header_tasks_refresh_sibling_part_expiry(make_app):
     assert dispatched == [["a", "b", "c"]]
 
 
-def test_a_header_return_renews_only_the_parts_that_near_their_expiry(make_app, prefix):
-    backend = make_app(result_chord_expires=60).backend
+def test_cleanup_keeps_the_parts_of_an_open_chord(make_app, prefix, chord_body):
+    app = make_app(result_chord_expires=60)
     group_id = str(uuid.uuid4())
+    body = chord_body(app)
 
     def part_return(group_index):
-        request = Context(id=str(uuid.uuid4()), group=group_id, group_index=group_index, chord=None)
-        backend.on_chord_part_return(request, states.SUCCESS, group_index)
+        request = Context(id=str(uuid.uuid4()), group=group_id, group_index=group_index, chord=body)
+        app.backend.on_chord_part_return(request, states.SUCCESS, group_index)
 
-    def parts():
-        with psycopg.connect(POSTGRES_URL) as conn:
-            rows = conn.execute(
-                f"SELECT group_index, xmin::text, extract(epoch FROM expires_at - now())"
-                f' FROM "{prefix}chord_part" WHERE group_id = %s ORDER BY group_index',
-                (group_id,),
-            ).fetchall()
-        return [xmin for _, xmin, _ in rows], [seconds for *_, seconds in rows]
-
-    backend.set_chord_size(group_id, 5)
+    app.backend.set_chord_size(group_id, 2)
     part_return(0)
-    part_return(1)
-    written, _ = parts()
-    part_return(2)
-    assert parts()[0][:2] == written
-
     with psycopg.connect(POSTGRES_URL) as conn:
-        conn.execute(
-            f"UPDATE \"{prefix}chord_part\" SET expires_at = now() + interval '50 seconds' WHERE group_index = 0"
-        )
-    part_return(3)
-    after, seconds = parts()
-    assert after[1] == written[1]
-    assert min(seconds) > 60
+        conn.execute(f"UPDATE \"{prefix}chord_part\" SET expires_at = now() - interval '1 second'")
+
+    app.backend.cleanup()
+    part_return(1)
+
+    assert chord_body.dispatched == [[0, 1]]
 
 
 def test_chord_claim_reads_parts_atomically_before_expiry(make_app, monkeypatch):

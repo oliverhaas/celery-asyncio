@@ -221,15 +221,18 @@ no Valkey or Redis. Install the `postgres` extra, which brings psycopg 3:
 uv add "celery-asyncio[postgres]"
 ```
 
-The URL is a libpq connection URI, so `sslmode` and the other libpq parameters
-work as query parameters; `postgres://` and `postgresql+psycopg://` work too.
+The URL is a libpq connection URI, so `sslmode`, several hosts and the other
+libpq parameters work as with the broker; `postgres://` and
+`postgresql+psycopg://` work too.
 
 On first use the backend creates three tables under an advisory lock, unless
 `create_tables` is `False`: `celery_result` holds task results and saved
 groups, and `celery_chord` and `celery_chord_part` hold chord counters and
 partial results. Payloads use the same encoding as the other key/value
 backends, so `result_serializer`, `result_compression` and `result_extended`
-work unchanged.
+work unchanged. With `create_tables` set to `False`, tables that 6.0.0a9 created
+need `ALTER TABLE celery_chord ADD COLUMN IF NOT EXISTS parts integer` once,
+before the update.
 
 Waiting callers (`AsyncResult.get()`, `await AsyncResult.aget()`, native group
 joins) wake through `LISTEN/NOTIFY` when a result is written, with a polling
@@ -249,8 +252,8 @@ Pass PostgreSQL options in `result_backend_transport_options`:
 | `unlogged` | `False` | Create the tables `UNLOGGED`: faster, but PostgreSQL empties them after a crash |
 | `synchronous_commit` | server setting | `synchronous_commit` of the backend's connections, such as `"off"` |
 | `polling_interval` | 2 | Longest idle wait in seconds between fallback reads while listening for notifications |
-| `pool_min_size`, `pool_max_size` | 1, 10 | Size of each pool (sync pool and per event loop async pool) |
-| `connect_timeout` | 10 | Seconds to wait for the first connection |
+| `pool_min_size`, `pool_max_size` | 1, 10 | Size of each pool: one for the threads of a process, and one per event loop |
+| `connect_timeout` | 10 | Seconds each host has to accept a connection, in whole seconds and at least 2; a `connect_timeout` in the URL wins |
 
 ```python
 app.config_from_object({
@@ -262,14 +265,17 @@ app.config_from_object({
 Each waiting caller uses one `LISTEN` connection in addition to pooled query
 connections (shared across concurrent `aget()` calls on the same event loop).
 Workers that only write results open no `LISTEN` connection. Run any connection
-pooler in session mode rather than transaction mode if callers rely on
-`LISTEN/NOTIFY`.
+pooler in session mode, for the reasons given for the broker.
 
-Each connection is checked when it leaves the pool, so one that the server
-closed in the meantime is replaced. While the server is down, a call waits up
-to 30 seconds for a connection and then raises `psycopg_pool.PoolTimeout`. A
-sync call inside a running event loop, such as `result.state` in an async view,
-blocks the loop for that time, so use `await result.aget()` there.
+A connection that the server closed in the meantime is replaced when it is taken
+from the pool. While the server is down, a call raises the error that names the
+reason, unless `result_backend_always_retry` is set. A caller that already waits
+for a result goes on for up to 30 seconds, so a restart of the server does not
+end the wait, and a worker tries again to store a result. A sync call inside a
+running event loop, such as `result.state` in an async view, blocks the loop, so
+use `await result.aget()` there. The timeout of `get()` cuts short neither a
+connection attempt nor a query, so with a server that vanished it can take 30
+seconds longer. `aget()` keeps to its timeout.
 
 ### Expiry
 
@@ -327,8 +333,7 @@ backend is down:
 - `save()`, `restore()` and `delete()` of a group
 - Sending a chord and counting its header tasks
 
-`await aget(timeout=...)` ends at its timeout, or up to a second later. A
-PostgreSQL server that accepts a query and never answers it can add 10 seconds.
+`await aget(timeout=...)` ends at its timeout, or up to a second later.
 `get()` and `aget()` of a group do not retry and raise the error of the
 connection. Set `result_backend_max_retries` where a call must not wait without
 end.

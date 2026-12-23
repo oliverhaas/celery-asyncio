@@ -8,7 +8,7 @@ import os
 import threading
 import time
 import weakref
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Generator
 from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, LiteralString
@@ -30,15 +30,17 @@ from .base import BaseKeyValueStoreBackend
 
 if TYPE_CHECKING:
     import psycopg
+    from kombu.utils import postgres as pg
     from psycopg import sql
-    from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed, PoolTimeout
+    from psycopg_pool import PoolClosed
 else:
     try:
         import psycopg
+        from kombu.utils import postgres as pg
         from psycopg import sql
-        from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolClosed, PoolTimeout
+        from psycopg_pool import PoolClosed
     except ImportError:
-        psycopg = sql = AsyncConnectionPool = ConnectionPool = PoolClosed = PoolTimeout = None
+        psycopg = pg = sql = PoolClosed = None
 
 __all__ = ("PostgresBackend",)
 
@@ -65,8 +67,12 @@ LISTENER_CHECK_INTERVAL = 30.0
 MAX_RECONNECT_DELAY = 10.0
 #: PostgreSQL pg_notify payload ceiling is 8000 bytes; leave headroom for UTF-8.
 MAX_NOTIFY_PAYLOAD_BYTES = 7900
-#: PostgreSQL identifier limit for LISTEN/NOTIFY channel names.
+#: Longest identifier PostgreSQL keeps: table, index and LISTEN/NOTIFY channel names.
 MAX_CHANNEL_LENGTH = 63
+#: Seconds a caller that waits for a result goes on while the server is gone, as during a restart.
+RESTART_TIMEOUT = 30.0
+#: Seconds between its tries to read the result meanwhile.
+REREAD_INTERVAL = 0.5
 
 #: Pools inherited across os.fork() are kept alive here so neither GC nor
 #: finalizers call PQfinish() on sockets still owned by the parent process.
@@ -91,21 +97,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     supports_result_compression = True
     supports_failure_expires = True
 
-    if psycopg is not None:
-        connection_errors: tuple[type[BaseException], ...] = (
-            OSError,
-            psycopg.OperationalError,
-            psycopg.InterfaceError,
-            PoolTimeout,
-        )
-        channel_errors: tuple[type[BaseException], ...] = (
-            psycopg.ProgrammingError,
-            psycopg.DataError,
-            psycopg.IntegrityError,
-        )
-    else:
-        connection_errors = (OSError,)
-        channel_errors = ()
+    connection_errors: tuple[type[BaseException], ...] = (OSError,) if pg is None else pg.CONNECTION_ERRORS
+    channel_errors: tuple[type[BaseException], ...] = () if pg is None else pg.CHANNEL_ERRORS
 
     def __init__(self, url: str | None = None, **kwargs: Any) -> None:
         if psycopg is None:
@@ -113,17 +106,22 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         if not url:
             raise ImproperlyConfigured(E_URL_MISSING)
 
-        normalized_url = _normalize_url(url)
+        normalized_url = pg.normalize_url(url)
         super().__init__(url=normalized_url, **kwargs)
         self.url: str = normalized_url
 
         conf = self.app.conf
+        # The pools are, so all threads can share the connections of one backend.
+        self.thread_safe = conf.get("result_backend_thread_safe", True)
         self._chord_expires = conf.get("result_chord_expires")
         self._failure_expires = conf.get("result_failure_expires")
 
         options = conf.get("result_backend_transport_options") or {}
         self._schema: str | None = options.get("schema")
         self._prefix: str = options.get("table_prefix", DEFAULT_TABLE_PREFIX)
+        # PostgreSQL cuts longer names short, and two tables could end up with the same one.
+        if len(f"{self._prefix}chord_part_expires".encode()) > MAX_CHANNEL_LENGTH:
+            raise ValueError(f"table_prefix {self._prefix!r} makes table names longer than {MAX_CHANNEL_LENGTH} bytes")
         self._unlogged = bool(options.get("unlogged", False))
         self._create_tables = bool(options.get("create_tables", True))
         self._synchronous_commit: str | None = options.get("synchronous_commit")
@@ -142,6 +140,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         self._task_keyprefix_str = _id_to_str(self.task_keyprefix)
 
         self._tables_created = False
+        self._tables_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._sync_pool: Any = None
         self._sync_pool_pid: int | None = None
@@ -194,6 +193,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         for state in list(self._async_states.values()):
             _ABANDONED_POOLS.append(state)
         self._async_states = weakref.WeakKeyDictionary()
+        self._tables_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._async_states_lock = threading.Lock()
 
@@ -207,96 +207,71 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             self._sync_pool = None
             self._sync_pool_pid = None
 
-    def _ensure_tables(self, pool: Any) -> None:
-        with pool.connection() as conn:
-            row = conn.execute(
-                "SELECT bool_and(to_regclass(name) IS NOT NULL) FROM unnest(%s::text[]) AS name",
-                ([table.as_string(conn) for table in self._sql.tables],),
-            ).fetchone()
-            if row and row[0]:
-                self._tables_created = True
-                return
-            with conn.transaction():
-                # Several workers starting at once would race on CREATE TABLE IF NOT EXISTS.
-                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.result_channel,))
-                if self._schema:
-                    # CREATE SCHEMA IF NOT EXISTS requires database CREATE even when the schema exists.
-                    exists = conn.execute(
-                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s)",
-                        (self._schema,),
-                    ).fetchone()
-                    if not (exists and exists[0]):
-                        conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self._schema)))
-                for statement in self._sql.schema:
-                    conn.execute(statement)
-            self._tables_created = True
+    def _ensure_tables(self, conn: Any) -> None:
+        ready = conn.execute(self._sql.tables_ready, self._sql.tables_ready_params).fetchone()
+        if ready and ready[0]:
+            return
+        with conn.transaction():
+            # Several workers starting at once would race on CREATE TABLE IF NOT EXISTS.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.result_channel,))
+            if self._schema:
+                # CREATE SCHEMA IF NOT EXISTS requires database CREATE even when the schema exists.
+                exists = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s)",
+                    (self._schema,),
+                ).fetchone()
+                if not (exists and exists[0]):
+                    conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self._schema)))
+            for statement in self._sql.schema:
+                conn.execute(statement)
 
-    async def _aensure_tables(self, pool: Any) -> None:
-        async with pool.connection() as conn:
-            cursor = await conn.execute(
-                "SELECT bool_and(to_regclass(name) IS NOT NULL) FROM unnest(%s::text[]) AS name",
-                ([table.as_string(conn) for table in self._sql.tables],),
-            )
-            row = await cursor.fetchone()
-            if row and row[0]:
-                self._tables_created = True
-                return
-            async with conn.transaction():
-                await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.result_channel,))
-                if self._schema:
-                    cursor = await conn.execute(
-                        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s)",
-                        (self._schema,),
-                    )
-                    exists = await cursor.fetchone()
-                    if not (exists and exists[0]):
-                        await conn.execute(
-                            sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self._schema))
-                        )
-                for statement in self._sql.schema:
-                    await conn.execute(statement)
-            self._tables_created = True
+    async def _aensure_tables(self, conn: Any) -> None:
+        cursor = await conn.execute(self._sql.tables_ready, self._sql.tables_ready_params)
+        ready = await cursor.fetchone()
+        if ready and ready[0]:
+            return
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self.result_channel,))
+            if self._schema:
+                cursor = await conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = %s)",
+                    (self._schema,),
+                )
+                exists = await cursor.fetchone()
+                if not (exists and exists[0]):
+                    await conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self._schema)))
+            for statement in self._sql.schema:
+                await conn.execute(statement)
+
+    def _pool_options(self) -> dict[str, Any]:
+        return {
+            "connect_timeout": self._connect_timeout,
+            "synchronous_commit": self._synchronous_commit,
+            "min_size": self._pool_min_size,
+            "max_size": self._pool_max_size,
+            "name": "celery-result",
+        }
 
     def _get_sync_pool(self) -> Any:
         pid = os.getpid()
         pool = self._sync_pool
-        if pool is not None and self._sync_pool_pid == pid:
-            return pool
-        with self._sync_lock:
-            self._abandon_inherited_sync_pool_locked()
-            if self._sync_pool is not None:
-                return self._sync_pool
-
-            def check(conn: Any) -> None:
-                try:
-                    ConnectionPool.check_connection(conn)
-                except Exception:
-                    # Replace all dead connections at once: the pool sleeps longer
-                    # before each next one and times out at the sixth.
-                    pool.check()
-                    raise
-
-            pool = ConnectionPool(
-                self.url,
-                min_size=self._pool_min_size,
-                max_size=self._pool_max_size,
-                kwargs={"autocommit": True},
-                configure=_make_sync_configure(self._synchronous_commit),
-                check=check,
-                open=False,
-                name="celery-result",
-            )
-            try:
-                pool.open(wait=True, timeout=self._connect_timeout)
-                if self._create_tables and not self._tables_created:
-                    self._ensure_tables(pool)
-            except BaseException:
-                pool.close()
-                raise
-            self._sync_pool = pool
-            self._sync_pool_pid = pid
-            self._sync_finalizer = weakref.finalize(self, _close_sync_pool, pool, pid)
-            return pool
+        if pool is None or self._sync_pool_pid != pid:
+            with self._sync_lock:
+                self._abandon_inherited_sync_pool_locked()
+                pool = self._sync_pool
+                if pool is None:
+                    pool = pg.SyncPool(self.url, **self._pool_options())
+                    pool.open()
+                    self._sync_pool = pool
+                    self._sync_pool_pid = pid
+                    self._sync_finalizer = weakref.finalize(self, _close_sync_pool, pool, pid)
+        if self._create_tables and not self._tables_created:
+            # Connecting comes first, so that all callers learn at once that it failed.
+            with pool.connection() as conn, self._tables_lock:
+                if not self._tables_created:
+                    self._ensure_tables(conn)
+                    self._tables_created = True
+        return pool
 
     def _get_async_state(self) -> _LoopState:
         loop = asyncio.get_running_loop()
@@ -323,7 +298,14 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 self._async_states.pop(loop, None)
 
     async def _get_async_pool(self) -> Any:
-        return await self._get_async_state().get_pool()
+        state = self._get_async_state()
+        pool = await state.get_pool()
+        if self._create_tables and not self._tables_created:
+            async with pool.connection() as conn, state.tables_lock:
+                if not self._tables_created:
+                    await self._aensure_tables(conn)
+                    self._tables_created = True
+        return pool
 
     def close(self) -> None:
         """Close the synchronous connection pool."""
@@ -391,8 +373,6 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             "status": state,
             "payload": encoded,
             "expires": self._expires_seconds(state=state),
-            "channel": self.result_channel,
-            "notify_payload": self._notify_payload_for_task(task_id),
         }
         if overwrite_only is None:
             params["states"] = sorted(self.states_not_to_overwrite(state))
@@ -418,20 +398,13 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
     def set(self, key: Any, value: Any, expires: float | timedelta | None = None) -> None:
         key_str = _id_to_str(key)
+        params = {"key": key_str, "payload": ensure_bytes(value), "expires": self._expires_seconds(expires=expires)}
+        pool = self._get_sync_pool()
+        with pool.connection() as conn:
+            conn.execute(self._sql.set, params)
         notify_payload = self._notify_payload_for_key(key_str)
-        params: dict[str, Any] = {
-            "key": key_str,
-            "payload": ensure_bytes(value),
-            "expires": self._expires_seconds(expires=expires),
-        }
-        with self._get_sync_pool().connection() as conn:
-            if notify_payload is not None:
-                conn.execute(
-                    self._sql.set_notify,
-                    {**params, "channel": self.result_channel, "notify_payload": notify_payload},
-                )
-            else:
-                conn.execute(self._sql.set, params)
+        if notify_payload is not None:
+            pool.notify(self.result_channel, notify_payload)
 
     def _set_with_state(self, key: Any, value: Any, state: str) -> None:
         if state == states.FAILURE:
@@ -450,8 +423,12 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         **kwargs: Any,
     ) -> Any:
         query, params = self._build_store_query(task_id, result, state, traceback, request, overwrite_only)
-        with self._get_sync_pool().connection() as conn:
-            conn.execute(query, params)
+        pool = self._get_sync_pool()
+        with pool.connection() as conn:
+            written = conn.execute(query, params).fetchone()
+        notify_payload = self._notify_payload_for_task(task_id)
+        if written and notify_payload is not None:
+            pool.notify(self.result_channel, notify_payload)
         return result
 
     def delete(self, key: Any) -> None:
@@ -504,21 +481,13 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
     async def aset(self, key: Any, value: Any, expires: float | timedelta | None = None) -> None:
         key_str = _id_to_str(key)
-        notify_payload = self._notify_payload_for_key(key_str)
-        params: dict[str, Any] = {
-            "key": key_str,
-            "payload": ensure_bytes(value),
-            "expires": self._expires_seconds(expires=expires),
-        }
+        params = {"key": key_str, "payload": ensure_bytes(value), "expires": self._expires_seconds(expires=expires)}
         pool = await self._get_async_pool()
         async with pool.connection() as conn:
-            if notify_payload is not None:
-                await conn.execute(
-                    self._sql.set_notify,
-                    {**params, "channel": self.result_channel, "notify_payload": notify_payload},
-                )
-            else:
-                await conn.execute(self._sql.set, params)
+            await conn.execute(self._sql.set, params)
+        notify_payload = self._notify_payload_for_key(key_str)
+        if notify_payload is not None:
+            await pool.notify(self.result_channel, [notify_payload])
 
     async def _aset_with_state(self, key: Any, value: Any, state: str) -> None:
         if state == states.FAILURE:
@@ -539,7 +508,11 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         query, params = self._build_store_query(task_id, result, state, traceback, request, overwrite_only)
         pool = await self._get_async_pool()
         async with pool.connection() as conn:
-            await conn.execute(query, params)
+            cursor = await conn.execute(query, params)
+            written = await cursor.fetchone()
+        notify_payload = self._notify_payload_for_task(task_id)
+        if written and notify_payload is not None:
+            await pool.notify(self.result_channel, [notify_payload])
         return result
 
     async def adelete(self, key: Any) -> None:
@@ -601,20 +574,49 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     async def acleanup(self) -> None:
         """Async version of cleanup."""
         pool = await self._get_async_pool()
-        async with pool.connection() as conn:
+        # Deleting many rows takes long.
+        async with pool.connection(answer_timeout=None) as conn:
             await conn.execute(self._sql.cleanup_results)
             await conn.execute(self._sql.cleanup_chords)
             await conn.execute(self._sql.cleanup_chord_parts)
 
     # ---- waiting via LISTEN/NOTIFY with polling fallback (sync) -----------
 
+    def _reread(self, deadline: float | None, read: Callable[[], Any]) -> Any:
+        """Return ``read()`` in the middle of a wait, which goes on when the server restarts."""
+        give_up = time.monotonic() + RESTART_TIMEOUT
+        while True:
+            try:
+                return read()
+            except Exception as exc:
+                delay = self._reread_delay(exc, deadline, give_up)
+            time.sleep(delay)
+
+    async def _areread(self, deadline: float | None, read: Callable[[], Any]) -> Any:
+        """Async version of _reread."""
+        give_up = time.monotonic() + RESTART_TIMEOUT
+        while True:
+            try:
+                return await self._aread_until(deadline, read)
+            except Exception as exc:
+                delay = self._reread_delay(exc, deadline, give_up)
+            await asyncio.sleep(delay)
+
+    def _reread_delay(self, exc: Exception, deadline: float | None, give_up: float) -> float:
+        """Seconds until the next try to read after ``exc``, which is raised when there is none."""
+        now = time.monotonic()
+        if now >= give_up or not self.exception_safe_to_retry(exc):
+            raise exc
+        if deadline is None:
+            return REREAD_INTERVAL
+        if now >= deadline:
+            raise CeleryTimeoutError("The operation timed out.") from exc
+        return min(REREAD_INTERVAL, deadline - now)
+
     def _open_sync_listener(self) -> Any:
-        connect_kwargs: dict[str, Any] = {"autocommit": True}
-        if "connect_timeout=" not in self.url:
-            connect_kwargs["connect_timeout"] = max(1, int(self._connect_timeout))
         conn = None
         try:
-            conn = psycopg.Connection.connect(self.url, **connect_kwargs)
+            conn = pg.SyncConnection.connect(self.url, **pg.connection_options(self.url, self._connect_timeout))
             conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(self.result_channel)))
             return conn
         except BaseException as exc:
@@ -667,7 +669,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         deadline = None if timeout is None else time.monotonic() + timeout
         poll = self._poll_interval(timeout, interval)
 
-        meta = self.get_task_meta(task_id_str)
+        read = partial(self.get_task_meta, task_id_str)
+        meta = read()
         if on_message is not None:
             on_message(meta)
         if meta["status"] in states.READY_STATES:
@@ -681,7 +684,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         try:
             if listener is not None:
                 # Re-check after LISTEN so a result written before LISTEN is never missed.
-                post_meta = self.get_task_meta(task_id_str)
+                post_meta = self._reread(deadline, read)
                 if post_meta != meta:
                     meta = post_meta
                     if on_message is not None:
@@ -712,7 +715,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     sleep_for = poll if remaining is None else min(poll, remaining)
                     time.sleep(sleep_for)
 
-                meta = self.get_task_meta(task_id_str)
+                meta = self._reread(deadline, read)
                 if on_message is not None:
                     on_message(meta)
                 if meta["status"] in states.READY_STATES:
@@ -779,7 +782,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             if listener is not None:
                 # Re-check after LISTEN without counting as an extra iteration.
                 keys = list(ids)
-                ready = self._mget_to_results(self.mget([self.get_key_for_task(k) for k in keys]), keys, READY_STATES)
+                values = self._reread(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
+                ready = self._mget_to_results(values, keys, READY_STATES)
                 cache.update(ready)
                 ids.difference_update({_id_to_str(v) for v in ready})
                 for key, value in ready.items():
@@ -813,7 +817,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     time.sleep(sleep_for)
 
                 keys = list(ids)
-                ready = self._mget_to_results(self.mget([self.get_key_for_task(k) for k in keys]), keys, READY_STATES)
+                values = self._reread(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
+                ready = self._mget_to_results(values, keys, READY_STATES)
                 cache.update(ready)
                 ids.difference_update({_id_to_str(v) for v in ready})
                 for key, value in ready.items():
@@ -936,7 +941,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             state.ensure_listener()
             if state.listening:
                 waiter.reset()
-                post_meta = await self._aread_until(deadline, read)
+                post_meta = await self._areread(deadline, read)
                 if post_meta != meta:
                     meta = post_meta
                     if on_message is not None:
@@ -964,7 +969,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 waiter.reset()
                 if not timed_out and not notified:
                     if catchup:
-                        post_meta = await self._aread_until(deadline, read)
+                        post_meta = await self._areread(deadline, read)
                         if post_meta != meta:
                             meta = post_meta
                             if on_message is not None:
@@ -972,7 +977,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                             if meta["status"] in states.READY_STATES:
                                 return meta
                     continue
-                meta = await self._aread_until(deadline, read)
+                meta = await self._areread(deadline, read)
                 if on_message is not None:
                     on_message(meta)
                 if meta["status"] in states.READY_STATES:
@@ -1043,9 +1048,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
         async def _collect_ready() -> None:
             poll_keys = list(ids)
-            values = await self._aread_until(
-                deadline, partial(self.amget, [self.get_key_for_task(k) for k in poll_keys])
-            )
+            values = await self._areread(deadline, partial(self.amget, [self.get_key_for_task(k) for k in poll_keys]))
             found = self._mget_to_results(values, poll_keys, READY_STATES)
             cache.update(found)
             for key, value in found.items():
@@ -1249,15 +1252,15 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         chord_ttl = self._chord_expires_seconds()
         group_key = _id_to_str(self.get_key_for_group(gid))
         group_ttl = max(chord_ttl, float(self.expires or 0)) if chord_ttl else 0.0
-        with self._get_sync_pool().connection() as conn, conn.transaction():
+        with self._get_sync_pool().connection() as conn, _flushed_after_locks(conn):
             # Locking the chord row serializes concurrent header returns for this group.
-            size, total_diff, done = conn.execute(
+            size, total_diff, done, parts = conn.execute(
                 self._sql.chord_lock_and_touch,
                 {"gid": gid, "expires": chord_ttl},
             ).fetchone()
             if done:
                 return None, None
-            conn.execute(
+            (is_new,) = conn.execute(
                 self._sql.chord_put_part,
                 {
                     "gid": gid,
@@ -1266,14 +1269,12 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     "payload": encoded,
                     "expires": chord_ttl,
                 },
-            )
-            conn.execute(self._sql.chord_touch_parts, {"gid": gid, "expires": chord_ttl})
+            ).fetchone()
+            if parts is None or not is_new:
+                (parts,) = conn.execute(self._sql.chord_recount_parts, {"gid": gid}).fetchone()
             if group_ttl:
                 conn.execute(self._sql.chord_extend_group, {"key": group_key, "expires": group_ttl})
-            if size is None:
-                return None, None
-            ready_count = conn.execute(self._sql.chord_count_parts, {"gid": gid}).fetchone()[0]
-            if ready_count != size + total_diff:
+            if size is None or parts != size + total_diff:
                 return None, None
             claimed = conn.execute(
                 self._sql.chord_claim,
@@ -1296,15 +1297,15 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         group_key = _id_to_str(self.get_key_for_group(gid))
         group_ttl = max(chord_ttl, float(self.expires or 0)) if chord_ttl else 0.0
         pool = await self._get_async_pool()
-        async with pool.connection() as conn, conn.transaction():
+        async with pool.connection() as conn, _aflushed_after_locks(conn):
             cursor = await conn.execute(
                 self._sql.chord_lock_and_touch,
                 {"gid": gid, "expires": chord_ttl},
             )
-            size, total_diff, done = await cursor.fetchone()
+            size, total_diff, done, parts = await cursor.fetchone()
             if done:
                 return None, None
-            await conn.execute(
+            cursor = await conn.execute(
                 self._sql.chord_put_part,
                 {
                     "gid": gid,
@@ -1314,14 +1315,13 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     "expires": chord_ttl,
                 },
             )
-            await conn.execute(self._sql.chord_touch_parts, {"gid": gid, "expires": chord_ttl})
+            (is_new,) = await cursor.fetchone()
+            if parts is None or not is_new:
+                cursor = await conn.execute(self._sql.chord_recount_parts, {"gid": gid})
+                (parts,) = await cursor.fetchone()
             if group_ttl:
                 await conn.execute(self._sql.chord_extend_group, {"key": group_key, "expires": group_ttl})
-            if size is None:
-                return None, None
-            cursor = await conn.execute(self._sql.chord_count_parts, {"gid": gid})
-            ready_count = (await cursor.fetchone())[0]
-            if ready_count != size + total_diff:
+            if size is None or parts != size + total_diff:
                 return None, None
             cursor = await conn.execute(
                 self._sql.chord_claim,
@@ -1577,6 +1577,7 @@ class _LoopState:
         self._pid = os.getpid()
         self._pool: Any = None
         self._lock = asyncio.Lock()
+        self.tables_lock = asyncio.Lock()
         self._waiters: dict[str, set[_Waiter]] = {}
         self._listener_task: asyncio.Task[None] | None = None
         self._guard: AsyncGenerator[None] | None = None
@@ -1593,37 +1594,14 @@ class _LoopState:
                 raise PoolClosed("The PostgreSQL result backend has been closed.")
             if self._pool is not None:
                 return self._pool
-
-            async def check(conn: Any) -> None:
-                try:
-                    await AsyncConnectionPool.check_connection(conn)
-                except Exception:
-                    # All dead connections at once, as in _get_sync_pool.
-                    await pool.check()
-                    raise
-
-            pool = AsyncConnectionPool(
-                self._backend.url,
-                min_size=self._backend._pool_min_size,
-                max_size=self._backend._pool_max_size,
-                kwargs={"autocommit": True},
-                configure=_make_async_configure(self._backend._synchronous_commit),
-                check=check,
-                open=False,
-                name="celery-result",
-            )
+            pool = pg.AsyncPool(self._backend.url, **self._backend._pool_options())
             try:
-                await pool.open(wait=True, timeout=self._backend._connect_timeout)
+                await pool.open()
                 if self.closing:
                     raise PoolClosed("The PostgreSQL result backend has been closed.")
-                if self._backend._create_tables and not self._backend._tables_created:
-                    await self._backend._aensure_tables(pool)
             except BaseException:
                 await pool.close()
                 raise
-            if self.closing:
-                await pool.close()
-                raise PoolClosed("The PostgreSQL result backend has been closed.")
             self._pool = pool
             self._guard = close_with_loop(asyncio.get_running_loop(), self._close_at_shutdown)
             return pool
@@ -1666,11 +1644,12 @@ class _LoopState:
     async def _listen(self) -> None:
         delay = 0.5
         channel = self._backend.result_channel
+        url, connect_timeout = self._backend.url, self._backend._connect_timeout
         while not self.closing:
             conn = None
             try:
-                async with asyncio.timeout(self._backend._connect_timeout):
-                    conn = await psycopg.AsyncConnection.connect(self._backend.url, autocommit=True)
+                conn = await pg.AsyncConnection.connect(url, **pg.connection_options(url, connect_timeout))
+                with conn.answer_within(connect_timeout):
                     await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                 self.listening = True
                 delay = 0.5
@@ -1680,7 +1659,7 @@ class _LoopState:
                     async for notify in conn.notifies(timeout=LISTENER_CHECK_INTERVAL):
                         if notify.channel == channel:
                             self._wake_task(notify.payload)
-                    async with asyncio.timeout(self._backend._connect_timeout):
+                    with conn.answer_within(connect_timeout):
                         await conn.execute("SELECT 1")
             except asyncio.CancelledError:
                 raise
@@ -1716,6 +1695,7 @@ class _LoopState:
             pool = self._pool
             self._pool = None
         if pool is not None:
+            pool.hang_up()
             await pool.close()
         # Last, so that a close that is cancelled is made up for when the loop shuts down.
         self._guard = None
@@ -1744,7 +1724,14 @@ class _Statements:
         def q(text: LiteralString) -> Any:
             return sql.SQL(text).format(**{key: value for key, value in names.items() if "{" + key + "}" in text})
 
-        self.tables = [names["result"], names["chord"], names["chord_part"]]
+        # The column came after 6.0.0a9, whose tables get it with the statements below.
+        self.tables_ready = (
+            "SELECT bool_and(to_regclass(name) IS NOT NULL) AND EXISTS ("
+            " SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) AND attname = 'parts')"
+            " FROM unnest(%s::text[]) AS name"
+        )
+        tables = [names[name].as_string() for name in ("result", "chord", "chord_part")]
+        self.tables_ready_params = (tables[1], tables)
         self.schema = [
             q(
                 "CREATE {persistence}TABLE IF NOT EXISTS {result} ("
@@ -1764,6 +1751,8 @@ class _Statements:
                 " done boolean NOT NULL DEFAULT false,"
                 " expires_at timestamptz)"
             ),
+            # The number of rows the chord has in chord_part, or NULL when nobody counted them.
+            q("ALTER TABLE {chord} ADD COLUMN IF NOT EXISTS parts integer"),
             q("CREATE INDEX IF NOT EXISTS {chord_expires} ON {chord} (expires_at) WHERE expires_at IS NOT NULL"),
             q(
                 "CREATE {persistence}TABLE IF NOT EXISTS {chord_part} ("
@@ -1796,20 +1785,8 @@ class _Statements:
             " ON CONFLICT (key) DO UPDATE"
             " SET status = NULL, payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at"
         )
-        self.set_notify = q(
-            "WITH written AS ("
-            " INSERT INTO {result} (key, status, payload, expires_at)"
-            " VALUES (%(key)s, NULL, %(payload)s,"
-            "  CASE WHEN %(expires)s::double precision > 0"
-            "   THEN now() + %(expires)s * interval '1 second' END)"
-            " ON CONFLICT (key) DO UPDATE"
-            " SET status = NULL, payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at"
-            " RETURNING key)"
-            " SELECT pg_notify(%(channel)s, %(notify_payload)s) FROM written"
-        )
         self.store_protected = q(
-            "WITH written AS ("
-            " INSERT INTO {result} (key, status, payload, expires_at)"
+            "INSERT INTO {result} (key, status, payload, expires_at)"
             " VALUES (%(key)s, %(status)s, %(payload)s,"
             "  CASE WHEN %(expires)s::double precision > 0"
             "   THEN now() + %(expires)s * interval '1 second' END)"
@@ -1818,13 +1795,10 @@ class _Statements:
             " WHERE ({result}.expires_at IS NOT NULL AND {result}.expires_at <= now())"
             "  OR {result}.status IS NULL"
             "  OR NOT ({result}.status = ANY(%(states)s::text[]))"
-            " RETURNING key)"
-            " SELECT CASE WHEN %(notify_payload)s::text IS NOT NULL"
-            "  THEN pg_notify(%(channel)s, %(notify_payload)s) END FROM written"
+            " RETURNING key"
         )
         self.store_allowed_insert = q(
-            "WITH written AS ("
-            " INSERT INTO {result} (key, status, payload, expires_at)"
+            "INSERT INTO {result} (key, status, payload, expires_at)"
             " VALUES (%(key)s, %(status)s, %(payload)s,"
             "  CASE WHEN %(expires)s::double precision > 0"
             "   THEN now() + %(expires)s * interval '1 second' END)"
@@ -1833,22 +1807,17 @@ class _Statements:
             " WHERE ({result}.expires_at IS NOT NULL AND {result}.expires_at <= now())"
             "  OR {result}.status IS NULL"
             "  OR {result}.status = ANY(%(states)s::text[])"
-            " RETURNING key)"
-            " SELECT CASE WHEN %(notify_payload)s::text IS NOT NULL"
-            "  THEN pg_notify(%(channel)s, %(notify_payload)s) END FROM written"
+            " RETURNING key"
         )
         self.store_allowed_update = q(
-            "WITH written AS ("
-            " UPDATE {result}"
+            "UPDATE {result}"
             " SET status = %(status)s, payload = %(payload)s,"
             "  expires_at = CASE WHEN %(expires)s::double precision > 0"
             "   THEN now() + %(expires)s * interval '1 second' END"
             " WHERE key = %(key)s"
             "  AND (expires_at IS NULL OR expires_at > now())"
             "  AND status = ANY(%(states)s::text[])"
-            " RETURNING key)"
-            " SELECT CASE WHEN %(notify_payload)s::text IS NOT NULL"
-            "  THEN pg_notify(%(channel)s, %(notify_payload)s) END FROM written"
+            " RETURNING key"
         )
         self.delete = q("DELETE FROM {result} WHERE key = %s")
         self.expire = q(
@@ -1858,12 +1827,21 @@ class _Statements:
             " WHERE key = %(key)s AND (expires_at IS NULL OR expires_at > now())"
         )
         self.cleanup_results = q("DELETE FROM {result} WHERE expires_at IS NOT NULL AND expires_at <= now()")
-        self.cleanup_chords = q("DELETE FROM {chord} WHERE expires_at IS NOT NULL AND expires_at <= now()")
-        self.cleanup_chord_parts = q("DELETE FROM {chord_part} WHERE expires_at IS NOT NULL AND expires_at <= now()")
+        # Parts live as long as their chord, whose expiry each header return renews.
+        # Their own expiry is for those that have no chord any more.
+        self.cleanup_chords = q(
+            "WITH over AS (DELETE FROM {chord} WHERE expires_at IS NOT NULL AND expires_at <= now() RETURNING group_id)"
+            " DELETE FROM {chord_part} USING over WHERE {chord_part}.group_id = over.group_id"
+        )
+        self.cleanup_chord_parts = q(
+            "DELETE FROM {chord_part} p WHERE p.expires_at IS NOT NULL AND p.expires_at <= now()"
+            " AND NOT EXISTS (SELECT 1 FROM {chord} c WHERE c.group_id = p.group_id"
+            "  AND (c.expires_at IS NULL OR c.expires_at > now()))"
+        )
 
         self.set_chord_size_insert = q(
-            "INSERT INTO {chord} (group_id, size, claim_token, claim_expires_at, done, expires_at)"
-            " VALUES (%(gid)s, %(size)s, NULL, NULL, false,"
+            "INSERT INTO {chord} (group_id, size, parts, claim_token, claim_expires_at, done, expires_at)"
+            " VALUES (%(gid)s, %(size)s, 0, NULL, NULL, false,"
             "  CASE WHEN %(expires)s::double precision > 0"
             "   THEN now() + %(expires)s * interval '1 second' END)"
             " ON CONFLICT (group_id) DO NOTHING"
@@ -1877,6 +1855,7 @@ class _Statements:
             "UPDATE {chord}"
             " SET size = %(size)s,"
             "  total_diff = CASE WHEN %(reset)s THEN 0 ELSE total_diff END,"
+            "  parts = CASE WHEN %(reset)s THEN 0 ELSE parts END,"
             "  claim_token = NULL,"
             "  claim_expires_at = NULL,"
             "  done = false,"
@@ -1896,6 +1875,9 @@ class _Statements:
             "  total_diff = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN 1 ELSE {chord}.total_diff + 1 END,"
+            "  parts = CASE"
+            "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
+            "   THEN NULL ELSE {chord}.parts END,"
             "  claim_token = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN NULL ELSE {chord}.claim_token END,"
@@ -1909,6 +1891,7 @@ class _Statements:
             "   WHEN {chord}.done AND ({chord}.expires_at IS NULL OR {chord}.expires_at > now())"
             "   THEN {chord}.expires_at ELSE EXCLUDED.expires_at END"
         )
+        # Counts the part that comes with it as a new one.
         self.chord_lock_and_touch = q(
             "INSERT INTO {chord} (group_id, expires_at)"
             " VALUES (%(gid)s,"
@@ -1921,6 +1904,9 @@ class _Statements:
             "  total_diff = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN 0 ELSE {chord}.total_diff END,"
+            "  parts = CASE"
+            "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
+            "   THEN NULL ELSE {chord}.parts + 1 END,"
             "  claim_token = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN NULL ELSE {chord}.claim_token END,"
@@ -1933,7 +1919,7 @@ class _Statements:
             "  expires_at = CASE"
             "   WHEN {chord}.done AND ({chord}.expires_at IS NULL OR {chord}.expires_at > now())"
             "   THEN {chord}.expires_at ELSE EXCLUDED.expires_at END"
-            " RETURNING size, total_diff, done"
+            " RETURNING size, total_diff, done, parts"
         )
         self.chord_put_part = q(
             "INSERT INTO {chord_part} (group_id, part_key, group_index, payload, expires_at)"
@@ -1944,22 +1930,17 @@ class _Statements:
             " SET group_index = EXCLUDED.group_index,"
             "  payload = EXCLUDED.payload,"
             "  expires_at = EXCLUDED.expires_at"
+            # Only a row that was updated carries the transaction that locked it.
+            " RETURNING xmax = 0"
         )
-        # A part gets twice the lifetime of its chord, so it outlives the chord and is renewed
-        # once per lifetime. To renew every part at each return is quadratic in the header.
-        self.chord_touch_parts = q(
-            "UPDATE {chord_part}"
-            " SET expires_at = CASE WHEN %(expires)s::double precision > 0"
-            "  THEN now() + 2 * %(expires)s * interval '1 second' END"
-            " WHERE group_id = %(gid)s AND CASE WHEN %(expires)s::double precision > 0"
-            "  THEN expires_at IS NULL OR (expires_at > now() AND expires_at < now() + %(expires)s * interval '1 second')"
-            "  ELSE expires_at > now() END"
+        self.chord_recount_parts = q(
+            "UPDATE {chord}"
+            " SET parts = (SELECT count(*) FROM {chord_part} WHERE group_id = %(gid)s)"
+            " WHERE group_id = %(gid)s"
+            " RETURNING parts"
         )
         self.chord_expire_parts = q(
             "UPDATE {chord_part} SET expires_at = now() + %(done_ttl)s * interval '1 second' WHERE group_id = %(gid)s"
-        )
-        self.chord_count_parts = q(
-            "SELECT count(*) FROM {chord_part} WHERE group_id = %(gid)s AND (expires_at IS NULL OR expires_at > now())"
         )
         self.chord_claim = q(
             "UPDATE {chord}"
@@ -1970,11 +1951,7 @@ class _Statements:
             "  AND (claim_token IS NULL OR claim_token = %(claim)s OR claim_expires_at <= now())"
             " RETURNING group_id"
         )
-        self.chord_get_parts = q(
-            "SELECT payload FROM {chord_part}"
-            " WHERE group_id = %(gid)s AND (expires_at IS NULL OR expires_at > now())"
-            " ORDER BY group_index"
-        )
+        self.chord_get_parts = q("SELECT payload FROM {chord_part} WHERE group_id = %(gid)s ORDER BY group_index")
         self.chord_extend_claim = q(
             "UPDATE {chord}"
             " SET claim_token = %(claim)s,"
@@ -2020,6 +1997,29 @@ class _Statements:
         )
 
 
+_NO_FLUSH: LiteralString = "SET LOCAL synchronous_commit = off"
+# Commits, and with that writes everything to disk that came before in the log.
+_FLUSH: LiteralString = "SELECT pg_logical_emit_message(true, 'celery', '')"
+
+
+@contextlib.contextmanager
+def _flushed_after_locks(conn: Any) -> Generator[None]:
+    """A transaction that waits for the disk only once others can have its locks."""
+    with conn.transaction():
+        conn.execute(_NO_FLUSH)
+        yield
+    conn.execute(_FLUSH)
+
+
+@contextlib.asynccontextmanager
+async def _aflushed_after_locks(conn: Any) -> AsyncGenerator[None]:
+    """Async version of _flushed_after_locks."""
+    async with conn.transaction():
+        await conn.execute(_NO_FLUSH)
+        yield
+    await conn.execute(_FLUSH)
+
+
 def _id_to_str(value: Any) -> str:
     if isinstance(value, bytes):
         return bytes_to_str(value)
@@ -2032,36 +2032,6 @@ def _expire_value_seconds(value: float | timedelta | None) -> float | None:
     if isinstance(value, timedelta):
         return value.total_seconds()
     return float(value)
-
-
-def _make_sync_configure(synchronous_commit: str | None) -> Callable[[Any], None] | None:
-    if synchronous_commit is None:
-        return None
-    setting = str(synchronous_commit)
-
-    def _configure(conn: Any) -> None:
-        conn.execute("SELECT set_config('synchronous_commit', %s, false)", (setting,))
-
-    return _configure
-
-
-def _make_async_configure(synchronous_commit: str | None) -> Callable[[Any], Any] | None:
-    if synchronous_commit is None:
-        return None
-    setting = str(synchronous_commit)
-
-    async def _aconfigure(conn: Any) -> None:
-        await conn.execute("SELECT set_config('synchronous_commit', %s, false)", (setting,))
-
-    return _aconfigure
-
-
-def _normalize_url(url: str) -> str:
-    """Turn SQLAlchemy-style schemes into a libpq URI."""
-    scheme, sep, rest = url.partition("://")
-    if sep and (scheme == "psycopg" or scheme.startswith("postgresql+")):
-        return f"postgresql://{rest}"
-    return url
 
 
 def _channel_name(schema: str | None, prefix: str, suffix: str) -> str:
