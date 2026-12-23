@@ -78,9 +78,14 @@ The first item of the iterator is skipped, because it is the broker in use.
 ### When the broker cannot be reached
 
 `broker_connection_timeout` (4) is the number of seconds to wait for a
-connection to one broker. A timeout in the URL or in
-`broker_transport_options` wins over it: `socket_connect_timeout` for Valkey and
-Redis, `connection_timeout` for RabbitMQ, `connect_timeout` for PostgreSQL.
+connection to one broker. A timeout in `broker_transport_options` wins over it,
+and one in the URL wins over both:
+
+| Broker | In the URL | In `broker_transport_options` |
+|--------|------------|-------------------------------|
+| Valkey, Redis | `?socket_connect_timeout=10` | `socket_connect_timeout` |
+| RabbitMQ | `?timeout=10` | `connection_timeout` |
+| PostgreSQL | `?connect_timeout=10` | `connect_timeout` |
 
 `delay()` tries again as `task_publish_retry_policy` says, and then raises
 `kombu.exceptions.OperationalError`, which is also `task.OperationalError`:
@@ -91,6 +96,13 @@ try:
 except add.OperationalError as exc:
     ...  # exc.__cause__ is the error of the driver
 ```
+
+A broker that refuses the connection fails at once, so the error comes after
+less than a second. If a firewall drops the packets, each of the 4 tries takes
+the 4 seconds, together about 17. A Valkey or Redis server that accepts the
+connection but does not answer takes 15 seconds for each try, whatever
+`broker_connection_timeout` says: `block_timeout` plus 5. Lower `max_retries` in
+the policy, or send with `retry=False`, for an earlier error.
 
 `app.connection()` does not connect by itself. To check that the broker answers,
 use one of these. Both raise the `OperationalError` if it does not:

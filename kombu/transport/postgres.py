@@ -93,12 +93,12 @@ from .base import Transport as BaseTransport
 from .base import decode_envelope, delivery_info, topic_match
 
 if TYPE_CHECKING:
-    import psycopg
+    import psycopg.conninfo
     from psycopg import sql
     from psycopg_pool import AsyncConnectionPool, PoolTimeout
 else:
     try:
-        import psycopg
+        import psycopg.conninfo
         from psycopg import sql
         from psycopg_pool import AsyncConnectionPool, PoolTimeout
     except ImportError:
@@ -1129,6 +1129,9 @@ class Transport(BaseTransport):
         )
         self.broadcast_ttl = _option_seconds(options, "broadcast_ttl", DEFAULT_BROADCAST_TTL)
         self._connect_timeout = _option_seconds(options, "connect_timeout", DEFAULT_CONNECT_TIMEOUT)
+        in_url = psycopg.conninfo.conninfo_to_dict(self._url)
+        if "connect_timeout" in in_url:
+            self._connect_timeout = psycopg.conninfo.timeout_from_conninfo(in_url)
         delivery_limit = options.get("delivery_limit", DEFAULT_DELIVERY_LIMIT)
         if delivery_limit is not None and (
             not isinstance(delivery_limit, int) or isinstance(delivery_limit, bool) or delivery_limit < 1

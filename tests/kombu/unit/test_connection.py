@@ -12,6 +12,7 @@ from kombu.connection import TRANSPORT_REGISTRY
 from kombu.exceptions import ConnectionError
 from kombu.transport.amqp import Transport as AMQPTransport
 from kombu.transport.memory import Transport as MemoryTransport
+from kombu.transport.postgres import Transport as PostgresTransport
 from kombu.utils.eventloop import default_loop_runner
 
 
@@ -553,3 +554,9 @@ class test_connect_timeout:
         connection = Connection("amqp://h/?timeout=9", connect_timeout=3)
         transport = AMQPTransport(connection._url, **connection._options_with_timeout())
         assert transport._connect_arguments() == ("amqp://h/?timeout=9", {"timeout": 9.0})
+
+    def test_one_in_a_postgresql_url_wins(self):
+        pytest.importorskip("psycopg")
+        connection = Connection("postgresql://h/d?connect_timeout=9", connect_timeout=3)
+        transport = PostgresTransport(connection._url, **connection._options_with_timeout())
+        assert transport._connection_kwargs["connect_timeout"] == 9
