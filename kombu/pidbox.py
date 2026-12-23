@@ -376,7 +376,7 @@ class Mailbox:
         p = Producer(self.connection, channel=channel, auto_declare=False)
         await p.publish(
             message,
-            exchange=exchange.name,
+            exchange=exchange,  # not by name, it says that commands need not survive
             headers={"clock": self.clock.forward(), "expires": time() + timeout if timeout else 0},
             serializer=serializer,
         )

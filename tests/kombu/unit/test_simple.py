@@ -47,6 +47,11 @@ class test_SimpleQueue:
             await sq.put({"test": True})
             # After exiting context, consumer should be closed
 
+    async def test_queue_args_are_the_arguments_of_the_queue(self):
+        async with Connection("memory://") as conn:
+            queue = conn.SimpleQueue("test_sq", queue_args={"x-max-length": 5})
+            assert queue._queue.queue_arguments == {"x-max-length": 5}
+
     async def test_an_option_the_queue_does_not_know_is_rejected(self):
         async with Connection("memory://") as conn:
             with pytest.raises(TypeError, match="durable"):
@@ -76,6 +81,7 @@ class test_SimpleBuffer:
             await buf.put({"data": "value"})
             msg = await buf.get(timeout=1)
             assert msg.payload == {"data": "value"}
+            assert msg.properties["delivery_mode"] == 1
             await msg.ack()
 
 

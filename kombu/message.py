@@ -2,21 +2,54 @@
 # https://github.com/celery/kombu
 """Message class for pure asyncio Kombu."""
 
+import asyncio
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Coroutine, Iterable
 from collections.abc import Set as AbstractSet
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from inspect import markcoroutinefunction
+from typing import TYPE_CHECKING, Any, Concatenate
 
 from .compression import decompress
 from .exceptions import MessageStateError, reraise
 from .serialization import loads, prepare_accept_content
+from .utils.awaiting import AwaitedCoroutine
 
 if TYPE_CHECKING:
     from .transport.base import Channel
 
-__all__ = ("Message",)
+__all__ = ("Message", "run_callback")
 
 ACK_STATES = {"ACK", "REJECTED", "REQUEUED"}
+
+
+def _must_await[**P, R](
+    fun: Callable[Concatenate[Message, P], Coroutine[Any, Any, R]],
+) -> Callable[Concatenate[Message, P], Coroutine[Any, Any, R]]:
+    """The same as ``must_await``, but inside a plain callback :func:`run_callback` awaits a dropped call."""
+
+    @wraps(fun)
+    def call(self: Message, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R]:
+        return AwaitedCoroutine(fun(self, *args, **kwargs), sys._getframe(1), self._dropped)
+
+    return markcoroutinefunction(call)
+
+
+async def run_callback(message: Message, callback: Callable, *args: Any) -> Any:
+    """Call a callback for `message`, a plain or a coroutine function, and return its result.
+
+    A plain function cannot await ``message.ack()``. What it called like that is awaited here.
+    """
+    dropped: list[Coroutine] = []
+    message._dropped = dropped
+    try:
+        result = callback(*args)
+    finally:
+        # A coroutine function has not begun yet. One that forgets to await gets the error.
+        message._dropped = None
+        for coro in dropped:
+            await coro
+    return await result if asyncio.iscoroutine(result) else result
 
 
 class Message:
@@ -38,6 +71,9 @@ class Message:
     MessageStateError = MessageStateError
 
     errors: list | None = None
+
+    #: While a plain callback runs: the calls of ack() and so on that it did not await.
+    _dropped: list | None = None
 
     __slots__ = (
         "__dict__",
@@ -114,6 +150,7 @@ class Message:
                 raise
             callback(self, exc)
 
+    @_must_await
     async def ack(self, multiple: bool = False) -> None:
         """Acknowledge this message as being processed.
 
@@ -138,6 +175,7 @@ class Message:
         await self.channel.basic_ack(self.delivery_tag, multiple=multiple)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         self._state = "ACK"
 
+    @_must_await
     async def ack_log_error(
         self,
         logger: Any,
@@ -162,6 +200,7 @@ class Message:
                 exc_info=True,
             )
 
+    @_must_await
     async def reject_log_error(
         self,
         logger: Any,
@@ -178,6 +217,7 @@ class Message:
                 exc_info=True,
             )
 
+    @_must_await
     async def reject(self, requeue: bool = False) -> None:
         """Reject this message.
 
@@ -194,6 +234,7 @@ class Message:
         await self.channel.basic_reject(self.delivery_tag, requeue=requeue)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         self._state = "REJECTED"
 
+    @_must_await
     async def requeue(self) -> None:
         """Reject this message and put it back on the queue.
 

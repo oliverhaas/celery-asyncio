@@ -1317,16 +1317,23 @@ class test_Evloop:
 
         assert worker_state.should_stop == 3
 
-    @pytest.mark.parametrize(("handle", "warnings"), [(Mock(return_value=None), 1), (AsyncMock(), 0)])
-    async def test_a_step_warns_once_when_a_sync_callback_leaves_its_messages_unacked(
-        self, c, handle, warnings, caplog
-    ):
+    @pytest.mark.parametrize("argument", ["callbacks", "on_message"])
+    async def test_a_plain_callback_of_a_step_can_acknowledge(self, c, argument, caplog):
+        messages = []
+
+        def handle(*args):
+            messages.append(args[-1])
+            args[-1].ack()
+
         step = self.Step(c)
-        step.on_message = lambda body, message: handle(body)
+        step.get_consumers = lambda channel: [
+            KombuConsumer(channel, [step.queue], **{argument: [handle] if argument == "callbacks" else handle})
+        ]
 
-        await self.run(c, step, ["a", "b"], until=lambda: handle.call_count == 2)
+        await self.run(c, step, ["a", "b"], until=lambda: len(messages) == 2 and messages[-1].acknowledged)
 
-        assert [r.levelname for r in caplog.records] == ["WARNING"] * warnings
+        assert [message.acknowledged for message in messages] == [True, True]
+        assert not caplog.records
 
 
 def _amqp_connection():

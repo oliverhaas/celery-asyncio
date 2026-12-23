@@ -8,11 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 from .log import get_logger
 from .messaging import Consumer
+from .utils.awaiting import must_await
 from .utils.encoding import safe_repr
 from .utils.limits import TokenBucket
 from .utils.objects import cached_property
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .connection import Connection
     from .transport.base import Channel
 
@@ -32,6 +35,13 @@ Connection to broker lost, trying to re-establish connection...\
 W_CONN_ERROR = """\
 Broker connection error, trying again in %s seconds: %r.\
 """
+
+
+async def _call(hook: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    """Call a hook of a subclass, which can be a plain function too."""
+    result = hook(*args, **kwargs)
+    if asyncio.iscoroutine(result):
+        await result
 
 
 class ConsumerMixin:
@@ -63,6 +73,8 @@ class ConsumerMixin:
         async with Connection('redis://localhost') as conn:
             worker = Worker(conn)
             await worker.run()
+
+    The hooks below, like the callbacks, can be plain or coroutine functions.
 
     Methods:
         * extra_context(connection, channel)
@@ -171,6 +183,7 @@ class ConsumerMixin:
         """
         yield
 
+    @must_await
     async def run(self, _tokens: int = 1, **kwargs: Any) -> None:
         """Run the consumer.
 
@@ -199,7 +212,7 @@ class ConsumerMixin:
         Yields (connection, channel, consumers) tuple.
         """
         async with self.Consumer() as (connection, channel, consumers), self.extra_context(connection, channel):
-            await self.on_consume_ready(connection, channel, consumers, **kwargs)
+            await _call(self.on_consume_ready, connection, channel, consumers, **kwargs)
             yield connection, channel, consumers
 
     async def consume(
@@ -227,7 +240,7 @@ class ConsumerMixin:
                 if self.should_stop:
                     break
 
-                await self.on_iteration()
+                await _call(self.on_iteration)
 
                 try:
                     await conn.drain_events(timeout=safety_interval)
@@ -267,7 +280,7 @@ class ConsumerMixin:
         Yields (connection, channel, consumers) tuple.
         """
         async with self.establish_connection() as conn:
-            await self.on_connection_revived()
+            await _call(self.on_connection_revived)
             info("Connected to %s", conn.as_uri())
 
             channel = await conn.default_channel()
@@ -292,7 +305,7 @@ class ConsumerMixin:
                     await consumer.cancel()
 
                 debug("Consumers canceled")
-                await self.on_consume_end(conn, channel)
+                await _call(self.on_consume_end, conn, channel)
 
         debug("Connection closed")
 

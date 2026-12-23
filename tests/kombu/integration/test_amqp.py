@@ -14,6 +14,7 @@ import pytest
 
 from kombu import Connection, Exchange, Queue
 from kombu.compression import compress
+from kombu.exceptions import ChannelError
 from kombu.serialization import disable_insecure_serializers, enable_insecure_serializers
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
@@ -253,6 +254,73 @@ class TestUnroutable:
     async def test_publish_to_a_nonexistent_queue_is_dropped(self, channel):
         # AMQP drops an unroutable message rather than reporting it back.
         await channel.publish(envelope(), exchange="", routing_key=f"kombu-it-missing-{uuid.uuid4().hex}")
+
+    async def test_a_mandatory_message_goes_to_on_return(self, connection, channel):
+        returned = []
+        producer = connection.Producer(channel=channel, on_return=lambda *args: returned.append(args))
+
+        await producer.publish({"v": 1}, routing_key=f"no-such-queue-{uuid.uuid4()}", mandatory=True)
+
+        ((error, exchange, routing_key, message),) = returned
+        assert isinstance(error, ChannelError)
+        assert (exchange, routing_key[:13]) == ("", "no-such-queue")
+        assert message.payload == {"v": 1}
+
+    async def test_a_mandatory_message_without_on_return_is_an_error(self, connection, channel, queue):
+        producer = connection.Producer(channel=channel)
+        with pytest.raises(ChannelError, match="reached no queue"):
+            await producer.publish({"v": 1}, routing_key=f"no-such-queue-{uuid.uuid4()}", mandatory=True)
+        await producer.publish({"v": 2}, routing_key=queue, mandatory=True)
+        assert (await channel.get(queue, no_ack=True)).payload == {"v": 2}
+
+
+class TestEntityOptions:
+    async def test_a_passive_exchange_is_not_created(self, connection, channel):
+        name = f"kombu-it-{uuid.uuid4().hex}"
+        with pytest.raises(connection.channel_errors, match="NOT_FOUND"):
+            await Exchange(name, passive=True).declare(channel)
+
+        async with Connection(AMQP_URL) as other:
+            await Exchange(name, "fanout").declare(other)
+            await Exchange(name, passive=True).declare(await other.channel())
+            await Exchange(name).delete(other)
+
+    async def test_the_consumer_with_the_highest_priority_is_served_first(self, connection, queue):
+        received = []
+        low = connection.Consumer(
+            [Queue(queue, auto_delete=True)],
+            channel=await connection.channel(),
+            callbacks=[lambda body, message: received.append("low")],
+        )
+        high = connection.Consumer(
+            [Queue(queue, auto_delete=True, consumer_arguments={"x-priority": 10})],
+            channel=await connection.channel(),
+            callbacks=[lambda body, message: received.append("high")],
+        )
+        await low.consume()
+        await high.consume()
+        for _ in range(4):
+            await connection.Producer().publish({"v": 1}, routing_key=queue)
+        for _ in range(4):
+            await high.channel.drain_events(timeout=5)
+        assert received == ["high"] * 4
+
+    async def test_a_queue_with_several_bindings(self, connection, channel):
+        exchange = Exchange(f"kombu-it-{uuid.uuid4().hex}", "topic", auto_delete=True)
+        queue = Queue(f"{exchange.name}-q", [exchange.binding("a.#"), exchange.binding("b.*")], auto_delete=True)
+        await queue.declare(channel)
+        producer = connection.Producer(channel=channel)
+        for key in ("a.b.c", "c.d", "b.c"):
+            await producer.publish(key, exchange=exchange, routing_key=key)
+        assert [(await queue.get(channel, no_ack=True)).payload for _ in range(2)] == ["a.b.c", "b.c"]
+        assert await queue.get(channel) is None
+        await queue.delete(channel)
+
+    @pytest.mark.parametrize(("mode", "expected"), [(None, 2), ("transient", 1), ("persistent", 2), (1, 1)])
+    async def test_the_delivery_mode_reaches_the_broker(self, connection, channel, queue, mode, expected):
+        await connection.Producer(channel=channel).publish({"v": 1}, routing_key=queue, delivery_mode=mode)
+        message = await channel.get(queue, no_ack=True)
+        assert message.properties["delivery_mode"] == expected
 
 
 class TestQueue:

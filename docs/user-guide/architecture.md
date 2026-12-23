@@ -95,7 +95,7 @@ class AuditStep(bootsteps.ConsumerStep):
 app.steps["consumer"].add(AuditStep)
 ```
 
-The step has a channel of its own, which the worker reads beside the consumer loop. A callback that waits holds up its own step and not the tasks, and an error in it is logged. Callbacks run on the worker's event loop, so they must not block. `message.ack()`, `reject()` and `requeue()` are coroutines: a callback from classic Celery that calls them without `await` never acknowledges its messages. Set `prefetch_count` to limit how many unacknowledged messages the step holds.
+The step has a channel of its own, which the worker reads beside the consumer loop. A callback that waits holds up its own step and not the tasks, and an error in it is logged. Callbacks run on the worker's event loop, so they must not block. `message.ack()`, `reject()` and `requeue()` are coroutines. A plain function, as in classic Celery, can call them without `await`: they run when it returns. An `async def` callback has to await them. Set `prefetch_count` to limit how many unacknowledged messages the step holds.
 
 A worker that stops or reconnects cancels a running callback and waits until it has ended. On RabbitMQ it cancels at once. On Valkey and Redis it first gives the callback time to finish: about 12 seconds when the worker stops, longer than the 10 seconds Docker gives a container, and `broker_connection_timeout` (4 seconds by default) when it reconnects.
 

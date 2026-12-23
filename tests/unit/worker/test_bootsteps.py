@@ -138,7 +138,7 @@ class test_ConsumerStep:
         consumer = Mock()
         consumer.consume = AsyncMock()
         consumer.cancel = AsyncMock()
-        consumer._channel = channel
+        consumer.channel = channel
         self.connection = Mock()
         self.connection.channel = AsyncMock(return_value=channel)
         if on_default_channel:
@@ -173,7 +173,7 @@ class test_ConsumerStep:
     def test_close_no_consumer_channel(self):
         step = bootsteps.ConsumerStep(Mock())
         consumer = Mock()
-        consumer._channel = None
+        consumer.channel = None
         consumer.cancel = AsyncMock()
         step.consumers = [consumer]
         asyncio.run(step._close(Mock()))

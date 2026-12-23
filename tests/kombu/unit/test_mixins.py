@@ -106,6 +106,24 @@ class test_ConsumerMixin_run:
 
         assert len(attempts) == 2
 
+    async def test_the_hooks_can_be_plain_functions(self):
+        called = []
+
+        def hook(name):
+            return lambda *args, **kwargs: called.append(name)
+
+        def stop():
+            called.append("on_iteration")
+            worker.should_stop = True
+
+        worker = self._worker(lambda ConsumerFactory, channel: [])
+        for name in ("on_connection_revived", "on_consume_ready", "on_consume_end"):
+            setattr(worker, name, hook(name))
+        worker.on_iteration = stop
+        await worker.run()
+
+        assert called == ["on_connection_revived", "on_consume_ready", "on_iteration", "on_consume_end"]
+
     @pytest.mark.usefixtures("_instant_sleep")
     async def test_a_programming_error_reaches_the_caller(self):
         def get_consumers(ConsumerFactory, channel):

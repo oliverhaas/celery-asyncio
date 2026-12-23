@@ -8,6 +8,7 @@ import pytest
 
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import ChannelError, ConnectionError, ContentDisallowed, DecodeError
+from kombu.message import Message
 from kombu.messaging import Consumer, Producer
 from kombu.simple import SimpleQueue
 from kombu.transport.memory import Transport as MemoryTransport
@@ -20,15 +21,15 @@ class test_Producer:
     def test_init_defaults(self):
         conn = Connection("memory://")
         p = Producer(conn)
-        assert p._connection is conn
+        assert p.connection is conn
         assert p.exchange.name == ""
         assert p.routing_key == ""
         assert p.serializer is None
         assert p.auto_declare is True
 
     def test_an_option_the_producer_does_not_implement_is_rejected(self):
-        with pytest.raises(TypeError, match="on_return"):
-            Producer(Connection("memory://"), on_return=lambda *a: None)
+        with pytest.raises(TypeError, match="durable"):
+            Producer(Connection("memory://"), durable=True)
 
     def test_init_with_exchange(self):
         conn = Connection("memory://")
@@ -122,21 +123,153 @@ class test_Producer:
             )
 
 
+async def _published(body="x", *, producer=None, **options):
+    async with Connection("memory://") as conn:
+        await Producer(conn, **(producer or {})).publish(body, routing_key="test_q", **options)
+        channel = await conn.default_channel()
+        return await channel.get("test_q", no_ack=True)
+
+
+class test_Producer_message:
+    @pytest.mark.parametrize(
+        ("producer", "options", "mode"),
+        [
+            pytest.param({}, {}, 2, id="default"),
+            pytest.param({"exchange": Exchange(delivery_mode="transient")}, {}, 1, id="of-the-exchange"),
+            pytest.param({"exchange": Exchange(delivery_mode=1)}, {"exchange": ""}, 1, id="exchange-by-name"),
+            pytest.param({}, {"exchange": Exchange(delivery_mode=1)}, 1, id="of-the-exchange-of-the-message"),
+            pytest.param({}, {"delivery_mode": "transient"}, 1, id="by-name"),
+            pytest.param({"exchange": Exchange(delivery_mode=1)}, {"delivery_mode": "persistent"}, 2, id="both"),
+        ],
+    )
+    async def test_the_delivery_mode_is_persistent_unless_somebody_says_otherwise(self, producer, options, mode):
+        message = await _published(producer=producer, **options)
+        assert message.properties["delivery_mode"] == mode
+
+    @pytest.mark.parametrize(
+        ("body", "options", "encoding", "raw"),
+        [
+            pytest.param('{"a": 1}', {}, "utf-8", b'{"a": 1}', id="text"),
+            pytest.param("ä", {"content_encoding": "latin-1"}, "latin-1", b"\xe4", id="text-in-another-encoding"),
+            pytest.param(b"\x00\xff", {}, "binary", b"\x00\xff", id="bytes"),
+        ],
+    )
+    async def test_a_body_with_a_content_type_is_sent_as_it_is(self, body, options, encoding, raw):
+        message = await _published(body, content_type="application/x-mine", serializer="json", **options)
+        assert (message.content_type, message.content_encoding) == ("application/x-mine", encoding)
+        assert message.body == raw
+
+    @pytest.mark.parametrize("option", ["timeout", "confirm_timeout"])
+    async def test_a_publish_that_takes_too_long_raises(self, option):
+        async with Connection("memory://") as conn:
+            channel = await conn.default_channel()
+            channel.publish = lambda **kwargs: asyncio.sleep(60)
+            with pytest.raises(TimeoutError):
+                await conn.Producer().publish("x", routing_key="test_q", **{option: 0.01})
+
+    @pytest.mark.parametrize(
+        ("exchange", "expected"),
+        [
+            pytest.param(Exchange("ex", type="topic"), ("ex", "a.b"), id="topic"),
+            pytest.param(Exchange("fan", type="fanout"), ("fan", "a.b"), id="fanout"),
+            pytest.param("", ("", "test_q"), id="default"),
+        ],
+    )
+    async def test_a_message_knows_its_exchange_and_its_routing_key(self, exchange, expected):
+        queue = Queue("test_q", exchange, "a.#" if exchange else "")
+        async with Connection("memory://") as conn:
+            channel = await conn.default_channel()
+            await queue.declare(channel)
+            await conn.Producer().publish("x", exchange=exchange, routing_key=expected[1])
+            message = await queue.get(channel)
+        assert (message.delivery_info["exchange"], message.delivery_info["routing_key"]) == expected
+        assert "delivery_info" not in message.properties
+
+
+@pytest.mark.parametrize("make", [Producer, Consumer, lambda channel: SimpleQueue(channel, "test_q")])
+async def test_a_channel_can_take_the_place_of_the_connection(make):
+    async with Connection("memory://") as conn:
+        channel = await conn.channel()
+        user = make(channel)
+        assert await user._ensure_channel() is channel
+
+
 class test_Consumer:
     """Tests for Consumer class."""
+
+    async def test_no_ack_and_the_arguments_of_a_queue_are_honoured(self):
+        channel = RecordingChannel()
+        queues = [Queue("one", no_ack=True, consumer_arguments={"x-priority": 5}), Queue("two")]
+        await Consumer(channel, queues).consume()
+        await Consumer(channel, queues[:1], no_ack=False).consume()
+        await Consumer(channel, queues[1:]).consume(no_ack=True)
+        assert channel.consumer_options == [
+            {"no_ack": True, "arguments": {"x-priority": 5}},
+            {"no_ack": False},
+            {"no_ack": False, "arguments": {"x-priority": 5}},
+            {"no_ack": True},
+        ]
+
+    async def test_without_auto_declare_it_declares_nothing(self):
+        channel = RecordingChannel()
+        await Consumer(channel, [Queue("one")], auto_declare=False).consume()
+        assert (channel.declared, channel.consumed) == ([], ["one"])
+
+    async def test_a_subclass_can_receive_the_messages(self):
+        received = []
+
+        class Mine(Consumer):
+            no_ack = True
+
+            def receive(self, body, message):
+                received.append(body)
+
+        async with Connection("memory://") as conn:
+            await conn.Producer().publish({"a": 1}, routing_key="test_q")
+            async with Mine(conn, Queue("test_q")):
+                await conn.drain_events(timeout=1)
+        assert received == [{"a": 1}]
+
+    async def test_a_message_nobody_handles_is_an_error(self):
+        async with Connection("memory://") as conn:
+            await conn.Producer().publish("x", routing_key="test_q")
+            async with conn.Consumer([Queue("test_q")]):
+                with pytest.raises(NotImplementedError):
+                    await conn.drain_events(timeout=1)
+
+    @pytest.mark.parametrize("argument", ["callbacks", "on_message", "on_decode_error"])
+    async def test_a_plain_function_can_acknowledge(self, argument, caplog):
+        messages = []
+
+        def handle(*args):
+            message = next(arg for arg in args if isinstance(arg, Message))
+            messages.append(message)
+            message.ack()
+
+        options = {argument: [handle] if argument == "callbacks" else handle}
+        async with Connection("memory://") as conn:
+            body = {"content_type": "application/json"} if argument == "on_decode_error" else {}
+            await conn.Producer().publish("{truncated", routing_key="test_q", **body)
+            async with conn.Consumer([Queue("test_q")], **options):
+                await conn.drain_events(timeout=1)
+            assert [message.acknowledged for message in messages] == [True]
+            assert await Queue("test_q").get(conn) is None
+        assert "await" not in caplog.text
 
     def test_init_defaults(self):
         conn = Connection("memory://")
         q = Queue("test")
         c = Consumer(conn, queues=[q])
-        assert c._connection is conn
-        assert c._queues == [q]
-        assert c._callbacks == []
-        assert c._no_ack is False
+        assert c.connection is conn
+        assert c.queues == [q]
+        assert c.callbacks == []
+        assert not c.no_ack
+        assert c.auto_declare is True
+        assert c.accept is None
 
     def test_an_option_the_consumer_does_not_implement_is_rejected(self):
-        with pytest.raises(TypeError, match="auto_declare"):
-            Consumer(Connection("memory://"), queues=[Queue("test")], auto_declare=False)
+        with pytest.raises(TypeError, match="tag_prefix"):
+            Consumer(Connection("memory://"), queues=[Queue("test")], tag_prefix="a")
 
     def test_init_with_callbacks(self):
         conn = Connection("memory://")
@@ -145,7 +278,7 @@ class test_Consumer:
             pass
 
         c = Consumer(conn, queues=[], callbacks=[cb])
-        assert c._callbacks == [cb]
+        assert c.callbacks == [cb]
 
     def test_queues_property(self):
         conn = Connection("memory://")
@@ -263,6 +396,7 @@ class RecordingChannel:
         self.declared = []
         self.bound = []
         self.consumed = []
+        self.consumer_options = []
         self.cancelled = []
         self.ops = []
         self._tags = count()
@@ -277,8 +411,9 @@ class RecordingChannel:
     async def queue_bind(self, queue, exchange, routing_key="", arguments=None):
         self.bound.append((queue, exchange, routing_key))
 
-    async def basic_consume(self, queue, callback, consumer_tag=None, no_ack=False):
+    async def basic_consume(self, queue, callback, consumer_tag=None, **options):
         self.consumed.append(queue)
+        self.consumer_options.append(options)
         self.ops.append(("consume", queue))
         return f"tag-{next(self._tags)}"
 
@@ -465,6 +600,10 @@ class test_Consumer_accept:
         )
         assert received == []
         assert [type(exc) for exc in errors] == [ContentDisallowed]
+
+    async def test_an_empty_list_accepts_nothing(self):
+        with pytest.raises(ContentDisallowed):
+            await self._consume(serializer="json", accept=[])
 
     async def test_a_raw_on_message_callback_still_gets_the_restriction(self):
         seen = []

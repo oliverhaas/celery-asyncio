@@ -6,7 +6,9 @@ from queue import Empty
 from typing import TYPE_CHECKING, Any
 
 from .entity import Exchange, Queue
+from .messaging import Producer, connection_and_channel
 from .serialization import prepare_accept_content
+from .utils.awaiting import must_await
 
 if TYPE_CHECKING:
     from .connection import Connection
@@ -29,10 +31,11 @@ class SimpleQueue:
             await message.ack()
 
     Arguments:
-        connection: The connection to use.
+        connection: The connection to use, or a channel.
         name: Queue name (also used as exchange and routing key).
         no_ack: Don't require message acknowledgment.
         queue_opts: Options passed to Queue declaration.
+        queue_args: The `queue_arguments` of the queue.
         exchange_opts: Options passed to Exchange declaration.
         serializer: Default serializer for messages.
         compression: Default compression for messages.
@@ -42,24 +45,28 @@ class SimpleQueue:
     Empty = Empty
     no_ack: bool = False
     queue_opts: dict = {}
+    queue_args: dict = {}
     exchange_opts: dict = {"type": "direct"}
 
     def __init__(
         self,
-        connection: Connection,
+        connection: Connection | Channel,
         name: str | Queue,
         no_ack: bool | None = None,
         queue_opts: dict | None = None,
+        queue_args: dict | None = None,
         exchange_opts: dict | None = None,
         serializer: str | None = None,
         compression: str | None = None,
         accept: list[str] | None = None,
+        *,
         channel: Channel | None = None,
     ):
-        self._connection = connection
-        self._channel = channel
+        self._connection: Connection
+        self._channel: Channel | None
+        self._connection, self._channel = connection_and_channel(connection, channel)
         # As for a producer: the default channel is another one after a reconnect.
-        self._use_default_channel = channel is None
+        self._use_default_channel = self._channel is None
         self._buffer: deque[Message] = deque()
         self._consuming = False
         self._consumer_tag: str | None = None
@@ -68,7 +75,11 @@ class SimpleQueue:
             no_ack = self.no_ack
         self._no_ack = no_ack
 
-        _queue_opts = dict(self.queue_opts, **(queue_opts or {}))
+        _queue_opts: dict[str, Any] = {
+            "queue_arguments": {**self.queue_args, **(queue_args or {})},
+            **self.queue_opts,
+            **(queue_opts or {}),
+        }
         _exchange_opts = dict(self.exchange_opts, **(exchange_opts or {}))
 
         if isinstance(name, Queue):
@@ -137,6 +148,7 @@ class SimpleQueue:
             message.accept = self._accept
         self._buffer.append(message)
 
+    @must_await
     async def put(
         self,
         message: Any,
@@ -158,8 +170,6 @@ class SimpleQueue:
         """
         await self._declare()
 
-        from .messaging import Producer
-
         producer = Producer(
             self._connection,
             channel=None if self._use_default_channel else self._channel,
@@ -175,6 +185,7 @@ class SimpleQueue:
             **kwargs,
         )
 
+    @must_await
     async def get(
         self,
         block: bool = True,
@@ -218,6 +229,7 @@ class SimpleQueue:
                 elapsed = asyncio.get_event_loop().time() - start_time
                 remaining = timeout - elapsed
 
+    @must_await
     async def get_nowait(self) -> Message:
         """Get a message without blocking.
 
@@ -246,6 +258,7 @@ class SimpleQueue:
 
         return message
 
+    @must_await
     async def clear(self) -> int:
         """Purge all messages from the queue.
 
@@ -256,6 +269,7 @@ class SimpleQueue:
         channel = await self._ensure_channel()
         return await channel.queue_purge(self._queue.name)
 
+    @must_await
     async def qsize(self) -> int:
         """Get the approximate number of messages in the queue.
 
@@ -267,6 +281,7 @@ class SimpleQueue:
             "qsize() is not supported in a transport-agnostic way. Use transport-specific APIs to query queue depth.",
         )
 
+    @must_await
     async def close(self) -> None:
         """Close the simple queue."""
         if self._consumer_tag and self._channel:
@@ -309,5 +324,6 @@ class SimpleBuffer(SimpleQueue):
     exchange_opts: dict = {
         "type": "direct",
         "durable": False,
+        "delivery_mode": "transient",
         "auto_delete": True,
     }
