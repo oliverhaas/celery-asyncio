@@ -414,6 +414,52 @@ Then start as usual:
 celery -A myapp flower
 ```
 
+## kombu used directly
+
+`Connection`, `Producer`, `Consumer`, `Exchange`, `Queue`, `SimpleQueue` and
+`ConsumerMixin` keep their names, options and results, but each call that
+reaches the broker is a coroutine:
+
+```python
+# Before
+producer.publish({"hello": "world"}, exchange=exchange, routing_key="a.b")
+
+# After
+await producer.publish({"hello": "world"}, exchange=exchange, routing_key="a.b")
+```
+
+A call without `await` does nothing, and logs an error with its file and line.
+Only a plain function that a consumer calls may leave it out for
+`message.ack()`, `reject()` and `requeue()`: the consumer awaits them when the
+function returns.
+
+These parts are not there:
+
+- The pools: `kombu.pools`, `kombu.connections`, `kombu.producers` and
+  `Connection.Pool()`. The tasks of an event loop share one `Connection`, and an
+  app opens a new one in a forked process. `kombu.pools.reset()` does nothing
+- All arguments of `Connection` but the URL and `transport_options`. The user,
+  the password, the port and the virtual host belong into the URL, `ssl` and
+  `heartbeat` into `transport_options`
+- `Connection.ensure()`, `autoretry()`, `heartbeat_check()` and
+  `get_manager()`. A `Producer` retries with `publish(retry=True)`, and the
+  transports send the heartbeats
+- `Exchange.publish()`, `Queue.consume()` and `Queue.queue_declare()`: use a
+  `Producer`, a `Consumer` and `Queue.declare()`
+- `on_declared` of a `Queue` and `tag_prefix` of a `Consumer`, which raise a
+  `TypeError`. `nowait` is accepted, but the answer is always awaited
+- `len()` and `qsize()` of a `SimpleQueue`: only the tools of the broker can tell
+  how many messages wait
+- `ConsumerProducerMixin`, `itermessages()`, `collect_replies()` and the modules
+  `kombu.abstract`, `kombu.compat`, `kombu.resource`, `kombu.utils.amq_manager`
+  and `kombu.utils.eventio`
+- What only kombu itself used, such as `kombu.message.IS_PYPY`
+
+The first argument of `declare()`, `get()`, `purge()` and `delete()` of an
+exchange or a queue is the channel or the connection. After
+`queue = queue.bind(channel)` it can be left out. Two queues that differ only in
+a limit such as `max_priority` are not equal.
+
 ## What's removed
 
 - prefork pool, replaced by asyncio + thread pool

@@ -13,18 +13,18 @@
 [[difference]]
 cause = "Calls of kombu that reach the broker are coroutines"
 kind = "deliberate"
-reason = "kombu is asyncio here, so these calls have to be awaited."
+reason = "kombu is asyncio here, so these calls have to be awaited. One without await does nothing and logs an error."
 docs = "getting-started/migration.md#What changed"
 api = '''
 kombu.common.QoS.{set,update}: became async
 kombu.common.{eventloop,maybe_declare}: became async
 kombu.connection.Connection.{channel,close,connect,drain_events,ensure_connection,release}: became async
-kombu.entity.Exchange.declare: became async
-kombu.entity.Queue.{bind,declare,delete,get,purge}: became async
+kombu.entity.Exchange.{declare,delete}: became async
+kombu.entity.Queue.{bind_to,declare,delete,get,purge,queue_bind,queue_unbind,unbind_from}: became async
 kombu.entity.binding.{bind,declare,unbind}: became async
 kombu.message.Message.{ack,ack_log_error,reject,reject_log_error,requeue}: became async
-kombu.messaging.Consumer.{cancel,cancel_by_queue,close,consume,declare,purge,qos}: became async
-kombu.messaging.Producer.{close,declare,publish,revive}: became async
+kombu.messaging.Consumer.{cancel,cancel_by_queue,close,consume,declare,purge,qos,receive}: became async
+kombu.messaging.Producer.{close,declare,maybe_declare,publish,release,revive}: became async
 kombu.mixins.ConsumerMixin.{Consumer,consume,consumer_context,establish_connection,extra_context,
     on_connection_revived,on_consume_end,on_consume_ready,on_decode_error,on_iteration,run}: became async
 kombu.pidbox.Mailbox.{abcast,call,cast,multi_call}: became async
@@ -336,7 +336,7 @@ kombu.transport.base.Transport.{Management,as_uri,can_parse_url,client,close_cha
 kombu.transport.base.{Implements,Management,Message,RABBITMQ_QUEUE_ARGUMENTS,StdChannel,
     default_transport_capabilities,to_rabbitmq_queue_arguments}: gone
 kombu.transport.filesystem.Channel.__init__: parameter connection gone
-kombu.transport.filesystem.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack
+kombu.transport.filesystem.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack, arguments
 kombu.transport.filesystem.Channel.basic_qos: parameters prefetch_size, apply_global gone
 kombu.transport.filesystem.Channel.drain_events: parameter callback gone
 kombu.transport.filesystem.Channel.exchange_delete: parameters if_unused, nowait gone
@@ -360,7 +360,7 @@ kombu.transport.filesystem.exchange_queue_t.pattern: gone
 kombu.transport.filesystem.{LOCK_EX,LOCK_SH,WIN_RESERVED_NAMES,bytes_to_str,cached_property,dumps,loads,lock,
     str_to_bytes,unlock}: gone
 kombu.transport.memory.Channel.__init__: parameter connection gone
-kombu.transport.memory.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack
+kombu.transport.memory.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack, arguments
 kombu.transport.memory.Channel.basic_qos: parameters prefetch_size, apply_global gone
 kombu.transport.memory.Channel.drain_events: parameter callback gone
 kombu.transport.memory.Channel.exchange_delete: parameters if_unused, nowait gone
@@ -436,7 +436,7 @@ api = '''
 kombu.common.{collect_replies,drain_consumer,ignore_errors,itermessages,send_reply}: gone
 kombu.connection.Connection.qos_semantics_matches_spec: gone
 kombu.connection.ssl_available: gone
-kombu.exceptions.{ChannelLimitExceeded,ConnectionLimitExceeded,HttpError,LimitExceeded,NotBoundError,ResourceError,
+kombu.exceptions.{ChannelLimitExceeded,ConnectionLimitExceeded,HttpError,LimitExceeded,ResourceError,
     VersionMismatch}: gone
 kombu.log.{DISABLE_TRACEBACKS,Log,LogMixin,get_loglevel,naive_format_parts,safeify_format,setup_logging}: gone
 kombu.messaging.Consumer.recover: gone
@@ -461,12 +461,15 @@ kombu.utils.{collections,div,scheduling,time}: module gone
 cause = "kombu constructors take only what they implement"
 kind = "deliberate"
 reason = "An option that has no effect here is a TypeError instead of being dropped."
-docs = "reference/changelog.md#v6.0.0a6"
+docs = "getting-started/migration.md#kombu used directly"
 api = '''
 kombu.entity.Exchange.__init__: no longer takes **kwargs
 kombu.entity.Queue.__init__: no longer takes **kwargs
 kombu.message.Message.__init__: no longer takes **kwargs
-kombu.messaging.Consumer.__init__: parameters auto_declare, tag_prefix gone
+kombu.entity.Queue.__init__: parameter on_declared gone
+kombu.entity.Queue.on_declared: gone
+kombu.messaging.Consumer.__init__: parameter tag_prefix gone
+kombu.messaging.Consumer.tag_prefix: gone
 '''
 
 [[difference]]
@@ -694,41 +697,6 @@ celery.worker.state.task_scheduled: parameters add_request, add_scheduled_reques
 '''
 
 [[difference]]
-cause = "Producer.publish() ignores options for the message without a word"
-kind = "bug"
-reason = "content_type, content_encoding, mandatory, immediate and the timeouts land in **kwargs and have no effect (S13 of the compatibility report)."
-api = '''
-kombu.messaging.Producer.publish: parameters mandatory, immediate, content_type, content_encoding, timeout, confirm_timeout gone, swallowed by **kwargs
-'''
-behaviour = '''
-messages from a producer to a consumer [a text] content_type: gone
-messages from a producer to a consumer [bytes] {content_encoding,content_type}: gone
-'''
-
-[[difference]]
-cause = "A queue cannot have several bindings"
-kind = "bug"
-reason = "Queue(name, [binding(...), binding(...)]) from the routing guide of Celery fails later with an AttributeError, and bindings= is a TypeError (L6 of the compatibility report)."
-api = '''
-kombu.entity.Queue.__init__: parameters bindings, on_declared gone
-kombu.entity.Queue.{bindings,on_declared}: gone
-'''
-
-[[difference]]
-cause = "Broadcast() ignores its alias"
-kind = "bug"
-reason = "A route to the queue by its name makes a plain queue, so only one worker gets the task (S14 of the compatibility report)."
-api = '''
-kombu.common.Broadcast.__init__: parameter alias gone, swallowed by **kwargs
-'''
-behaviour = '''
-message for a queue that all workers have [Broadcast] exchange: 'all' -> ''
-message for a queue that all workers have [Broadcast] routing_key: celery -> all
-queues [Broadcast, queue] alias: gone
-queues [Broadcast, queue] routing_key: new, q
-'''
-
-[[difference]]
 cause = "Commands that classic Celery gets wrong"
 kind = "deliberate"
 reason = "No transport here can list bindings, --json prints only JSON, and the detached worker does not get --uid and --gid a second time."
@@ -750,52 +718,6 @@ behaviour = '''
 celery purge [n] output: ['WARNING:This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: n', 'Aborted!'] -> ['WARNING: This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: n', 'Aborted!']
 celery purge [y] output: ['WARNING:This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: y', 'Purged 1 message from 1 known task queue.'] -> ['WARNING: This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: y', 'Purged 1 message from 1 known task queue.']
 the loader [the loader of an app] cmdline_config_parser, beat: raises KeyError -> {'beat_cron_starting_deadline': 60}
-'''
-
-[[difference]]
-cause = "The delivery mode of a kombu producer"
-kind = "bug"
-reason = "Producer.publish() sends no delivery mode, so RabbitMQ keeps the message in memory only and loses it at a restart (S13 of the compatibility report). The documented names transient and persistent are not translated and raise a ValueError on RabbitMQ (L5)."
-behaviour = '''
-messages from a producer to a consumer [a dict] property delivery_mode: gone
-messages from a producer to a consumer [transient] property delivery_mode: 1 -> transient
-task_default_delivery_mode, message of a task at the broker ['transient'] delivery_mode: 1 -> transient
-'''
-
-[[difference]]
-cause = "A message does not know its exchange and its routing key"
-kind = "bug"
-reason = "All transports but amqp give the name of the queue as the routing key, so the consumer of a topic exchange cannot see what the message is about."
-behaviour = '''
-messages from a producer to a consumer [a dict] exchange: 'e' -> ''
-messages from a producer to a consumer [a dict] routing_key: k -> a
-'''
-
-[[difference]]
-cause = "Queues are equal if only their names are"
-kind = "bug"
-reason = "Queue('a', routing_key='x') == Queue('a', routing_key='y') here. An exchange ignores its delivery mode in the same way."
-behaviour = '''
-exchanges [equality] delivery_mode: False -> True
-queues [equality] {not durable,other exchange,other routing key,queue_arguments}: False -> True
-'''
-
-[[difference]]
-cause = "Queue() writes its limits into the dict of the caller"
-kind = "bug"
-reason = "Queue(queue_arguments=d, max_priority=3) changes d, so a second queue that gets it has the limits too (S20 of the compatibility report)."
-behaviour = '''
-queues [arguments of the caller] x-expires: new, 5000
-queues [arguments of the caller] x-max-priority: new, 3
-'''
-
-[[difference]]
-cause = "control.add_consumer() refuses options of a queue"
-kind = "bug"
-reason = "Queue() does not know options such as queue_durable, so the worker answers with a TypeError and does not consume (S18 of the compatibility report)."
-behaviour = '''
-tasks in a queue that is added while the worker runs [options] answer of the worker: ['ok'] -> ['error']
-tasks in a queue that is added while the worker runs [options] result: 3 -> raises celery.exceptions.TimeoutError
 '''
 
 [[difference]]
@@ -863,17 +785,15 @@ canvas on a worker [a failing chord]: ChordError -> KeyError
 [[difference]]
 cause = "What a worker answers to remote control"
 kind = "undecided"
-reason = "Tools such as Flower read these replies. The fields about the broker are fewer, a queue does not show its bindings, and what is not set is {} or False, or None instead of 0 for a priority."
+reason = "Tools such as Flower read these replies. What is not set is {} or False, or None instead of 0 for a priority, and the broker does not show options that a connection does not have here."
 behaviour = '''
-replies to app.control.inspect() [active_queues] compat bindings: gone
 replies to app.control.inspect() [active_queues] compat exchange arguments: None -> {}
-replies to app.control.inspect() [active_queues] compat exchange passive: gone
 replies to app.control.inspect() [active_queues] compat no_declare: None -> False
 replies to app.control.inspect() [active_queues] compat {binding_arguments,consumer_arguments,queue_arguments}: None -> {}
 replies to app.control.inspect() [query_task] later scheduled delivery_info priority: 0 -> None
 replies to app.control.inspect() [scheduled] later request delivery_info priority: 0 -> None
-replies to app.control.inspect() [stats] broker {alternates,connect_timeout,credential_provider,failover_strategy,heartbeat,insist,
-    login_method,ssl,transport_options,uri_prefix,userid,virtual_host}: gone
+replies to app.control.inspect() [stats] broker {alternates,connect_timeout,credential_provider,failover_strategy,insist,
+    login_method,transport_options,uri_prefix}: gone
 replies to app.control.inspect() [stats] broker {driver_name,driver_type,uri}: new, str
 replies to app.control.inspect() [stats] broker is_connected: new, bool
 '''
@@ -938,22 +858,21 @@ celery.contrib.{rdb,sphinx}: module gone
 
 [[difference]]
 cause = "kombu used directly: attributes and methods of a connection"
-kind = "undecided"
-reason = "Decision 7 of the compatibility report: is kombu used directly part of the promise?"
+kind = "deliberate"
+reason = "Pools, retries and heartbeats are the business of the transports here, and one connection has one event loop."
+docs = "getting-started/migration.md#kombu used directly"
 api = '''
-kombu.connection.Connection.Consumer: default of queues: None -> none, now required
-kombu.connection.Connection.SimpleQueue: parameter queue_args gone, swallowed by **kwargs
+kombu.connection.Connection.SimpleBuffer: parameters no_ack, queue_opts, queue_args, exchange_opts, channel gone, swallowed by **kwargs
 kombu.connection.Connection.__init__: default of hostname: 'localhost' -> 'redis://localhost:6379'
-kombu.connection.Connection.as_uri: parameters mask, getfields gone
+kombu.connection.Connection.as_uri: parameter getfields gone
 kombu.connection.Connection.default_channel: property -> method
-kombu.connection.Connection.{ChannelPool,Pool,SimpleBuffer,__copy__,__reduce__,alt,autoretry,collect,
+kombu.connection.Connection.{ChannelPool,Pool,__copy__,__reduce__,alt,autoretry,collect,
     completes_cycle,connect_timeout,connection,create_transport,credential_provider,cycle,declared_entities,ensure,
-    failover_strategies,failover_strategy,get_heartbeat_interval,get_manager,get_transport_cls,heartbeat,
-    heartbeat_check,host,hostname,insist,login_method,manager,maybe_close_channel,maybe_switch_next,password,port,
-    recoverable_channel_errors,recoverable_connection_errors,resolve_aliases,revive,ssl,supports_heartbeats,switch,
-    transport_cls,transport_options,uri_prefix,userid,virtual_host}: gone
+    failover_strategies,failover_strategy,get_heartbeat_interval,get_manager,get_transport_cls,
+    heartbeat_check,insist,login_method,manager,maybe_close_channel,maybe_switch_next,recoverable_channel_errors,
+    resolve_aliases,revive,supports_heartbeats,switch,uri_prefix}: gone
 kombu.connection.Connection.{Consumer,Producer,ensure_connection}: no longer takes *args
-kombu.connection.Connection.{channel_errors,connection_errors}: can no longer be set
+kombu.connection.Connection.{channel_errors,connection_errors,recoverable_connection_errors}: can no longer be set
 kombu.connection.Connection.{drain_events,ensure_connection}: no longer takes **kwargs
 kombu.connection.{CERT_NONE,ChannelPool,ConnectionPool,PooledConnection,failover_strategies,is_connection,
     maybe_channel,resolve_aliases}: gone
@@ -961,97 +880,83 @@ kombu.connection.{CERT_NONE,ChannelPool,ConnectionPool,PooledConnection,failover
 
 [[difference]]
 cause = "kombu used directly: exchanges, queues and bindings"
-kind = "undecided"
-reason = "Decision 7 of the compatibility report: is kombu used directly part of the promise?"
+kind = "deliberate"
+reason = "Calls take the channel first, an exchange does not send messages itself, and the limits of a queue are part of its arguments."
+docs = "getting-started/migration.md#kombu used directly"
 api = '''
-kombu.entity.Exchange.__init__: default of type: '' -> 'direct'
-kombu.entity.Exchange.__init__: positional order: self, name, type, channel -> self, name, type, durable, auto_delete, delivery_mode, arguments, no_declare, channel
-kombu.entity.Exchange.declare: parameters nowait, passive gone
-kombu.entity.Exchange.{Message,__call__,__copy__,__reduce__,as_dict,attrs,bind_to,binding,channel,delete,is_bound,
-    maybe_bind,passive,publish,revive,unbind_from,when_bound}: gone
-kombu.entity.Queue.__init__: positional order: self, name, exchange, routing_key, channel, bindings, on_declared -> self, name, exchange, routing_key, durable, exclusive, auto_delete, queue_arguments, binding_arguments, consumer_arguments, no_declare, expires, message_ttl, max_length, max_length_bytes, max_priority, no_ack, channel, alias
+kombu.entity.Exchange.declare: parameter passive gone
+kombu.entity.Exchange.delete: parameter if_unused gone
+kombu.entity.Exchange.{Message,__copy__,__reduce__,bind_to,publish,revive,unbind_from,when_bound}: gone
+kombu.entity.Exchange.{declare,delete}: parameter nowait is now keyword-only
 kombu.entity.Queue.delete: positional order: self, if_unused, if_empty, nowait -> self, channel, if_unused, if_empty
 kombu.entity.Queue.from_dict: parameter queue renamed to name
 kombu.entity.Queue.get: positional order: self, no_ack, accept -> self, channel, no_ack, accept
-kombu.entity.Queue.{ContentDisallowed,__call__,__copy__,__reduce__,attrs,bind_to,cancel,channel,consume,is_bound,
-    maybe_bind,queue_bind,queue_declare,queue_unbind,revive,unbind_from,when_bound}: gone
-kombu.entity.Queue.{declare,delete,purge}: parameter nowait gone
-kombu.entity.binding.{__copy__,__reduce__,as_dict,attrs}: gone
-kombu.entity.binding.{bind,declare,unbind}: parameter nowait gone
+kombu.entity.Queue.{ContentDisallowed,__copy__,__reduce__,cancel,consume,queue_declare,revive,when_bound}: gone
+kombu.entity.Queue.{bind_to,declare,delete,purge,queue_bind,queue_unbind,
+    unbind_from}: parameter nowait is now keyword-only
+kombu.entity.Queue.{bind_to,queue_unbind,unbind_from}: parameter channel is now keyword-only
+kombu.entity.binding.{__copy__,__reduce__}: gone
+kombu.entity.binding.{bind,declare,unbind}: parameter nowait is now keyword-only
 kombu.entity.binding: base class kombu.abstract.Object gone
 kombu.entity.{Exchange,Queue}: base class kombu.abstract.MaybeChannelBound gone
 kombu.entity.{INTERNAL_EXCHANGE_PREFIX,pretty_bindings}: gone
 '''
 behaviour = '''
 exchanges [defaults] arguments: None -> {}
-exchanges [text]: ['Exchange a(topic)', '<unbound Exchange a(topic)>'] -> ["Exchange 'a'(topic)", "<Exchange 'a' type=topic>"]
-queues [as_dict] bindings: gone
 queues [defaults] {binding_arguments,consumer_arguments,queue_arguments}: None -> {}
 queues [defaults] exchange: '' -> None
 queues [defaults] no_declare: None -> False
 queues [defaults] routing_key: '' -> 'a'
-queues [text]: ['<unbound Queue a -> <unbound Exchange e(direct)> -> k>', '<unbound Queue a -> <unbound Exchange e(direct)> -> k>'] -> ["Queue 'a'", "<Queue 'a'>"]
+queues [Broadcast, queue] routing_key: new, q
+queues [equality] max_priority: True -> False
 '''
 
 [[difference]]
-cause = "kombu used directly: producers and consumers take a connection first, not a channel"
-kind = "undecided"
-reason = "Decision 7 of the compatibility report. Producer(channel) and Consumer(channel, ...) as in the kombu docs fail."
+cause = "kombu used directly: producers and consumers"
+kind = "deliberate"
+reason = "The first argument is a channel or a connection. SimpleQueue does not show what it is made of."
+docs = "getting-started/migration.md#kombu used directly"
 api = '''
-kombu.messaging.Consumer.__init__: default of no_ack: None -> False
-kombu.messaging.Consumer.__init__: new required parameter connection
-kombu.messaging.Consumer.__init__: positional order: self, channel, queues, no_ack, auto_declare, callbacks, on_decode_error, on_message, accept, prefetch_count, tag_prefix -> self, connection, queues, channel, callbacks, no_ack, accept, prefetch_count, on_message, on_decode_error
-kombu.messaging.Consumer.consume: parameter no_ack gone
-kombu.messaging.Consumer.consuming_from: parameter queue renamed to queue_name
+kombu.messaging.Consumer.__init__: parameter channel is now keyword-only
+kombu.messaging.Consumer.__init__: positional order: self, channel, queues, no_ack, auto_declare, callbacks, on_decode_error, on_message, accept, prefetch_count, tag_prefix -> self, connection, queues, no_ack, auto_declare, callbacks, on_decode_error, on_message, accept, prefetch_count
 kombu.messaging.Consumer.qos: parameters prefetch_size, apply_global gone
-kombu.messaging.Consumer.queues: can no longer be set
-kombu.messaging.Consumer.{ContentDisallowed,accept,auto_declare,callbacks,channel,connection,flow,no_ack,on_message,
-    prefetch_count,receive,revive,tag_prefix}: gone
-kombu.messaging.Producer.__init__: new required parameter connection
-kombu.messaging.Producer.__init__: parameter on_return gone
-kombu.messaging.Producer.__init__: positional order: self, channel, exchange, routing_key, serializer, auto_declare, compression, on_return -> self, connection, channel, exchange, routing_key, serializer, compression, auto_declare
+kombu.messaging.Consumer.{ContentDisallowed,flow,revive}: gone
+kombu.messaging.Producer.__init__: parameter channel is now keyword-only
+kombu.messaging.Producer.__init__: positional order: self, channel, exchange, routing_key, serializer, auto_declare, compression, on_return -> self, connection, exchange, routing_key, serializer, auto_declare, compression, on_return
+kombu.messaging.Producer.__reduce__: gone
+kombu.messaging.Producer.channel: can no longer be set
+kombu.messaging.Producer.maybe_declare: no longer takes **kwargs
+kombu.messaging.Producer.maybe_declare: parameter retry gone
 kombu.messaging.Producer.publish: default of priority: 0 -> None
-kombu.messaging.Producer.publish: positional order: self, body, routing_key, delivery_mode, mandatory, immediate, priority, content_type, content_encoding, serializer, headers, compression, exchange, retry, retry_policy, declare, expiration, timeout, confirm_timeout -> self, body, routing_key, exchange, serializer, compression, headers, priority, expiration, delivery_mode, declare, retry, retry_policy
 kombu.messaging.Producer.revive: parameter channel gone
-kombu.messaging.Producer.{__reduce__,channel,connection,maybe_declare,on_return,release}: gone
 kombu.mixins.ConsumerMixin.get_consumers: parameter Consumer renamed to ConsumerFactory
 kombu.mixins.ConsumerMixin.{channel_errors,connection_errors}: gone
 kombu.simple.SimpleBase: gone
-kombu.simple.SimpleBuffer.exchange_opts: value dict('auto_delete': True, 'delivery_mode': 'transient', 'durable': False) -> dict('auto_delete': True, 'durable': False, 'type': 'direct')
+kombu.simple.SimpleBuffer.exchange_opts: value dict('auto_delete': True, 'delivery_mode': 'transient', 'durable': False) -> dict('auto_delete': True, 'delivery_mode': 'transient', 'durable': False, 'type': 'direct')
 kombu.simple.SimpleQueue.__init__: new required parameter connection
-kombu.simple.SimpleQueue.__init__: parameter queue_args gone
-kombu.simple.SimpleQueue.__init__: positional order: self, channel, name, no_ack, queue_opts, queue_args, exchange_opts, serializer, compression, accept -> self, connection, name, no_ack, queue_opts, exchange_opts, serializer, compression, accept, channel
-kombu.simple.SimpleQueue.{__bool__,__len__,buffer,channel,consumer,producer,queue,queue_args}: gone
+kombu.simple.SimpleQueue.__init__: parameter channel is now keyword-only
+kombu.simple.SimpleQueue.__init__: positional order: self, channel, name, no_ack, queue_opts, queue_args, exchange_opts, serializer, compression, accept -> self, connection, name, no_ack, queue_opts, queue_args, exchange_opts, serializer, compression, accept
+kombu.simple.SimpleQueue.{__bool__,__len__,buffer,channel,consumer,producer,queue}: gone
 kombu.simple.{SimpleBuffer,SimpleQueue}: base class kombu.simple.SimpleBase gone
 '''
 
 [[difference]]
 cause = "kombu used directly: pools, helpers and old modules"
-kind = "undecided"
-reason = "Decision 7 of the compatibility report: is kombu used directly part of the promise?"
+kind = "deliberate"
+reason = "One connection is shared by all tasks of an event loop, so there is nothing to pool."
+docs = "getting-started/migration.md#kombu used directly"
 api = '''
 kombu.common.Broadcast: base class kombu.abstract.MaybeChannelBound gone
-kombu.common.Broadcast.attrs: gone
 kombu.common.maybe_declare: no longer takes **kwargs
 kombu.common.maybe_declare: parameter retry gone
 kombu.common.{declaration_cached,insured,revive_connection,serializers}: gone
-kombu.exceptions.TimeoutError: gone
 kombu.exceptions.{ChannelError,ConnectionError,InconsistencyError}: base class amqp.exceptions.AMQPError gone
 kombu.pidbox.Node.__init__: default of mailbox: None -> none, now required
 kombu.pidbox.Node.__init__: parameter mailbox is now keyword-only
-kombu.{abstract,compat,pools,resource}: module gone
-kombu.{connections,producers,uuid}: gone
-'''
-
-[[difference]]
-cause = "Helpers of kombu that are gone without a word in the docs"
-kind = "undecided"
-reason = "Are they part of the promise? If not, one line in the migration guide settles all of them."
-api = '''
-kombu.compression.brotli: gone
-kombu.message.IS_PYPY: gone
-kombu.serialization.prepare_accept_content: parameter name_to_type gone
-kombu.utils.{amq_manager,eventio}: module gone
+kombu.pools.{Connections,PoolGroup,ProducerPool,Producers,connections,disable_limit_protection,get_limit,producers,
+    register_group,set_limit,use_global_limit}: gone
+kombu.{abstract,compat,resource}: module gone
+kombu.{connections,producers}: gone
 '''
 
 [[difference]]
@@ -1156,4 +1061,16 @@ the configuration as text and as a table [an app] {humanize,table} broker_url: '
 the configuration as text and as a table [an app] {humanize,table} result_backend: 'cache+memory://' -> 'cache+memory:///'
 the content of messages, encoding and trust [pickle, accepted by its name]: raises ContentDisallowed -> ['list', 'list(1)']
 what sets of results can do [a set] then: [] -> [2]
+'''
+
+[[difference]]
+cause = "Helpers of kombu that are gone"
+kind = "deliberate"
+reason = "Only kombu itself used them."
+docs = "getting-started/migration.md#kombu used directly"
+api = '''
+kombu.compression.brotli: gone
+kombu.message.IS_PYPY: gone
+kombu.serialization.prepare_accept_content: parameter name_to_type gone
+kombu.utils.{amq_manager,eventio}: module gone
 '''
