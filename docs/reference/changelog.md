@@ -1,5 +1,904 @@
 # Changelog
 
+## Unreleased
+
+### Read before you upgrade
+
+- `broker_use_ssl`, `broker_user`, `broker_password`, `broker_vhost`,
+  `broker_port`, `broker_transport` and `broker_login_method` were ignored, so
+  the app connected without TLS, as `guest`, to the vhost `/`. They work again,
+  and the broker URL wins where it says the same. For PostgreSQL, the login has
+  to be in the URL
+- The body of a chord whose header task failed, its errbacks and the results
+  that wait for the body get a `ChordError` again, as in Celery: `Dependency
+  <id> raised ValueError('boom')`. They got the error of the header task
+  itself. That error is now the `__cause__` of the `ChordError`, also after a
+  result backend with JSON or pickle has stored it. `get()` still raises the
+  error of the header task when the result has its parents, as it checks them
+  first. An errback that handled the type of that error must look at
+  `exc.__cause__`
+- A worker ends with exit code 1 once it has tried to reach the broker
+  `broker_connection_max_retries` times, as in Celery. It began the retries
+  again, so the setting did nothing. With the default of 100 this takes about
+  47 minutes. Without a supervisor that starts the worker again, set it to
+  `None` for no limit
+- Tasks that wait for their `rate_limit` no longer take the prefetch slots of
+  other tasks. A burst of them stopped the worker from running anything else
+  until the rate let them go. The worker now sets up to 4 times its prefetch
+  count of them aside, 176 with the default pool, and logs a warning when there
+  are more. Give them a queue and a worker of their own then, or set
+  `worker_eta_task_limit` to the number that the worker may hold. The tasks
+  that a worker holds are not there for other workers, take memory, and on
+  RabbitMQ go back to the queue after 30 minutes, so a high number has a price
+- Messages that a `kombu.Producer` sends are persistent unless they or their
+  exchange say something else, as in kombu 5. RabbitMQ lost them at a restart.
+  `delivery_mode="transient"` sends one as before
+- `Queue.bind(channel)` returns a copy of the queue that is bound to the
+  channel, as in kombu 5. `await queue.queue_bind(channel)` makes the binding
+  at the broker, which `declare()` does too. `bind_to_channel()` is gone
+- The positional arguments of `Producer`, `Producer.publish()`, `Consumer`,
+  `Exchange`, `Queue` and `SimpleQueue` have the order of kombu 5. `Producer`
+  and `Consumer` take a channel or a connection first
+- A `kombu.Producer` sends text without a serializer as `text/plain`, and bytes
+  as `application/data`, as in kombu 5. Both were JSON. A consumer that accepts
+  only JSON refuses the text: let it accept `text/plain` before you upgrade the
+  producers, or name the serializer in `publish()`
+- A task that was routed to a `Broadcast` queue by its name went into an
+  ordinary queue of that name, which no worker reads any more. Let the old
+  workers empty that queue before the upgrade
+- The RabbitMQ transport raises `ValueError` for an option in `ssl` that it
+  cannot use, such as `ciphers`, `ssl_version`, `check_hostname` or
+  `server_hostname`, and for a `cert_reqs` that does not exist. It dropped the
+  option without a word, and now the worker does not start. Pass an
+  `ssl.SSLContext` instead
+- A `Channel` of the RabbitMQ transport uses up to four AMQP channels: one for
+  its consumers, one for declares, and two for publishes. A worker opens about
+  11 in all, where it had 4. Raise the `max-channels` limit of the RabbitMQ
+  user if it is smaller
+- With a quorum queue and more than one topic exchange, a queue whose key
+  starts with `#` or `*` can get a copy of the delayed tasks for another one of
+  the exchanges, as with Celery 5.x
+- A broker or result backend URL with `valkeys://` checks that the certificate
+  of the server has the name of its host, as `rediss://` does. Add
+  `?ssl_check_hostname=false` if it does not
+- A Valkey/Redis user with ACL rules needs more permissions, or it can no
+  longer publish: the keys `_kombu.*` (before, `_kombu.binding.*`) and the
+  commands `TIME`, `ZSCORE`, `ZMSCORE`, `ZREMRANGEBYRANK`, `SCAN` and `RENAME`.
+  Change the rules before the upgrade. The configuration page has all keys and
+  commands
+
+### Added
+
+#### Settings, commands and old names
+
+- `import celery` warns when `celery` or `kombu` from PyPI was in the same
+  folder before celery-asyncio was installed. The two overwrite each other's
+  files, and packages such as django-celery-beat pull them in. If they were
+  installed last, the warning is overwritten too, so check that `python -c
+  "import celery; print(celery.__version__)"` prints a version that starts with
+  6. The migration guide says how to keep them out
+- `adelay_on_commit()` and `aapply_async_on_commit()` of Django tasks, for
+  async tasks and views, where Django stops the sync forms with
+  `SynchronousOnlyOperation`
+
+#### Sending tasks
+
+- `broker_failover_strategy` is back: `"round-robin"` (the default),
+  `"shuffle"` or an own function. `Connection` has `alt`, `failover_strategy`,
+  `connect_timeout` and `maybe_switch_next()` again
+- `retry_policy={"retry_errors": (MyError,)}` works. Every publish with it
+  raised a `TypeError`
+
+#### Tasks
+
+- Hooks of a task, signal receivers and new-style error callbacks can be `async
+  def`: before, their body never ran. Around an async task they run on its
+  event loop, elsewhere in a loop of their own
+- `await signal.asend(...)` sends a signal from async code: it awaits the
+  `async def` receivers and calls the others in a thread
+- `async def` receivers of `worker_process_init` and `worker_process_shutdown`
+  run on the event loop of the loop worker, so they can open and close what its
+  async tasks share
+- A task class can override only `arun()`, as its docstring says. On a worker
+  such a task failed with `NotImplementedError`
+
+#### Worker
+
+- `worker_warm_shutdown_timeout` sets how many seconds a warm shutdown
+  (`SIGTERM`, the first `SIGINT`) lets the running async tasks finish. Not set,
+  it is `worker_soft_shutdown_timeout`, so nothing changes. `float("inf")`
+  waits for all of them, as Celery does
+- `worker_eta_task_limit` is back. It caps the messages a worker holds, tasks
+  that wait for their `eta`, `countdown` or `rate_limit` included. The default
+  is `None`: no limit for tasks with an `eta` or `countdown`, as in Celery, and
+  4 times the prefetch count for tasks that wait for their `rate_limit`
+
+#### Beat
+
+- `ScheduleEntry.next()`, `ScheduleEntry._default_now()` and
+  `Scheduler.connection` exist again. RedBeat needs the second one, and its
+  first tick ended beat with an `AttributeError`. The first read of
+  `Scheduler.producer` now waits for the broker, as in Celery, so RedBeat marks
+  nothing as run before the broker is there. Runs that fall due in a later
+  outage are lost with RedBeat, as in Celery. The page
+  [Configuration](../user-guide/configuration.md#other-schedulers) says how to
+  install RedBeat and django-celery-beat
+
+#### kombu
+
+- `Connection` has `host`, `hostname`, `port`, `userid`, `password`,
+  `virtual_host`, `ssl`, `heartbeat`, `transport_options`, `transport_cls`,
+  `recoverable_connection_errors`, `SimpleBuffer()` and `as_uri(mask=...)`
+  again. The broker in the `stats` of a worker shows `userid`, `virtual_host`,
+  `ssl` and `heartbeat`, and `active_queues` shows the bindings of a queue
+- `Exchange`, `Queue` and `binding` have `attrs`, `as_dict()`, `bind()`,
+  `maybe_bind()`, `is_bound` and `channel` again, `Exchange` has `binding()`,
+  `delete()` and `passive`, and `Queue` has `bind_to()`, `unbind_from()`,
+  `queue_bind()` and `queue_unbind()`
+- `Producer` has `on_return`, `maybe_declare()`, `release()`, `channel` and
+  `connection`, and `Consumer` has `receive()`, `auto_declare`,
+  `consume(no_ack=...)` and its options as attributes: `accept`, `callbacks`,
+  `no_ack`, `on_message`, `prefetch_count`, `channel` and `connection`
+- `kombu.exceptions.UnroutableError`, a `ChannelError` for a `mandatory`
+  message that the broker sent back. Such a message is not sent again
+- A subclass of `Consumer` can define `callbacks`, as in kombu 5
+- `kombu.uuid`, `kombu.exceptions.TimeoutError`,
+  `kombu.exceptions.NotBoundError`, `kombu.utils.compat.register_after_fork()`
+  and `kombu.pools.reset()` exist again. The last one does nothing, as there
+  are no pools, and an app opens new connections in a forked process by itself
+
+#### RabbitMQ
+
+- RabbitMQ holds the tasks with a `countdown` or an `eta` if the app has a
+  quorum queue, as with Celery 5.5 and later, unless the exchange of their
+  queue is `direct`. Before, a worker held them, and it did not bind its queues
+  to the exchanges of these versions: RabbitMQ dropped the delayed tasks of a
+  Celery 5.5 client without an error.
+  `broker_native_delayed_delivery_queue_type` works again, and clients and
+  workers of both can run side by side. Where RabbitMQ refuses the 28 queues
+  for it, for want of a permission or of room, the workers hold the tasks as
+  before, and a warning says why (upstream #9207)
+- `Channel.exchange_bind()` on RabbitMQ binds an exchange to another one
+- The RabbitMQ transport passes the consumer arguments, such as `x-priority`,
+  to the broker, and several consumers of a stream each read all of it
+
+### Changed
+
+#### Settings, commands and old names
+
+- Settings of Celery that do not exist here are no longer accepted in silence.
+  The app warns once and names each of them with what to do instead. Names that
+  other software uses too, such as `s3_bucket` or `database_url`, are reported
+  only when the app uses that part of Celery or has a `namespace`
+- `broker_login_method` other than `PLAIN` and `EXTERNAL`, options in
+  `broker_use_ssl` that the driver cannot use, and `broker_use_ssl` with
+  PostgreSQL raise `ImproperlyConfigured`
+- `broker_use_ssl=True` means TLS on Redis and Valkey too. Celery ignores it
+  there. With a server that has no TLS the app cannot connect any more
+- The commands that are not here, such as `celery multi` and `celery shell`,
+  stop with an error that says what to do instead
+- The Django integration refuses a Django before 4.1, which it cannot use. The
+  check still asked for 1.11
+
+#### Sending tasks
+
+- When the broker cannot be reached, `delay()`, `apply_async()`, `send_task()`,
+  their async forms, `app.control` and `Connection.ensure_connection()` raise
+  `kombu.exceptions.OperationalError`, as in Celery. They raised the error of
+  the driver, so `except task.OperationalError` did not catch it. The error of
+  the driver is the `__cause__`, and the text names the broker without its
+  password. `Connection.connect()` still raises the error of the driver
+- `broker_connection_timeout` is the time to wait for a connection to the
+  broker. `delay()` waited for minutes when a firewall dropped its packets. For
+  PostgreSQL this changes the default from 10 to 4 seconds. A timeout in
+  `broker_transport_options` wins over the setting, and one in the URL over
+  both: `?socket_connect_timeout=` for Valkey and Redis, `?timeout=` for
+  RabbitMQ and `?connect_timeout=` for PostgreSQL
+- `delay()`, `apply_async()` and `send_task()` no longer call
+  `asend_task_message()` of the app's `AMQP` class. An `amqp_cls` that
+  overrides it now changes only `adelay()` and the other async forms. Override
+  `Celery.send_task()` to change both
+- Without a broker URL, sending a task raises `ImproperlyConfigured` with a
+  text that says how to set one. It was `Unsupported transport scheme: b''`
+- Broker URLs of different transports in one list raise a `ValueError`
+
+#### Tasks
+
+- The plain hooks and signal receivers of an async task run in a thread and no
+  longer on the event loop. A `threading.local` that a `task_prerun` receiver
+  sets is not visible in the task; a `ContextVar` is
+- `self.replace()` always ends the body of an eager task, as it does in a
+  worker. Before, a call without `return` went on with the body
+- An override of `Task.apply_async()` also counts for `adelay()` and
+  `aapply_async()`, unless the class overrides `aapply_async()` as well
+
+#### Canvases
+
+- A step after a chord that ends in a group runs once and gets the list of all
+  results of that group, also when the step is a group or a chain. The third
+  group of `group | group | group` ran once for each member of the second one,
+  each time with one result, and the result of the canvas was that of one of
+  these runs. Celery still does this
+- A step after `chunks(...)` gets the list of the results of all chunks. It was
+  started before the chunks had run and failed with an `EncodeError`, or got
+  the id of their group. A chunks that is the last step, a header task or a
+  body works as before
+
+#### Results
+
+- A wait for a result reads it again after 2 ms, and then less and less often
+  up to every `interval` seconds. `get()` over Redis took at least 0.5 seconds,
+  and a quick task now takes a few milliseconds
+- `on_interval` of `get()` and `aget()` is called without arguments, as in
+  Celery. It got a `None`, so a callback without parameters failed and only the
+  log said so
+- `on_message` of `get()` and `aget()` is called once for each new state of a
+  task that the wait sees, as in Celery on Redis. It was called for every poll,
+  first with a body that had no `task_id`. For a group it is called once for
+  each finished task
+- A result backend that only Celery has, such as `rpc://`, `mongodb://` or
+  `db+sqlite://`, raises an `ImproperlyConfigured` that names the alternatives.
+  It raised a `ModuleNotFoundError`
+
+#### Worker
+
+- An async task that ends with a `CancelledError` of its own, or one that a
+  library let through, was stored as `REVOKED`, without errbacks, although
+  nobody had revoked it. It now fails with a `TaskError` that names the
+  `CancelledError`, and runs its errbacks. Tasks that the worker cancels, for
+  `revoke(terminate=True)`, a time limit or a shutdown, are reported as before
+- With `-c`, the startup banner and `max-concurrency` in `inspect stats` showed
+  its value, which does not size the pool. They now show the slots of the pool
+  with and without `-c`, and the banner splits them, as in `11 (10 async + 1
+  sync)`
+- A worker with `worker_loop_concurrency` set to 0 accepted async tasks and
+  never ran them. It now refuses to start, also with `--loop-concurrency 0`,
+  which was ignored
+- `worker_soft_shutdown_timeout` also applies to `SIGQUIT` and a second
+  `SIGINT`: the running tasks get that time before they are cancelled, as in
+  Celery, and `worker_enable_soft_shutdown_on_idle` has an effect. A cold
+  shutdown cancelled them at once, also with `REMAP_SIGTERM=SIGQUIT`
+- A worker that runs in a thread or in a child process of another program, such
+  as the one of a test, ignores `worker_max_tasks_per_child` and
+  `worker_max_memory_per_child`. It started that program again, pytest for
+  example
+- `worker_max_memory_per_child` has an effect only after the first task. With a
+  limit below the size of an idle worker, the worker restarted every 2 seconds
+- `-c`, `--loop-workers`, `--loop-concurrency` and `--sync-workers` refuse a
+  negative number. It ended in a traceback
+
+#### Beat
+
+- Beat marks an entry as run after the broker has taken its message, no longer
+  before. While the broker is away the entry stays due, also in the schedule
+  file, and is tried again within 10 seconds. A daily task that fell due then
+  waited for the next day. The same holds for a RabbitMQ queue that is full and
+  a Redis that is out of memory. A run can be sent twice when the connection is
+  lost, or beat ends, before the broker has confirmed the message
+- `beat_embedded_init` is sent for the beat of `celery worker -B`. It was never
+  sent. Its receivers run in a thread of the worker process
+- The worker waits at most 5 seconds for the beat of `-B` when it shuts down. A
+  beat that waited for its broker held up the shutdown without a limit
+
+#### kombu
+
+- A queue without a routing key is bound to its exchange with an empty key too,
+  as in kombu 5, and not only with its name. `Queue.routing_key` is still the
+  name
+- `Consumer.consuming_from()` is true only between `consume()` and `cancel()`.
+  It was true for each queue of the consumer
+- A coroutine of kombu that nobody awaits logs an error with the file and the
+  line of the call. Before, `producer.publish(...)` without `await` did nothing
+  and left only a `RuntimeWarning`
+- Queues are equal only if their exchange, routing key, arguments and flags
+  are, and exchanges only if their delivery mode is. Only the names of queues
+  counted
+- An exclusive queue is also deleted automatically, as in kombu 5
+- A `Consumer` without callbacks raises `NotImplementedError` when a message
+  arrives, and one with `accept=[]` refuses every message. The first left them
+  unacknowledged, the second accepted JSON
+- The memory transport drops a message for a named direct exchange that has no
+  matching binding. It went into a queue with the name of the routing key
+- `basic_recover(requeue=False)` of the memory and the filesystem transport
+  raises `NotImplementedError` as in kombu 5. It deleted the messages
+- The filesystem transport keeps the messages in work in one directory per
+  channel below `inflight`. Hosts that share the folder need a file system
+  whose `flock()` holds between them. Messages that a worker of an older
+  version left directly in `inflight` stay there: move them to the data folder
+  by hand
+- `Connection.transport` returns the transport before the connection is open,
+  as in kombu. It was `None`.
+- A message that a consumer refuses for its content type is no longer decoded.
+  With `enable_insecure_serializers()`, a consumer with `accept=["json"]`
+  refused a pickled message only after it had been unpickled. A consumer now
+  also decodes an accepted message once instead of twice. The warning about a
+  body that cannot be decoded comes from the logger `kombu.message` on every
+  transport.
+
+#### RabbitMQ
+
+- With a quorum queue, a delayed task can run some minutes late after a restart
+  of RabbitMQ, which now holds it
+
+#### Valkey and Redis
+
+- On Valkey/Redis `message_ttl` and `x-message-ttl` of a message with an `eta`
+  or a `countdown` that waits in the database start at the `eta`. A TTL shorter
+  than the delay removed the task before it was due
+- On Valkey/Redis messages of the same priority come out in the order in which
+  one process published them. Those of the same millisecond came out in random
+  order
+- On Valkey/Redis an auto-delete queue goes away when its last consumer leaves,
+  as on RabbitMQ. A program that only declares it and publishes to it leaves it
+  there
+- `basic_recover(requeue=False)` of the Valkey/Redis transport raises a
+  `NotImplementedError`, as in kombu. It forgot the messages
+- A Valkey/Redis broker URL whose database is no number raises a `ValueError`.
+  It used database 0
+- On Valkey/Redis a worker or another program that declares a queue in which
+  Celery left tasks logs a warning with their number. celery-asyncio never
+  delivers them. The migration guide has the steps for the switch
+- An error raised by a consumer callback comes out of `drain_events()` on
+  Valkey/Redis, and the message stays unacknowledged, as in classic Celery.
+  Before, the callback ran 20 times in a row and then the message was gone.
+  When the channel closes, the message goes back and the failed delivery counts
+  for the `delivery_limit`
+- An error outside the body of a task, for example in a custom `Request`, stops
+  the worker with exit code 1, as in Celery 5.7. The worker logged it and went
+  on
+
+#### PostgreSQL
+
+- PostgreSQL connections use TCP keepalives and `tcp_user_timeout`, unless the
+  URL sets them. A statement of the broker, or of async code that uses the
+  result backend, that gets no answer for 60 seconds ends the connection
+- A call to a PostgreSQL broker or result backend that is down raises the error
+  of the connection at once, not `PoolTimeout` after 30 seconds. `get()` and
+  `aget()` go on for up to 20 seconds
+- `connect_timeout` of the PostgreSQL broker and result backend is the time
+  each host has to accept a connection, and one in the URL wins
+- All threads of a process share one pool of the PostgreSQL result backend.
+  Before, each thread had its own. `result_backend_thread_safe = False` brings
+  that back
+- `result_chord_join_timeout` has no effect with the PostgreSQL result backend.
+  Before, twice its value was the time during which only the worker that
+  started the body of a chord could send it
+- `recover(requeue=False)` on a channel of the PostgreSQL transport raises
+  `NotImplementedError`. Before, the messages stayed claimed until the
+  visibility timeout
+- An error raised by a consumer callback comes out of `drain_events()` on
+  PostgreSQL, and the message stays unacknowledged, as in classic Celery.
+  Before, the callback ran 20 times in a row and then the message was gone
+- Chords with PostgreSQL as the result backend count their header tasks about
+  twice as fast, because a task that finishes no longer reads the results of
+  all others
+- Publishers and workers that store results on PostgreSQL no longer wait for
+  each other because of `NOTIFY`. With many callers at once this is up to 6
+  times as fast for publishing, and up to 4 times for results
+- Purging or deleting a PostgreSQL queue does not read the whole message table
+
+### Fixed
+
+#### Settings, commands and old names
+
+- `broker_host="rabbit"` raised `ValueError: Unsupported transport scheme`
+- `celery result` printed an empty line for a task that was not done, and
+  exited with 0 for one that had failed. It waits for the result and raises the
+  error of the task again
+- Old names of Celery that packages still import raised an `ImportError` or an
+  `AttributeError`: `celery.registry`, `celery.execute`, `celery.log`,
+  `celery.messaging`, `subtask`, `maybe_subtask`, `Task.subtask()`,
+  `AsyncResult.wait()`, `maybe_reraise()`, `get_status()`, `gen_unique_id`,
+  `get_cls_by_name`, `celery.utils.iso8601`, `AlreadyRegistered`,
+  `maybe_patch_concurrency`, `b64encode` and `b64decode` of
+  `celery.utils.serialization`, and `kombu.BrokerConnection`
+- `from kombu.utils import uuid` gave the module, so `uuid()` raised a
+  `TypeError`. `kombu.utils` also has `cached_property`, `fileno`, `fxrange`,
+  `maybe_fileno`, `maybe_list`, `reprcall`, `reprkwargs`, `retry_over_time` and
+  `symbol_by_name` again
+- Importing `worker_before_create_process` or one of the `eventlet_pool_*`
+  signals raised an `ImportError`. The signals are here again, and nothing
+  sends them
+- `worker_concurrency="4"`, as it comes from an environment variable, gave a
+  prefetch count of 4444. Text is read as a number, and `auto` in upper case
+  works too
+- `str()` of a `TimeLimitExceeded` or `SoftTimeLimitExceeded` was only the
+  number. It names the error again, as in the logs of Celery
+- `CELERY_DB_REUSE_MAX` counted the tasks of all threads together, so with
+  several sync workers each thread closed its connection too early or kept it
+  too long
+- The example scripts `examples/simple/run.py` and `examples/rabbitmq/run.py`
+  no longer end with `MaxRetriesExceededError` when the flaky task fails four
+  times in a row
+- `celery purge` and `celery call` say in one line that no broker answers, as
+  `celery status` does. They printed a traceback of more than 100 lines.
+
+#### Sending tasks
+
+- Several broker URLs did not fail over: a list raised an `AttributeError`, and
+  of `"redis://a/1;redis://b/1"` only the first host was used, with database 0.
+  Workers and publishers now move to the next URL when a broker is gone
+- `before_task_publish` and `after_task_publish` receivers of `delay()` ran in
+  another thread. A Django receiver did not see the transaction of the caller,
+  thread locals and `current_app` were wrong, and `delay()` in a receiver
+  raised a `RuntimeError`. They run in the thread that calls `delay()`
+- Several threads that used a new app for the first time could read an empty
+  configuration, for example no broker URL, or get two instances of one lazy
+  task. This happened mostly on free-threaded Python
+- `adelay()` and the other async forms ignored a `send_task()` that a subclass
+  of `Celery` overrides
+- `delay()` in an `atexit` handler or in a thread that outlives the main thread
+  failed if it was the first one of the process
+- `app.close()` also closes the result backend
+- `celery report` works without a broker URL
+- `?heartbeat=20` in an `amqp://` broker URL was ignored: the connection used
+  `broker_heartbeat`, 120 seconds by default. It now also wins over the
+  `heartbeat` in `broker_transport_options`. `broker_heartbeat=0` gave a
+  heartbeat of 60 seconds and now turns it off
+
+#### Tasks
+
+- A task that failed right after a retry with a short countdown could stay in
+  the state `RETRY` for ever, and its `get()` never returned: `RETRY` was
+  stored after the retry was sent, over the outcome of the next run. It is
+  stored first now. If the result backend does not answer within 5 seconds, the
+  retry is sent without it, where before the task failed with an internal error
+  although its retry was on the way
+- `task_postrun` got a coroutine object as `retval` when an async task ended by
+  a hard time limit, a `SystemExit` or `revoke(terminate=True)`
+- `other.delay()` in a hook or a signal receiver of an async task raised a
+  `RuntimeError`, and blocking code there stopped all tasks of the event loop
+- `map()`, `starmap()` and `chunks()` of an `async def` task failed with an
+  `EncodeError`, as the calls were never awaited
+- `self.retry()` in a call of `map()`, `starmap()` or `chunks()` left the whole
+  batch in the state `RETRY` for ever, and an automatic retry failed it. Both
+  now send that call and those after it again
+- A task linked to `chunks()` was never sent, because the message could not be
+  encoded. It gets the list of the results
+- An `async def` error callback with the arguments `(request, exc, traceback)`
+  never ran
+- An error in `on_retry` turned a retry that was already sent into a failure,
+  and one in `on_failure` made the error callbacks run two or three times. Such
+  an error is now only logged
+- `aapply()` of a task whose async function is hidden by a decorator returned
+  the coroutine as its result
+- One `self.retry(max_retries=...)` changed the retry limit of all later runs
+  of a task with `autoretry_for`
+- With `worker_deduplicate_successful_tasks`, a redelivered async task blocked
+  the event loop while the worker read its old state
+- `raise self.replace(...)` in an eager task failed with a `TypeError`, and
+  replacing it by a group, chain or chord failed under `task_always_eager`
+- The error callbacks of an eager task ran twice when its replacement failed
+- Two overlapping `adelay()` calls with `task_always_eager` made every later
+  `result.get()` raise "Never call result.get() within a task!"
+- A lock taken in an overridden `Task.apply_async()`, as in celery-once and
+  celery-singleton, was skipped by `adelay()` and by every task that async code
+  sent
+- Revoking a task failed with a result backend from another package whose
+  `_store_result()` does not take `overwrite_only`
+- An `ExceptionGroup` reached the client as a plain `Exception` without the
+  exceptions in it. This also holds for a subclass with a constructor of its
+  own
+- `async def on_failure` and `after_return` never ran when a task ended by its
+  hard time limit, and an error in a plain one left the message without an ack
+- A task that `task_retry_on_worker_lost` sends again could stay in the state
+  `RETRY`, stored over the outcome of the next run
+- A message whose serializer is not installed on the worker, such as YAML
+  without PyYAML, was acknowledged and lost. It is rejected, so a dead-letter
+  queue gets it
+- OpenTelemetry's instrumentation for Celery reports failed tasks. It checks
+  for `billiard.einfo.ExceptionInfo`, so `celery.exceptions.ExceptionInfo`
+  derives from that class if `billiard` is installed. The instrumentation also
+  needs `instrument(skip_dep_check=True)`, because it looks for the package
+  `celery`.
+- Async tasks run on the event loop when Sentry's Celery integration is in use.
+  It puts a plain function in front of the body of a task, so the worker took
+  each task for a sync one and ran it in a thread. The migration guide shows
+  how to report the failures of async tasks to Sentry.
+
+#### Canvases
+
+- A chord whose header tasks all end in a chord with an empty group as its
+  body, such as `chord([chord([task.s()], group())], body)`, runs its body with
+  an empty list for each of them. The body never ran
+- The results of a group inside the header of a chord keep their order when the
+  header comes from a generator or holds groups in groups. The members of the
+  inner group came last to first
+- A chord header from a generator, with chains in it that end in a group, gives
+  the body one list for each of those groups. With the Redis and PostgreSQL
+  result backends the body got all results in one flat list, in an order that
+  changed from run to run
+- A chord in a generator header that fails and has a group as its body fails
+  the outer chord. With the Redis and PostgreSQL result backends the outer
+  chord never finished
+- Sending a chord whose body is a chain with a group in it no longer raises
+  `AttributeError: 'list' object has no attribute 'options'` when that group
+  holds a chord and another chord follows it
+- `chain.freeze()` gives a chain with several groups the ids it is sent with.
+  `get()` on the frozen result of some of these chains blocked for ever
+- `result.parent` of a chain with several groups leads through every group. The
+  results of the groups in the middle were missing. A `chunks(...)` at the
+  start of a chord body is still not among the parents
+- `chain.from_dict()`, and with it every chain that was stored as JSON or
+  passed to a task, keeps `immutable` and the arguments set on the chain
+- `route_name` given to `apply_async()` of a signature or of `chunks(...)`
+  picks the route. It was ignored
+- `chord.clone(kwargs=...)` gives the keyword arguments to the header tasks. A
+  worker never got them, and eager mode dropped the positional ones as well
+- An errback that is a chain runs when its first task takes one argument, and
+  gets the id of the failed task. The chain was sent with the request, the
+  exception and the traceback, which JSON can't encode, so nothing ran
+- `add_to_chord()` works with a group, a chord and a chain that ends in one of
+  them. The body started without their results, or never. A task that is added
+  to a chord with a group in its header no longer gets lost
+- `await chain.aapply_async()` in eager mode runs the tasks on the running
+  event loop. An async task that used a client or a lock of that loop failed
+- Eager mode gives only the last task of a chain the id of the chain. All tasks
+  of a chain that was frozen, was a member of a group or was sent with
+  `task_id` ran with one id, so their stored results replaced each other
+- Eager mode uses the arguments that are set on a chain itself
+- A step after `chunks(...)` gets the list of the results in eager mode as
+  well. It got a `GroupResult`
+- An eager group with a chain that ends in a group no longer needs a connection
+  to the result backend (upstream #10750)
+- In a process with two apps, the tasks of a group in a group that comes from a
+  dict or from JSON are sent through the app that was asked for, not through
+  the current one
+- Sending chords that are nested deeply no longer copies every task once for
+  each level. A chord nested 32 deep takes 55 ms to send, not 190 ms
+
+#### Results
+
+- With redis-py 8, more than 100 async tasks that ended together raised
+  `MaxConnectionsError`, and their chords never ran the body. More than 100
+  `aget()` at once failed too. A call of the async result client now waits for
+  a free connection, for up to `redis_socket_timeout` seconds, and there is no
+  limit for the sync client unless `redis_max_connections` sets one
+- `aget()` of a group raises the first failure when it arrives, as `get()`
+  does. It waited for the slowest task, or ended in a `TimeoutError`
+- A `sentinel://` result backend with valkey-py raised a `TypeError` on every
+  call
+- `get()` and `aget()` wait through an outage of the result backend of up to 20
+  seconds, as in Celery. They raised the error of the connection at once
+- Sending a chord while the Redis result backend was away for a moment raised
+  the error of the connection at once, and a task that replaced itself with a
+  chord failed. Sending a chord and `add_to_chord()` now try again for up to 20
+  seconds, as in Celery, and `aadd_to_chord()` no longer blocks the event loop
+  meanwhile
+- `get(timeout=...)` ends at its timeout when Redis accepts the call and never
+  answers. It waited for up to `redis_socket_timeout` seconds, 120 by default.
+  With `result_backend_always_retry` it waited through any outage until the
+  server was back
+- Clients of Celery 5.x can wait for results that celery-asyncio workers store
+  on Redis. They waited for ever, unless the result was there before the wait
+  began
+- `except TimeLimitExceeded`, `SoftTimeLimitExceeded`, `WorkerLostError` and
+  `Terminated` match a failure that a Celery 5.x worker stored. With JSON the
+  error had another class of the same name, and with pickle the result could
+  not be read
+- A callback that is chained to `result.then(first)` gets what `first`
+  returned, and not the result. No callback runs again when the result becomes
+  ready twice
+- A `ResultSet` that holds the same result twice returns its value twice. One
+  of the two was `None`
+- `aget(interval=None)` raised a `TypeError`
+- `get()` and `aget()` of an `EagerResult` ignored `callback`
+- A `result_expires` of less than one second kept the results for ever. It
+  counts as one second now
+- A retry that ran again very fast could log the error "Dropped duplicate
+  result write"
+- The Redis result backend no longer calls `setex()`, which redis-py deprecates
+- A credential provider of valkey-py was refused by a `valkey://` result
+  backend when redis-py was installed too
+- A chord on Redis was lost when the worker that was about to start its body
+  died and its last task ran again within a few seconds. That task now waits
+  until the claim of the dead worker runs out, for at most 7 seconds
+- A chord that is sent again as soon as its last run failed could stay open for
+  ever with the cache and filesystem result backends
+- A chord with an `ignore_result` task in its header never ran its body with
+  the filesystem result backend, and failed with the cache backend. The body
+  gets what that task returned, as on Redis and PostgreSQL. It is deleted with
+  the chord
+- With the cache result backend a frozen chord that was sent again ran its body
+  with the results of its last run
+- With the cache and filesystem result backends each `aget()` held a thread of
+  the executor, also after it was cancelled, so many waits blocked all other
+  calls
+
+#### Worker
+
+- Stopping a sync task by a time limit, `revoke(terminate=True)` or a cold
+  shutdown could freeze the whole worker, most often on free-threaded Python:
+  when it hit the task while it wrote a log line, the lock of the log handler
+  stayed locked, and every thread that logged after that waited for ever. The
+  worker now releases such a lock when the task ends. It also releases a
+  `threading.RLock` that the interrupted function itself uses, as a variable or
+  an attribute of one, unless the task catches the soft limit and returns
+  normally. A plain `threading.Lock` or a `queue.Queue` can still stay locked
+- A sync task that raised a `CancelledError` was reported as `WorkerLostError`,
+  so with `task_acks_late` and `task_reject_on_worker_lost` it ran again and
+  again. It now fails once, with a `TaskError` that names the `CancelledError`
+- `sys.exit()` or a `KeyboardInterrupt` in a child coroutine of an async task,
+  such as one started by `asyncio.gather()`, ended the event loop of its loop
+  worker: the worker went on taking async tasks and never ran another one. The
+  task that awaits the child now fails with `WorkerLostError`, and the loop
+  goes on
+- An `acks_late` task that raised `MemoryError` was stored as failed but never
+  acknowledged. Each one held a prefetch slot until the worker stopped taking
+  tasks, and ran again after a restart. It is now acknowledged as any other
+  failed task
+- An async task that caught every cancel while the worker stopped was stored as
+  failed with an internal `ValueError` about a context variable. It is now
+  reported as cancelled, and the worker logs that it did not stop
+- An async task blocked in `asyncio.to_thread()` held up the shutdown of the
+  worker until the call returned, also after the hard time limit. The worker
+  now waits 2 seconds for such a call and then exits
+- Pressing Ctrl+C again to force a worker out of a cold shutdown still waited
+  for the running sync tasks. The worker now exits at once
+- `revoke(terminate=True)` and `inspect query_task` could not find a task that
+  runs again after `retry()`, when its retry had arrived before the first run
+  was reported as done
+- A worker started with `python -m celery` could not import the modules of its
+  project after it had restarted itself for `worker_max_tasks_per_child`
+- A worker started with `--purge` emptied its queues again at each restart of
+  its own
+- A worker with `--uid` or a relative `--workdir` ended instead of restarting
+  itself
+- `SIGTERM` and `SIGQUIT` were lost while a worker restarted itself, so a
+  container had to be killed. `SIGQUIT` was also lost while a container started
+- `celery worker -DE` and `CELERY_WORKER_DETACH=1` started new processes
+  without end
+- Tasks could no longer print after the worker had got a `SIGHUP`
+- `inspect reserved` and `query_task` show the tasks that wait for their rate
+  limit, and a rate set with `control.rate_limit` reaches them
+- A worker that had many tasks with an `eta` or `countdown` ended with a
+  prefetch count below its initial value when the count had been capped
+- A worker that waited for its last tasks before a restart took new ones after
+  it had lost the broker connection, and on a busy queue never restarted. The
+  same happened with `control.add_consumer`
+- `SIGTERM` during a broker outage took up to 30 seconds to have an effect
+- `delay()` works in a receiver of `worker_ready`, `celeryd_after_setup`,
+  `task_received` and the other signals that a worker sends on its event loop.
+  The error was only logged, and the task was never sent. It also works in a
+  receiver of `before_task_publish` or `after_task_publish` when the task is
+  sent with `adelay()`, or by another receiver
+- `celery worker -- worker_prefetch_multiplier=2` had no effect, nor had the
+  other settings that also have an option of their own
+- `celery worker -D --pidfile %n.pid` on a node that runs already says that the
+  file exists. It ended without a message
+- `celery worker --help` shows `%h` and not `%%h`
+- `celery control time_limit` with something that is not a number, and `celery
+  call --serializer` with an unknown name, say what is wrong. They printed a
+  traceback
+- `inspect().aping(destination=...)` changed the destination of other requests
+  made with the same object while it waited
+- `control.time_limit()` had no effect on a running worker, which answered that
+  the new limits were set. They apply to the tasks that start after it
+- `control.add_consumer()` made a classic queue also with
+  `task_create_missing_queue_type="quorum"`. RabbitMQ then refused either the
+  worker or the clients. It follows `task_create_missing_queue_exchange_type`
+  too
+- The warnings about `worker_cancel_long_running_tasks_on_connection_loss` and
+  `broker_connection_retry` announced changes for Celery 6.0 that did not come
+- `control.disable_events()` had no effect on a worker that was started with
+  `-E`
+- `control.revoke_by_stamped_headers(..., reply=True)` returns the error that a
+  worker answers with. It raised `KeyError`
+
+#### Beat
+
+- In the hour that comes twice in autumn a `crontab` could be due at each tick,
+  and beat sent thousands of messages. In that hour each local time now runs
+  once, and a schedule for all hours of the day, such as `*/5 * * * *`, runs in
+  both passes of the hour, where it paused for an hour. In spring a time that
+  the clock skips runs as much later as the clock jumped
+- `LocalTimezone`, which stands in when the time zone of the host cannot be
+  read, had the wrong offset around a clock change, and in zones that changed
+  their standard time
+- A Redis or PostgreSQL that stopped answering without closing the connection
+  stopped all schedules until the operating system gave the connection up. Beat
+  now waits at most 30 seconds for a publish and tries the entry again over a
+  new connection. Over RabbitMQ it goes on with the other entries after 30
+  seconds, but keeps the connection until the heartbeat fails, so that a memory
+  or disk alarm does not multiply the messages: each run has one when the alarm
+  ends
+- With two apps in one process, `celery beat` read the crontabs of its schedule
+  file in the time zone of the app that was created last
+- `celery beat` failed at each start when a stored entry used a schedule class
+  that was renamed or moved. It now warns and creates the stored schedule again
+  from `beat_schedule`
+- `crontab.from_string()` refused two spaces or a tab between the fields
+- `schedule.is_due()` raised an `OverflowError` for a `last_run_at` of
+  `datetime.min` in zones such as America/New_York
+
+#### kombu
+
+- A task that was routed to a `Broadcast` queue by its name reached only one
+  worker, or raised a `ChannelPreconditionFailed` on RabbitMQ
+- `Queue(name, [binding(...), binding(...)])` from the routing guide of Celery
+  failed with an `AttributeError`, and `Queue(bindings=...)` with a `TypeError`
+- `task_queues` as a dictionary and `control.add_consumer()` refused or ignored
+  `exchange_durable`, `queue_durable`, `exchange_auto_delete`,
+  `queue_auto_delete`, `exchange_arguments`, `delivery_mode`, `binding_key` and
+  `bindings`
+- `delivery_mode="persistent"` and `"transient"`, also in an `Exchange` and in
+  `task_default_delivery_mode`, raised a `ValueError` on RabbitMQ
+- `Producer.publish()` ignored `content_type`, `content_encoding`, `mandatory`,
+  `timeout` and `confirm_timeout`. A `mandatory` message that RabbitMQ cannot
+  route goes to `on_return`, or raises an `UnroutableError`
+- `delivery_info` of a message named no exchange, and the queue instead of the
+  routing key, on all brokers but RabbitMQ. A retry of a task goes through the
+  exchange and with the routing key of the first message again
+- A plain function as a callback of a `Consumer`, `ConsumerMixin` or
+  `ConsumerStep` can call `message.ack()` without `await`. The message was
+  never acknowledged. The hooks of a `ConsumerMixin` can be plain functions too
+- `Queue(no_ack=True)` and `consumer_arguments`, for example the `x-priority`
+  of RabbitMQ, had no effect
+- `Queue(queue_arguments=d, max_priority=3)` wrote the limit into `d`, so the
+  next queue with the same dictionary had it too
+- `control.add_consumer()` with the name of a `Broadcast` queue consumed from
+  an ordinary queue of that name, or failed on RabbitMQ. It could not undo
+  `control.cancel_consumer()`
+- `exchange_type` in a route or in `apply_async()` raised an `AttributeError`
+  with a queue that has no exchange
+- No broker could be used on Windows, because kombu imported all transports and
+  the one for the filesystem needs `fcntl`. That one still does not work there
+- Filesystem transport: messages that a killed worker held, and a message whose
+  reader was cancelled, stayed in `inflight` for ever. They go back to their
+  queue after about 10 seconds
+- Filesystem transport: a consumer could read a message before it was
+  completely written
+- Filesystem and memory transports ignored the prefetch count, so the first
+  worker took the whole queue
+- Filesystem and memory transports delivered a message twice to a queue with
+  two bindings that both match
+- Filesystem and memory transports kept closed channels in memory until the
+  connection was closed
+- The topic pattern `#.#` did not match a routing key of one word
+
+#### RabbitMQ
+
+- One publish that RabbitMQ refused, for example to a queue declared with other
+  arguments or to a missing exchange, failed other publishes of the same
+  connection with its error, or sent them twice. The error now goes only to the
+  publish that caused it, which is not repeated either, because the broker
+  gives the same answer again. Only the first refusal for want of a permission
+  can still disturb others, once for each exchange and connection
+- With `pickle`, `msgpack` or `yaml` as the serializer, each task logged
+  `Refusing to deserialize disabled content` as an error although
+  `accept_content` allowed it
+- A consumer on a missing queue, or an exchange that somebody else deleted,
+  left a RabbitMQ channel unable to work until the process ended. The exchange
+  and its bindings are declared again
+- A publish to an auto-delete exchange that was declared again got a 404,
+  because the channel believed that the exchange was still there
+- A message was lost until the channel closed if `drain_events()` was cancelled
+  in the moment it arrived
+- An exchange of a type that a RabbitMQ plugin adds, such as
+  `x-delayed-message`, was declared as `direct`
+- `ssl=True` crashed the RabbitMQ transport
+- A `heartbeat` of 10.5 or `None` turned the heartbeats of RabbitMQ off, and a
+  `connection_timeout` of `None` raised an error
+- `basic_recover()` on RabbitMQ delivered messages twice that had arrived but
+  not been handed out yet
+- Closing a connection to RabbitMQ could lose a message that one channel had
+  not acknowledged, if another channel consumed the same queue with `no_ack`
+- The RabbitMQ transport dropped the `user_id` of a message, on publish and on
+  receipt
+- A consumer with `accept` refused each RabbitMQ message without a content
+  type, for example one from the management UI. It gets the text as it is
+- A worker on RabbitMQ no longer keeps events that a deleted queue missed, and
+  sends no event twice for it. Workers that stopped at the same time printed
+  warnings about it.
+
+#### Valkey and Redis
+
+- On Valkey/Redis a task with a `countdown` or an `eta` of more than 60 seconds
+  started up to 60 seconds late with the default settings. Workers now look
+  again at the moment when the next task is due
+- On Valkey/Redis each worker released at most 1000 delayed tasks per queue and
+  minute, and tasks that had waited in the queue for longer than the visibility
+  timeout used up the same number. There is no limit any more
+- On Valkey/Redis a publish that was sent again because the reply to it got
+  lost put the task into the queue twice
+- On Valkey/Redis a message that a consumer sent on with the properties of the
+  original was lost when the original was acknowledged
+- On Valkey/Redis an `x-message-ttl` below one second deleted the messages at
+  once
+- On Valkey/Redis the first consumer of an auto-delete queue that closed
+  deleted the queue with all its messages, also while other workers still
+  consumed it. So did a producer that had declared it
+- On Valkey/Redis a deleted queue kept its bindings, so later messages to its
+  exchange filled it again, and nothing removed them. The same happened to the
+  reply of a worker that came after the timeout of `inspect` or `control`
+- On Valkey/Redis `celery purge` and `queue_purge()` also deleted the tasks
+  that were running, so that they were lost if they had to run again. They were
+  not in the reported number, and neither were the waiting tasks with a
+  `countdown` or an `eta`, which still go
+- On Valkey/Redis deleting or purging a queue with very many messages held up
+  the server and could run out of memory
+- On Valkey/Redis a queue with two bindings that both match a message got it
+  twice
+- On Valkey/Redis a message to a topic or fanout exchange went nowhere if
+  another channel of the connection had declared the exchange
+- On Valkey/Redis the `priority` of a message below 0 or above 255 stays within
+  the limits also when the message is requeued
+- On Valkey/Redis a worker with a backlog of tasks read about one control
+  command per second, so `inspect`, `ping` and `revoke` came late or got no
+  answer
+- On Valkey/Redis only the first of two queues that one connection consumes on
+  the same fanout exchange got messages
+- On Valkey/Redis up to 100 tasks that had just finished ran again when the
+  connection dropped while they were acknowledged. The worker now sends the
+  acknowledgements again
+- On Valkey/Redis a worker that stopped while the server was unreachable waited
+  up to 15 seconds for each unacknowledged message
+- On Valkey/Redis transport options that only Celery knows, such as
+  `priority_steps` or `queue_order_strategy`, failed each publish with a
+  `TypeError`. Now a warning says that they have no effect
+- On Valkey/Redis the transport option `socket_timeout=None` raised a
+  `TypeError`
+- `redis+socket://` works as broker URL again, and so does `valkey+socket://`
+- On Valkey/Redis a publish to a queue whose key belongs to another program
+  raises an `OperationalError` that says so, and no `WRONGTYPE` error
+- On Valkey/Redis each lost connection logged a traceback for the auto-delete
+  queue of the control commands, and one line for each unacknowledged message
+- On Valkey/Redis tasks that a worker took in the moment its connection broke
+  started up to 6 minutes late, when the visibility timeout was over. The
+  worker now puts them back once the server answers again. This does not help
+  if the worker was idle and the answer with its next task got lost, or if it
+  ended
+- On Valkey/Redis finished tasks were not acknowledged and ran again after the
+  visibility timeout if the event loop used `asyncio.eager_task_factory`
+
+#### PostgreSQL
+
+- A chord with PostgreSQL as the result backend never ended when the worker
+  that ran its last header task died before it had sent the body. Another
+  worker now sends it when it gets the last header task again
+- A chord failed on PostgreSQL when a header task that had succeeded ran again
+  and failed the second time
+- `add_to_chord()` failed on PostgreSQL when the connection was lost before the
+  reply, and calling it again counted the task twice, so the body of the chord
+  never ran
+- A worker hung and ignored SIGTERM when its PostgreSQL server vanished without
+  closing the connection. When it has no task left to wait for, it now stops
+  within about 20 seconds
+- A PostgreSQL server that was read-only for a moment, as during a failover,
+  ended the worker with exit code 1
+- On a busy worker the heartbeat of the PostgreSQL transport could deadlock
+  with acknowledgements, and finished tasks ran again
+- A PostgreSQL URL with several hosts stopped the worker at the start, and
+  `Connection.info()` raised a `ValueError` for it
+- The first publish after a restart of the PostgreSQL server failed
+- The unacknowledged messages of a channel that was closed after its PostgreSQL
+  connections were cut came back only after the visibility timeout
+- `postgresql+psycopg2://` as the result backend showed the password in the
+  error message, and so did a password with an unescaped `%`. The message now
+  says which scheme to use, also for the broker
+- `delay()` blocked for up to 40 seconds with a wrong PostgreSQL password or a
+  server that was down, and the error did not name the reason
+- `get(timeout=1)` took 10 seconds or more while the PostgreSQL server was down
+- With `worker_prefetch_multiplier = 0`, a worker on PostgreSQL stopped at 100
+  unacknowledged messages
+- Every chord failed when the default isolation level of the PostgreSQL
+  database was above `READ COMMITTED`
+- A `table_prefix` of the PostgreSQL result backend that is too long says so.
+  Before, it failed with an unclear error from the database
+- A message published to a fanout or topic exchange that another channel of the
+  same PostgreSQL connection had declared was routed as if the exchange were
+  direct
+- An acknowledging and a `no_ack` consumer of one PostgreSQL queue on the same
+  channel lost messages or received them twice
+- Fanout messages that push out older ones in a PostgreSQL channel nobody reads
+  were dropped without a warning
+- With `result_expires` set to 0, `celery beat` never scheduled the cleanup of
+  the PostgreSQL result backend, so finished chords and failed results with an
+  expiry of their own were never deleted
+- With `asyncio.eager_task_factory` set, acknowledged PostgreSQL messages came
+  back after the visibility timeout, and storing a result on Redis or Valkey
+  raised an `IndexError`
+
 ## v6.0.0a9
 
 ### Added

@@ -399,6 +399,10 @@ results that workers of the other version store.
   options or tasks. `clone()` of a group also copies the tasks, into a list
 - `clone(args, kwargs)` of a chain gives the arguments to the tasks that run
   first, and so does sending a chain that begins with a group. Celery loses them
+- A chain that was stored as JSON keeps its arguments and stays immutable. In
+  Celery it loses both
+- A chain works as `link_error`. Its first task gets what a single task gets
+  there. In Celery nothing runs, because it sends the exception as JSON
 - An option of `None` does not replace the one that is set on the canvas, and
   the options from `chunks(...).set()` are used
 - `group.apply_async(link_error=...)` works, `chord.stamp(key="value")` also
