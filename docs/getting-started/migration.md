@@ -7,6 +7,12 @@ How to migrate from upstream Celery to celery-asyncio.
     celery-asyncio is in alpha. APIs may change between releases.
     This guide covers the current state of the project.
 
+!!! warning "Priorities on Valkey/Redis are the other way round"
+
+    A higher number means a higher priority here, as on RabbitMQ. In Celery, 0
+    comes first on Redis. A task without a priority counts as 0, so it now comes
+    last. Swap the numbers of your tasks when you move from Celery on Redis.
+
 ## What changed
 
 celery-asyncio is a ground-up asyncio rewrite. The worker, transport layer,

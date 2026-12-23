@@ -41,5 +41,5 @@ async def sleep_task(duration=0.1):
 def flaky_task(self):
     """Task that fails randomly to demonstrate retry behaviour."""
     if random.random() < 0.5:
-        raise self.retry(countdown=1)
+        raise self.retry(countdown=1, exc=RuntimeError("failed at random"))
     return "succeeded after retries"
