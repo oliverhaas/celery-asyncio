@@ -11,6 +11,7 @@ from asgiref.sync import sync_to_async
 from celery import Celery, signals
 from celery.app.trace import trace_task_ret
 from celery.concurrency.aio import TaskPool
+from celery.exceptions import ImproperlyConfigured
 from celery.fixups.django import DjangoFixup, DjangoWorkerFixup, FixupWarning, fixup
 from celery.local import Proxy
 from celery.utils.threads import call_in_thread
@@ -87,9 +88,13 @@ class test_DjangoFixup(FixupCase):
             with conftest.module_exists("django"):
                 import django
 
-                django.VERSION = (1, 11, 1)
+                django.VERSION = (4, 1, 0)
                 fixup(self.app)
                 Fixup.assert_called()
+
+                django.VERSION = (4, 0, 9)
+                with pytest.raises(ImproperlyConfigured, match=r"Django 4\.1"):
+                    fixup(self.app)
 
     def test_init(self):
         with self.fixup_context(self.app) as (f, importmod, sym):
@@ -286,17 +291,35 @@ class test_DjangoWorkerFixup(FixupCase):
             _close.assert_called_with()
             _close.reset_mock()
 
-            f.db_reuse_max = 10
-            f._db_recycles = 3
-            f.close_database()
+            f.db_reuse_max = 2
+            for _ in range(4):
+                f.close_database()
             _close.assert_not_called()
-            assert f._db_recycles == 4
-            _close.reset_mock()
 
-            f._db_recycles = 20
             f.close_database()
-            _close.assert_called_with()
-            assert f._db_recycles == 1
+            _close.assert_called_once_with()
+
+            for _ in range(3):
+                f.close_database()
+            _close.assert_called_once_with()
+
+            f.close_database()
+            assert _close.call_count == 2
+
+    def test_each_thread_counts_the_reuse_of_its_own_connection(self):
+        with self.fixup_context(self.app) as (f, _, _), patch.object(f, "_close_database") as _close:
+            f.db_reuse_max = 2
+
+            def run_two_tasks():
+                for _ in range(4):
+                    f.close_database()
+
+            for _ in range(3):
+                thread = threading.Thread(target=run_two_tasks)
+                thread.start()
+                thread.join()
+
+            _close.assert_not_called()
 
     def test__close_database(self):
         with self.fixup_context(self.app) as (f, _, _):

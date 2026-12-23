@@ -1,38 +1,40 @@
 import subprocess
 import sys
-from unittest.mock import patch
+import threading
 
 import pytest
 
+from celery.contrib.django.task import DjangoTask
 
-@pytest.mark.patched_module(
-    "django",
-    "django.db",
-    "django.db.transaction",
-)
-@pytest.mark.usefixtures("module")
+
+@pytest.mark.patched_module("django", "django.db")
 class test_DjangoTask:
     @pytest.fixture
-    def task_instance(self):
-        from celery.contrib.django.task import DjangoTask
+    def on_commit(self, module):
+        from django.db import transaction
 
-        return DjangoTask()
+        return transaction.on_commit
 
-    @pytest.fixture(name="on_commit")
-    def on_commit(self):
-        with patch(
-            "django.db.transaction.on_commit",
-            side_effect=lambda f: f(),
-        ) as patched_on_commit:
-            yield patched_on_commit
+    @pytest.mark.parametrize("method", ["delay", "apply_async"])
+    def test_the_transaction_sends_the_task(self, method, on_commit):
+        task = DjangoTask()
 
-    def test_delay_on_commit(self, task_instance, on_commit):
-        result = task_instance.delay_on_commit()
-        assert result is None
+        assert getattr(task, f"{method}_on_commit")(1, key=2) is None
 
-    def test_apply_async_on_commit(self, task_instance, on_commit):
-        result = task_instance.apply_async_on_commit()
-        assert result is None
+        [send] = on_commit.call_args.args
+        assert (send.func, send.args, send.keywords) == (getattr(task, method), (1,), {"key": 2})
+
+    @pytest.mark.parametrize("method", ["delay", "apply_async"])
+    async def test_async_code_leaves_the_event_loop_to_do_it(self, method, on_commit):
+        task = DjangoTask()
+        threads = []
+        on_commit.side_effect = lambda send: threads.append(threading.get_ident())
+
+        await getattr(task, f"a{method}_on_commit")(1, key=2)
+
+        [send] = on_commit.call_args.args
+        assert (send.func, send.args, send.keywords) == (getattr(task, method), (1,), {"key": 2})
+        assert threads != [threading.get_ident()]
 
 
 class test_DjangoTask_without_django:
@@ -48,7 +50,5 @@ class test_DjangoTask_without_django:
 
     @pytest.mark.parametrize("method", ["delay_on_commit", "apply_async_on_commit"])
     def test_calling_it_says_what_is_missing(self, method):
-        from celery.contrib.django.task import DjangoTask
-
         with pytest.raises(ModuleNotFoundError, match="django"):
             getattr(DjangoTask(), method)()

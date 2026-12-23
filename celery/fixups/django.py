@@ -53,8 +53,9 @@ def _unwrap_app(app: Celery) -> Celery:
 
 
 def _verify_django_version(django: ModuleType) -> None:
-    if django.VERSION < (1, 11):
-        raise ImproperlyConfigured("Celery 5.x requires Django 1.11 or later.")
+    # 4.1 is the first with ``connections.all(initialized_only=...)``.
+    if django.VERSION < (4, 1):
+        raise ImproperlyConfigured("celery-asyncio requires Django 4.1 or later.")
 
 
 def fixup(app: Celery, env: str = "DJANGO_SETTINGS_MODULE") -> DjangoFixup | None:
@@ -152,11 +153,16 @@ class _TaskThread(ThreadPoolExecutor):
         return fn(*args, **kwargs)
 
 
-class DjangoWorkerFixup:
-    _db_recycles = 0
+class _Recycles(threading.local):
+    """How often this thread kept its connections, which are its own as well."""
 
+    count = 0
+
+
+class DjangoWorkerFixup:
     def __init__(self, app: Celery) -> None:
         self.app = app
+        self._db_recycles = _Recycles()
         self.db_reuse_max = self.app.conf.get("CELERY_DB_REUSE_MAX", None)
         self._db = cast("DjangoDBModule", import_module("django.db"))
         self._cache = import_module("django.core.cache")
@@ -233,10 +239,10 @@ class DjangoWorkerFixup:
     def close_database(self, **kwargs: Any) -> None:
         if not self.db_reuse_max:
             return self._close_database()
-        if self._db_recycles >= self.db_reuse_max * 2:
-            self._db_recycles = 0
+        if self._db_recycles.count >= self.db_reuse_max * 2:
+            self._db_recycles.count = 0
             self._close_database()
-        self._db_recycles += 1
+        self._db_recycles.count += 1
 
     def _close_database(self) -> None:
         # The connection *pool* is deliberately left alone. Upstream closes it

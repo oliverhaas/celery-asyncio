@@ -26,6 +26,22 @@ from .celery import app as celery_app
 __all__ = ("celery_app",)
 ```
 
+## Send a task when the transaction commits
+
+A task that is sent inside a transaction can start before the rows are visible to it. `delay_on_commit()` and `apply_async_on_commit()` send it with [`transaction.on_commit()`](https://docs.djangoproject.com/en/stable/topics/db/transactions/#performing-actions-after-commit), and at once when there is no transaction. They return nothing, because the task has no id yet.
+
+```python
+from django.db import transaction
+
+def create_order(request):
+    with transaction.atomic():
+        order = Order.objects.create(customer=request.user)
+        send_invoice.delay_on_commit(order.pk)
+    return HttpResponse(status=201)
+```
+
+They use the database connection, so in an async view or task Django stops them with `SynchronousOnlyOperation`. Await `adelay_on_commit()` or `aapply_async_on_commit()` there. Django has no async transactions: code inside `transaction.atomic()` runs in a `sync_to_async` function and calls the sync form.
+
 ## Database connections
 
 Django opens one database connection per thread. Its async ORM (`aget`, `acreate`, `async for`) runs the queries in a thread too.
