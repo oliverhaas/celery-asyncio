@@ -28,6 +28,7 @@ from kombu.compression import get_encoder as get_compression_encoder
 from kombu.serialization import dumps, loads, prepare_accept_content
 from kombu.serialization import registry as serializer_registry
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
+from kombu.utils.objects import cached_property
 from kombu.utils.url import maybe_sanitize_url
 from kombu.utils.uuid import uuid
 
@@ -946,14 +947,45 @@ class Backend:
                 retries += 1
                 await asyncio.sleep(sleep_amount)
 
-    async def _aread_until(self, deadline, read):
-        """Return ``await read()``, or raise TimeoutError when the backend has not answered by ``deadline``."""
+    @cached_property
+    def _outage_patience(self):
+        """Seconds that a client waits for a backend it cannot reach."""
+        policy = self.retry_policy
+        max_retries = policy.get("max_retries")
+        if not max_retries:
+            return math.inf
+        start, step, longest = (policy.get(f"interval_{key}", 0) for key in ("start", "step", "max"))
+        return sum(min(start + step * retry, longest) for retry in range(max_retries + 1))
+
+    def _read_until(self, deadline, fn):
+        """Return ``fn()``, a read or a write that can be repeated, for a client that waits out an outage.
+
+        Raise TimeoutError when the outage lasts to ``deadline``, if there is one.
+        """
+        patience, not_after = _store_retry.get() or (self._outage_patience, None)
+        if deadline is not None:
+            not_after = deadline if not_after is None else min(deadline, not_after)
+        token = _store_retry.set((patience, not_after))
+        try:
+            return self._with_store_retry(fn)
+        except Exception as exc:
+            in_outage = isinstance(exc, BackendGetMetaError) or self.exception_safe_to_retry(exc)
+            if in_outage and deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("The operation timed out.") from exc
+            raise
+        finally:
+            _store_retry.reset(token)
+
+    async def _aread_until(self, deadline, fn):
+        """Async version of :meth:`_read_until`, which gives up a call that hangs too."""
+        give_up = self._store_retry_deadline() or time.monotonic() + self._outage_patience
+        call = partial(self._awith_retry, fn, give_up)
         if deadline is None:
-            return await read()
+            return await call()
         limit = asyncio.timeout(max(deadline - time.monotonic(), _LAST_READ_TIMEOUT))
         try:
             async with limit:
-                return await read()
+                return await call()
         except builtins.TimeoutError as exc:
             # That of a socket is an error of the backend.
             if not limit.expired():
@@ -995,9 +1027,8 @@ class Backend:
         if deadline is not None:
             if remaining > 0:
                 sleep_amount = min(sleep_amount, _STORE_RETRY_MAX_SLEEP, remaining)
-            sleep_amount = min(sleep_amount, until_limit)
-            logger.warning("Result backend call failed: %r. Retrying in %.2fs.", exc, sleep_amount)
-        return sleep_amount
+            logger.warning("Result backend call failed: %r. Retrying in %.2fs.", exc, min(sleep_amount, until_limit))
+        return min(sleep_amount, until_limit)
 
     def _store_error_safe_to_retry(self, exc):
         """Return True if a failed store's error, or the error a BackendStoreError wraps, is safe to retry."""
@@ -1149,6 +1180,28 @@ class Backend:
         """Async version of restore_group."""
         return await sync_to_async(self.restore_group, thread_sensitive=False)(group_id, cache=cache)
 
+    async def aget_task_meta(self, task_id, cache=True):
+        """Async version of get_task_meta."""
+        self._ensure_not_eager()
+        if cache:
+            try:
+                return self._cache[task_id]
+            except KeyError:
+                pass
+        try:
+            meta = await self._awith_retry(partial(self._aget_task_meta_for, task_id))
+        except Exception as exc:
+            if self.always_retry and self.exception_safe_to_retry(exc):
+                raise_with_context(BackendGetMetaError("failed to get meta", task_id=task_id))
+            raise
+        if cache and meta.get("status") == states.SUCCESS:
+            self._cache[task_id] = meta
+        return meta
+
+    async def _aget_task_meta_for(self, task_id):
+        """Async version of _get_task_meta_for. Default uses sync_to_async."""
+        return await sync_to_async(self._get_task_meta_for, thread_sensitive=False)(task_id)
+
     async def await_for_pending(
         self,
         result,
@@ -1161,16 +1214,47 @@ class Backend:
         propagate=True,
     ):
         """Async version of wait_for_pending."""
-        return await sync_to_async(self.wait_for_pending, thread_sensitive=False)(
-            result,
+        self._ensure_not_eager()
+        if on_message is not None and not self.is_async:
+            raise ImproperlyConfigured("Backend does not support on_message callback")
+        meta = await self.await_for(
+            result.id,
             timeout=timeout,
             interval=interval,
-            no_ack=no_ack,
-            on_message=on_message,
             on_interval=on_interval,
-            callback=callback,
-            propagate=propagate,
+            on_message=on_message,
+            no_ack=no_ack,
         )
+        if meta:
+            result._maybe_set_cache(meta)
+            return result.maybe_throw(propagate=propagate, callback=callback)
+
+    async def await_for(self, task_id, timeout=None, interval=0.5, no_ack=True, on_interval=None, on_message=None):
+        """Async version of wait_for.
+
+        It polls on the event loop, so that a wait does not hold a thread of the executor.
+        """
+        self._ensure_not_eager()
+        interval = 0.5 if interval is None else interval
+        started = time.monotonic()
+        deadline = None if timeout is None else started + timeout
+
+        while True:
+            meta = await self._aread_until(deadline, partial(self.aget_task_meta, task_id))
+            if on_message is not None:
+                on_message(meta)
+            if meta["status"] in states.READY_STATES:
+                return meta
+            if on_interval:
+                on_interval()
+            nap = self._poll_delay(interval, started)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("The operation timed out.")
+                # Sleeping a whole interval would round a sub-interval timeout up.
+                nap = min(nap, remaining)
+            await asyncio.sleep(nap)
 
     async def aremove_pending_result(self, result):
         """Async version of remove_pending_result."""
@@ -1420,7 +1504,7 @@ class Backend:
         A caller can see the result of that run, and send the chord again, before the run has ended.
         """
         deadline = time.monotonic() + _CHORD_END_TIMEOUT
-        while not self._with_store_retry(reset) and time.monotonic() < deadline:
+        while not self._read_until(None, reset) and time.monotonic() < deadline:
             time.sleep(0.01)
 
     def current_task_children(self, request=None):
@@ -1494,12 +1578,13 @@ class SyncBackendMixin:
                 takes longer than `timeout` seconds.
         """
         self._ensure_not_eager()
-
+        interval = 0.5 if interval is None else interval
+        deadline = None if timeout is None else time.monotonic() + timeout
         time_elapsed = 0.0
 
         while 1:
             started = time.monotonic()
-            meta = self.get_task_meta(task_id)
+            meta = self._read_until(deadline, partial(self.get_task_meta, task_id))
             if meta["status"] in states.READY_STATES:
                 return meta
             if on_interval:
@@ -1514,6 +1599,10 @@ class SyncBackendMixin:
             nap = interval if timeout is None else min(interval, timeout - time_elapsed)
             time.sleep(nap)
             time_elapsed += nap
+
+    def _poll_delay(self, interval, wait_started):
+        """Return the seconds to sleep before the next poll of a wait that began at ``wait_started``."""
+        return interval
 
     def add_pending_result(self, result, weak=False):
         return result
@@ -1685,7 +1774,9 @@ class BaseKeyValueStoreBackend(Backend):
         while ids:
             keys = list(ids)
             started = time.monotonic()
-            r = self._mget_to_results(self.mget([self.get_key_for_task(k) for k in keys]), keys, READY_STATES)
+            deadline = None if timeout is None else started + timeout - time_elapsed
+            values = self._read_until(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
+            r = self._mget_to_results(values, keys, READY_STATES)
             cache.update(r)
             ids.difference_update({bytes_to_str(v) for v in r})
             # The backend request counts against the deadline, not only the sleep.
@@ -1714,6 +1805,120 @@ class BaseKeyValueStoreBackend(Backend):
             nap = interval if timeout is None else min(interval, timeout - time_elapsed)
             time.sleep(nap)  # don't busy loop.
             time_elapsed += nap
+
+    async def amget(self, keys):
+        """Async version of mget. Default uses sync_to_async."""
+
+        def read():
+            values = self.mget(keys)
+            # The values of a generator are read in the thread too.
+            return values if hasattr(values, "items") else list(values)
+
+        return await sync_to_async(read, thread_sensitive=False)()
+
+    async def aget_many(
+        self,
+        task_ids,
+        timeout=None,
+        interval=0.5,
+        no_ack=True,
+        on_message=None,
+        on_interval=None,
+        max_iterations=None,
+        READY_STATES=states.READY_STATES,
+    ):
+        """Async version of get_many - fetch multiple task results."""
+        interval = 0.5 if interval is None else interval
+        ids = task_ids if isinstance(task_ids, set) else set(task_ids)
+        cached_ids = set()
+        cache = self._cache
+        results = []
+
+        # First yield cached results
+        for task_id in ids:
+            try:
+                cached = cache[task_id]
+            except KeyError:
+                pass
+            else:
+                if cached["status"] in READY_STATES:
+                    results.append((bytes_to_str(task_id), cached))
+                    cached_ids.add(task_id)
+
+        ids.difference_update(cached_ids)
+        iterations = 0
+        time_elapsed = 0.0
+        wait_started = time.monotonic()
+
+        while ids:
+            keys = list(ids)
+            started = time.monotonic()
+            deadline = None if timeout is None else started + timeout - time_elapsed
+            values = await self._aread_until(deadline, partial(self.amget, [self.get_key_for_task(k) for k in keys]))
+            r = self._mget_to_results(values, keys, READY_STATES)
+            cache.update(r)
+            ids.difference_update({bytes_to_str(v) for v in r})
+            # The backend request counts against the deadline, not only the sleep.
+            time_elapsed += time.monotonic() - started
+            for key, value in r.items():
+                if on_message is not None:
+                    on_message(value)
+                results.append((bytes_to_str(key), value))
+            if not ids:
+                # Nothing left to time out on, as in `wait_for`.
+                break
+            # Not truthiness: a timeout of 0 polls once, it does not wait forever
+            # (upstream 1ea3d4f64).
+            if timeout is not None and time_elapsed >= timeout:
+                raise TimeoutError(f"Operation timed out ({timeout})")
+            if on_interval:
+                started = time.monotonic()
+                on_interval()
+                time_elapsed += time.monotonic() - started
+                if timeout is not None and time_elapsed >= timeout:
+                    raise TimeoutError(f"Operation timed out ({timeout})")
+            iterations += 1
+            if max_iterations and iterations >= max_iterations:
+                # No poll follows, so a sleep would only delay the caller.
+                break
+            nap = self._poll_delay(interval, wait_started)
+            # Sleeping a whole interval would round a sub-interval timeout up.
+            nap = nap if timeout is None else min(nap, timeout - time_elapsed)
+            await asyncio.sleep(nap)
+            time_elapsed += nap
+
+        return results
+
+    async def aiter_native(self, result, timeout=None, interval=0.5, no_ack=True, on_message=None, on_interval=None):
+        """Async version of iter_native - iterate over task results."""
+        self._ensure_not_eager()
+        results = result.results
+        if not results:
+            return []
+
+        all_results = []
+        remaining = {}
+        for res in results:
+            # Check if it's a ResultSet (has .results attribute)
+            if hasattr(res, "results") and hasattr(res, "id"):
+                all_results.append((res.id, res.results))
+            else:
+                remaining[res.id] = res
+
+        if remaining:
+            many_results = await self.aget_many(
+                remaining,
+                timeout=timeout,
+                interval=interval,
+                no_ack=no_ack,
+                on_message=on_message,
+                on_interval=on_interval,
+            )
+            for task_id, meta in many_results:
+                remaining[task_id]._maybe_set_cache(meta)
+                all_results.append((task_id, meta))
+
+        return all_results
 
     def _forget(self, task_id):
         self.delete(self.get_key_for_task(task_id))
@@ -1767,28 +1972,6 @@ class BaseKeyValueStoreBackend(Backend):
     async def aset(self, key, value):
         """Async version of set. Default uses sync_to_async."""
         return await sync_to_async(self.set, thread_sensitive=False)(key, value)
-
-    async def aget_task_meta(self, task_id, cache=True):
-        """Async version of get_task_meta."""
-        self._ensure_not_eager()
-        if cache:
-            try:
-                return self._cache[task_id]
-            except KeyError:
-                pass
-        try:
-            meta = await self._awith_retry(partial(self._aget_task_meta_for, task_id))
-        except Exception as exc:
-            if self.always_retry and self.exception_safe_to_retry(exc):
-                raise_with_context(BackendGetMetaError("failed to get meta", task_id=task_id))
-            raise
-        if cache and meta.get("status") == states.SUCCESS:
-            self._cache[task_id] = meta
-        return meta
-
-    async def _aget_task_meta_for(self, task_id):
-        """Async version of _get_task_meta_for. Default uses sync_to_async."""
-        return await sync_to_async(self._get_task_meta_for, thread_sensitive=False)(task_id)
 
     def _save_group(self, group_id, result):
         self._set_with_state(

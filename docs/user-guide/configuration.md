@@ -341,18 +341,30 @@ The Valkey/Redis and PostgreSQL backends read these settings. With
 `result_backend_always_retry` and no limit, these calls wait as long as the
 backend is down:
 
-- Reading a task's state or result, with `state`, `ready()`, `get()` or
-  `await aget()`
-- `get(timeout=...)`, as its timeout only counts while the backend answers
+- Reading a task's state or result, with `state`, `ready()`, or `get()` and
+  `await aget()` without a timeout
 - `join()`, `ready()` and the other state methods of a group
 - Storing a result, and `forget()`
 - `save()`, `restore()` and `delete()` of a group
 - Sending a chord and counting its header tasks
 
-`await aget(timeout=...)` ends at its timeout, or up to a second later.
-`get()` and `aget()` of a group do not retry and raise the error of the
-connection. Set `result_backend_max_retries` where a call must not wait without
-end.
+Set `result_backend_max_retries` where a call must not wait without end.
+
+`get()` and `aget()`, also of a group, wait through a short outage without these
+settings, and so does sending a chord. After 20 seconds they raise the error of
+the connection. With a `timeout` they raise `TimeoutError` when it ends first.
+`aget()` can end up to a second later, and a PostgreSQL server that accepts a
+query and never answers it can add 10 seconds. On PostgreSQL, `get()` does not
+wait through an outage, and its timeout only counts while the server answers.
+
+The 20 seconds are the default `retry_policy` of the backend. On Valkey/Redis,
+`result_backend_transport_options` can change it:
+
+```python
+app.conf.result_backend_transport_options = {
+    "retry_policy": {"max_retries": 60, "interval_start": 0, "interval_step": 1, "interval_max": 1},
+}
+```
 
 ### TLS
 

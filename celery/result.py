@@ -67,6 +67,21 @@ def denied_join_result():
         _set_task_join_will_block(reset_value)
 
 
+def _report_new_states(on_message):
+    """Return ``on_message`` without the polls of a wait that found no result, or the same state again."""
+    last = None
+
+    def report(meta):
+        nonlocal last
+        # The repr, as an exception does not equal the one of the next poll.
+        state = meta["status"], repr(meta.get("result")), meta.get("traceback")
+        if meta["status"] != states.PENDING and state != last:
+            last = state
+            on_message(meta)
+
+    return report
+
+
 class ResultBase:
     """Base class for results."""
 
@@ -215,28 +230,31 @@ class AsyncResult(ResultBase):
         """Prepare for get() without performing I/O.
 
         Returns:
-            tuple: (should_wait, _on_interval, cached_result) where:
+            tuple: (should_wait, _on_interval, _on_message, cached_result) where:
                 - should_wait: True if we need to wait for pending result
-                - _on_interval: callback promise for interval
+                - _on_interval: callback for interval
+                - _on_message: `on_message` for the new states only
                 - cached_result: the cached result if available, None otherwise
         """
         if self.ignored:
-            return False, None, None
+            return False, None, None, None
 
         if disable_sync_subtasks:
             assert_will_not_block()
-        _on_interval = promise()
+        _on_interval = on_interval
         if follow_parents and propagate and self.parent:
-            _on_interval = promise(self._maybe_reraise_parent_error, weak=True)
             self._maybe_reraise_parent_error()
-        if on_interval:
-            _on_interval.then(on_interval)
+
+            def _on_interval():
+                self._maybe_reraise_parent_error()
+                if on_interval:
+                    on_interval()
 
         if self._cache:
             self.maybe_throw(propagate=propagate, callback=callback)
-            return False, _on_interval, self.result
+            return False, _on_interval, None, self.result
 
-        return True, _on_interval, None
+        return True, _on_interval, on_message and _report_new_states(on_message), None
 
     def get(
         self,
@@ -279,6 +297,10 @@ class AsyncResult(ResultBase):
             no_ack (bool): Enable amqp no ack (automatically acknowledge
                 message).  If this is :const:`False` then the message will
                 **not be acked**.
+            on_message (Callable): Called with the result's meta-data for
+                every new state that the wait sees, the final one included.
+            on_interval (Callable): Called without arguments after every
+                poll that did not find the result.
             follow_parents (bool): Re-raise any exception raised by
                 parent tasks.
             disable_sync_subtasks (bool): Disable tasks to wait for sub tasks
@@ -292,7 +314,7 @@ class AsyncResult(ResultBase):
             Exception: If the remote call raised an exception then that
                 exception will be re-raised in the caller process.
         """
-        should_wait, _on_interval, cached_result = self._prepare_get(
+        should_wait, _on_interval, _on_message, cached_result = self._prepare_get(
             timeout=timeout,
             propagate=propagate,
             interval=interval,
@@ -308,16 +330,24 @@ class AsyncResult(ResultBase):
             return cached_result
 
         self.backend.add_pending_result(self)
-        return self.backend.wait_for_pending(
+        follow = bool(follow_parents and propagate and self.parent)
+        value = self.backend.wait_for_pending(
             self,
             timeout=timeout,
             interval=interval,
             on_interval=_on_interval,
             no_ack=no_ack,
-            propagate=propagate,
-            callback=callback,
-            on_message=on_message,
+            propagate=propagate and not follow,
+            callback=None if follow else callback,
+            on_message=_on_message,
         )
+        return self._throw_first_error(callback) if follow and self._cache else value
+
+    def _throw_first_error(self, callback):
+        """End a wait: a parent that failed since the last poll comes before this task, which fails with it."""
+        if self.state in states.PROPAGATE_STATES:
+            self._maybe_reraise_parent_error()
+        return self.maybe_throw(callback=callback)
 
     wait = get  # deprecated alias to :meth:`get`
 
@@ -408,7 +438,7 @@ class AsyncResult(ResultBase):
 
         Arguments and return value are the same as :meth:`get`.
         """
-        should_wait, _on_interval, cached_result = self._prepare_get(
+        should_wait, _on_interval, _on_message, cached_result = self._prepare_get(
             timeout=timeout,
             propagate=propagate,
             interval=interval,
@@ -425,16 +455,18 @@ class AsyncResult(ResultBase):
 
         self.backend.add_pending_result(self)
 
-        return await self.backend.await_for_pending(
+        follow = bool(follow_parents and propagate and self.parent)
+        value = await self.backend.await_for_pending(
             self,
             timeout=timeout,
             interval=interval,
             on_interval=_on_interval,
             no_ack=no_ack,
-            propagate=propagate,
-            callback=callback,
-            on_message=on_message,
+            propagate=propagate and not follow,
+            callback=None if follow else callback,
+            on_message=_on_message,
         )
+        return self._throw_first_error(callback) if follow and self._cache else value
 
     async def acollect(self, intermediate=False, **kwargs):
         """Async version of :meth:`collect`.
@@ -1044,8 +1076,7 @@ class ResultSet(ResultBase):
         """
         if disable_sync_subtasks:
             assert_will_not_block()
-        order_index = None if callback else {result.id: i for i, result in enumerate(self.results)}
-        acc = None if callback else [None for _ in range(len(self))]
+        values = {}
         deadline = None if timeout is None else time.monotonic() + timeout
         for task_id, meta in self.iter_native(timeout, interval, no_ack, on_message, on_interval):
             if isinstance(meta, list):
@@ -1065,8 +1096,9 @@ class ResultSet(ResultBase):
             if callback:
                 callback(task_id, value)
             else:
-                acc[order_index[task_id]] = value
-        return acc
+                values[task_id] = value
+        # By id, as the set can hold a result twice.
+        return None if callback else [values[result.id] for result in self.results]
 
     async def aget(
         self,
@@ -1172,21 +1204,40 @@ class ResultSet(ResultBase):
         """
         if disable_sync_subtasks:
             assert_will_not_block()
-        order_index = None if callback else {result.id: i for i, result in enumerate(self.results)}
-        acc = None if callback else [None for _ in range(len(self))]
+        if propagate:
+            for result in self.results:
+                # The backend reports only results that arrive during the wait.
+                if not isinstance(result, ResultSet) and self.backend.is_cached(result.id):
+                    result.maybe_throw()
+        values = {}
+        reported = set()
         deadline = None if timeout is None else time.monotonic() + timeout
 
-        # Use backend's async iter_native
+        def on_arrival(meta):
+            # aiter_native returns once all results are there. This is what join_native does
+            # with each one as it comes.
+            if on_message:
+                on_message(meta)
+            if meta["status"] not in states.READY_STATES:
+                return
+            if propagate and meta["status"] in states.PROPAGATE_STATES:
+                raise meta["result"]
+            if callback:
+                reported.add(meta["task_id"])
+                callback(meta["task_id"], meta["result"])
+
         results = await self.backend.aiter_native(
             self,
             timeout=timeout,
             interval=interval,
             no_ack=no_ack,
-            on_message=on_message,
+            on_message=on_arrival,
             on_interval=on_interval,
         )
 
         for task_id, meta in results:
+            if str(task_id) in reported:
+                continue
             if isinstance(meta, list):
                 # Nested ResultSet - need to await each child
                 value = []
@@ -1205,8 +1256,8 @@ class ResultSet(ResultBase):
             if callback:
                 callback(task_id, value)
             else:
-                acc[order_index[task_id]] = value
-        return acc
+                values[task_id] = value
+        return None if callback else [values[result.id] for result in self.results]
 
     async def aiter_native(self, timeout=None, interval=0.5, no_ack=True, on_message=None, on_interval=None):
         """Async version of :meth:`iter_native`.
@@ -1438,13 +1489,14 @@ class EagerResult(AsyncResult):
         """Async version of :meth:`exists`."""
         return True
 
-    def get(self, timeout=None, propagate=True, disable_sync_subtasks=True, **kwargs):
+    def get(self, timeout=None, propagate=True, disable_sync_subtasks=True, callback=None, **kwargs):
         # The task has run already: get() cannot block, so it is allowed inside a task.
-        if self.successful():
-            return self.result
-        elif self.state in states.PROPAGATE_STATES:
-            if propagate:
-                raise self.result if isinstance(self.result, Exception) else Exception(self.result)
+        failed = self.state in states.PROPAGATE_STATES
+        if failed and propagate:
+            raise self.result if isinstance(self.result, Exception) else Exception(self.result)
+        if failed or self.successful():
+            if callback:
+                callback(self.id, self.result)
             return self.result
 
     wait = get  # type: ignore[assignment]  # XXX compat

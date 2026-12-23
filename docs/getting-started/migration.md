@@ -334,6 +334,9 @@ await result.aget(timeout=10)
   already known
 - The `ChordError` of a failed chord has the error of the header task as its
   `__cause__`. In Celery only its text names that error
+- `get()` over Redis polls. It reads the result again after 2 ms, then less and
+  less often, up to every `interval` seconds, which is 0.5 by default.
+  `on_message` gets the states that a read finds, so it can miss a short one
 
 ### Signatures and canvases
 

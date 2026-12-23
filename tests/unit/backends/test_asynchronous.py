@@ -47,7 +47,23 @@ class test_AsyncBackendMixin:
             mget = Mock(name="mget")
             _mget_to_results = Mock(name="_mget_to_results")
 
+            def _read_until(self, deadline, read):
+                return read()
+
         return _Backend()
+
+    @pytest.fixture
+    def naps(self):
+        """The sleeps of a wait on a clock that only they move."""
+        clock = [100.0]
+        naps = []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            clock[0] += seconds
+
+        with patch("celery.backends.asynchronous.time", Mock(sleep=sleep, monotonic=lambda: clock[0])):
+            yield naps
 
     def test_wait_for_pending_immediate_result(self, backend):
         result = Mock()
@@ -159,31 +175,20 @@ class test_AsyncBackendMixin:
         assert items == [("task-1", meta)]
         r1._maybe_set_cache.assert_called_once_with(meta)
 
-    def test_wait_for_pending_uses_the_interval_the_caller_asked_for(self, backend):
+    @pytest.mark.parametrize(("interval", "longest"), [(0.25, 0.25), (None, 10.0)])
+    def test_wait_for_pending_polls_often_at_first_and_then_at_the_interval(self, backend, naps, interval, longest):
         result = Mock()
         result.id = "task-1"
-        backend.get_task_meta.side_effect = [
-            {"status": "PENDING", "result": None},
-            {"status": "SUCCESS", "result": 42},
-        ]
+        backend.get_task_meta.side_effect = lambda *args: {
+            "status": "SUCCESS" if sum(naps) > 60 else "PENDING",
+            "result": None,
+        }
 
-        with patch("celery.backends.asynchronous.time.sleep") as mock_sleep:
-            backend.wait_for_pending(result, timeout=600, interval=0.25)
+        backend.wait_for_pending(result, timeout=600, interval=interval)
 
-        mock_sleep.assert_called_once_with(0.25)
-
-    def test_wait_for_pending_derives_the_interval_without_one(self, backend):
-        result = Mock()
-        result.id = "task-1"
-        backend.get_task_meta.side_effect = [
-            {"status": "PENDING", "result": None},
-            {"status": "SUCCESS", "result": 42},
-        ]
-
-        with patch("celery.backends.asynchronous.time.sleep") as mock_sleep:
-            backend.wait_for_pending(result, timeout=600)
-
-        mock_sleep.assert_called_once_with(10.0)
+        assert naps[0] < 0.01
+        assert naps[-1] == max(naps) == longest
+        assert len([nap for nap in naps if nap < longest]) < 15
 
     def test_wait_for_pending_never_sleeps_past_the_timeout(self, backend):
         result = Mock()
@@ -196,20 +201,19 @@ class test_AsyncBackendMixin:
 
         assert all(call.args[0] <= 0.05 for call in mock_sleep.call_args_list)
 
-    def test_iter_native_uses_the_interval_the_caller_asked_for(self, backend):
+    def test_iter_native_polls_often_at_first_and_then_at_the_interval(self, backend, naps):
         r1 = Mock()
         r1.id = "task-1"
         del r1._cache
         result = Mock()
         result.results = [r1]
-
         meta = {"status": "SUCCESS", "result": 42}
-        backend._mget_to_results.side_effect = [{}, {"task-1": meta}]
+        backend._mget_to_results.side_effect = lambda *args: {"task-1": meta} if sum(naps) > 5 else {}
 
-        with patch("celery.backends.asynchronous.time.sleep") as mock_sleep:
-            assert list(backend.iter_native(result, timeout=600, interval=0.25)) == [("task-1", meta)]
+        assert list(backend.iter_native(result, timeout=600, interval=0.25)) == [("task-1", meta)]
 
-        mock_sleep.assert_called_once_with(0.25)
+        assert naps[0] < 0.01
+        assert naps[-1] == max(naps) == 0.25
 
     def test_iter_native_does_not_time_out_once_everything_arrived(self, backend):
         r1 = Mock()

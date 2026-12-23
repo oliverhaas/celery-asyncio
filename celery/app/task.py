@@ -1625,7 +1625,7 @@ class Task:
             added.append(result)
             return result
         result = self._prepare_add_to_chord(sig)
-        self.backend.add_to_chord(self.request.group, result)
+        await sync_to_async(self.backend.add_to_chord, thread_sensitive=False)(self.request.group, result)
         return sig if lazy else await sig.aapply_async()
 
     def _eager_chord_added(self, lazy):

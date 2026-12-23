@@ -2,6 +2,7 @@ import asyncio
 import logging
 import socket
 import tempfile
+import threading
 import warnings
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -2110,8 +2111,9 @@ class test_async_task_body(TasksCase):
         assert [h["task"] for h in published] == [self.mytask.name]
         self.app.backend.add_to_chord.assert_called_once()
 
-    async def test_async_body_aadd_to_chord_publishes_the_signature(self):
-        self.app.backend.add_to_chord = Mock(name="add_to_chord")
+    async def test_async_body_aadd_to_chord_publishes_the_signature_and_does_not_block_the_loop(self):
+        threads = []
+        self.app.backend.add_to_chord = lambda *_args: threads.append(threading.current_thread())
 
         @self.app.task(bind=True, shared=False)
         async def extending(self_):
@@ -2121,6 +2123,8 @@ class test_async_task_body(TasksCase):
             await self.trace(extending, chord=self.mytask.s(), group="gid")
 
         assert [h["task"] for h in published] == [self.mytask.name]
+        assert len(threads) == 1
+        assert threads[0] is not threading.current_thread()
 
     async def test_add_to_chord_lazy_publishes_nothing(self):
         self.app.backend.add_to_chord = Mock(name="add_to_chord")

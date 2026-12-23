@@ -2470,6 +2470,57 @@ class test_backend_retries:
             with pytest.raises(TimeoutError):
                 await b.aget_many(["task"], timeout=0.05)
 
+    @staticmethod
+    async def wait_for(backend, method, **options):
+        value = getattr(backend.app.AsyncResult("task", backend=backend), method)(**options)
+        return await value if method == "aget" else value
+
+    @pytest.fixture
+    def flaky_backend(self):
+        b = KVBackend(app=self.app)
+        b.retry_policy = {"max_retries": 4, "interval_start": 0, "interval_step": 0.05, "interval_max": 0.05}
+        b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        return b
+
+    @pytest.mark.parametrize("method", ["get", "aget"])
+    async def test_a_wait_rides_out_a_short_outage(self, flaky_backend, method):
+        found = flaky_backend.encode({"status": states.SUCCESS, "result": 42})
+        flaky_backend.get = Mock(side_effect=[None, ConnectionError(), ConnectionError(), found])
+
+        assert await self.wait_for(flaky_backend, method, interval=0.01) == 42
+
+    @pytest.mark.parametrize("method", ["get", "aget"])
+    async def test_a_wait_without_a_timeout_ends_in_a_long_outage(self, flaky_backend, method):
+        flaky_backend.get = Mock(side_effect=ConnectionError("down"))
+
+        with pytest.raises(ConnectionError, match="down"):
+            await self.wait_for(flaky_backend, method)
+
+    @pytest.mark.parametrize("method", ["get", "aget"])
+    @pytest.mark.parametrize("always_retry", [False, True])
+    async def test_a_wait_ends_at_its_timeout_in_an_outage(self, flaky_backend, method, always_retry):
+        flaky_backend.always_retry = always_retry
+        flaky_backend.retry_policy = {"max_retries": None}
+        flaky_backend.get = Mock(side_effect=ConnectionError("down"))
+        started = time.monotonic()
+
+        with pytest.raises(TimeoutError):
+            await self.wait_for(flaky_backend, method, timeout=0.1)
+
+        assert 0.1 <= time.monotonic() - started < 5
+
+    async def test_a_cancelled_async_wait_stops_polling(self):
+        b = KVBackend(app=self.app)
+        b.get = Mock(return_value=None)
+
+        with pytest.raises(builtins.TimeoutError):
+            async with asyncio.timeout(0.05):
+                await self.app.AsyncResult("task", backend=b).aget(interval=0.01)
+
+        polls = b.get.call_count
+        await asyncio.sleep(0.1)
+        assert polls <= b.get.call_count <= polls + 1
+
     async def test_an_async_wait_raises_the_timeout_of_a_socket_as_it_is(self):
         b = self.get_async_backend("redis")
         b.aget = AsyncMock(side_effect=builtins.TimeoutError("socket"))

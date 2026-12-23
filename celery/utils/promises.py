@@ -68,10 +68,12 @@ class promise:
         self.args = args
         self.kwargs = kwargs
         self.on_error = on_error
-        self._callbacks: list[tuple[Callable, Callable | None]] = []
+        self._chained: list[promise | barrier] = []
         self._value: Any = None
+        self._reason: Exception | None = None
         self._ready = False
         self._failed = False
+        self._handled = False
 
     @property
     def ready(self) -> bool:
@@ -89,9 +91,34 @@ class promise:
     def _fulfil(self, value: Any) -> Any:
         self._value = value
         self._ready = True
-        for callback, error_handler in self._callbacks:
-            _call_back(callback, value, error_handler)
+        self._run_chained()
         return value
+
+    def _fail(self, exc: Exception) -> bool:
+        """Report ``exc`` here and to the promises chained to this one; return whether one handles it."""
+        self._reason = exc
+        self._failed = True
+        if self.on_error is not None:
+            self.on_error(exc)
+        self._handled = self._run_chained() or self.on_error is not None
+        return self._handled
+
+    def _run_chained(self) -> bool:
+        """Run each chained promise once; return whether one handles the failure of this one.
+
+        One is popped before it runs, as :meth:`then` of another thread can get here too.
+        """
+        handled = False
+        while self._chained:
+            try:
+                chained = self._chained.pop(0)
+            except IndexError:
+                break
+            if self._ready:
+                _call_back(chained, self._value)
+            elif self._reason is not None and isinstance(chained, promise):
+                handled = chained._fail(self._reason) or handled
+        return handled
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Execute the promise."""
@@ -104,9 +131,7 @@ class promise:
             call_kwargs = {**self.kwargs, **kwargs} if kwargs else self.kwargs
             result = fun(*call_args, **call_kwargs)
         except Exception as exc:
-            self._failed = True
-            if self.on_error:
-                self.on_error(exc)
+            self._fail(exc)
             raise
         return self._fulfil(result)
 
@@ -114,38 +139,36 @@ class promise:
         self,
         callback: Callable,
         on_error: Callable | None = None,
-    ) -> promise:
-        """Add callback to be called when this promise is fulfilled."""
-        if self._ready:
-            # Already fulfilled, call immediately
-            _call_back(callback, self._value, on_error)
-        else:
-            self._callbacks.append((callback, on_error))
-        return self
+    ) -> promise | barrier:
+        """Call ``callback`` with the value of this promise once it is fulfilled.
+
+        Return the promise of the callback, so that a chained ``then()`` gets what the callback returns.
+        """
+        chained = callback if isinstance(callback, (promise, barrier)) else promise(callback, on_error=on_error)
+        self._chained.append(chained)
+        if self._ready or self._failed:
+            self._run_chained()
+        return chained
 
     def throw(self, exc: Exception, tb: Any = None) -> None:
         """Signal that the promise failed by re-raising the exception."""
-        self._failed = True
         if tb is not None:
             exc.__traceback__ = tb
-        if self.on_error:
-            self.on_error(exc)
+        self._fail(exc)
         raise exc
 
 
-def _call_back(callback: Callable, value: Any, error_handler: Callable | None) -> None:
+def _call_back(chained: promise | barrier, value: Any) -> None:
     """Run one chained callback, reporting rather than swallowing its errors.
 
     A callback that raises must not stop its siblings from running, so the
     exception goes to the error handler, or to the log when there is none.
     """
     try:
-        callback(value)
+        chained(value)
     except Exception as exc:
-        if error_handler is not None:
-            error_handler(exc)
-        else:
-            logger.exception("Error in promise callback %r: %r", callback, exc)
+        if not getattr(chained, "_handled", False):
+            logger.exception("Error in promise callback %r: %r", getattr(chained, "_fun", chained), exc)
 
 
 class starpromise(promise):

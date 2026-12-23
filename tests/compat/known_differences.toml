@@ -722,15 +722,6 @@ the loader [the loader of an app] cmdline_config_parser, beat: raises KeyError -
 '''
 
 [[difference]]
-cause = "Callbacks of result.then()"
-kind = "bug"
-reason = "A callback that is added to what then() returns gets the result, and not what the first callback returned. All callbacks run again if the result becomes ready twice, for example after forget()."
-behaviour = '''
-what results can do [a result] then: ['<AsyncResult: called back>', 'returned'] -> ['<AsyncResult: called back>', '<AsyncResult: called back>']
-what results can do [a result] then, on_ready again: 2 -> 4
-'''
-
-[[difference]]
 cause = "What a worker answers to remote control"
 kind = "undecided"
 reason = "Tools such as Flower read these replies. What is not set is {} or False, or None instead of 0 for a priority, and the broker does not show options that a connection does not have here."

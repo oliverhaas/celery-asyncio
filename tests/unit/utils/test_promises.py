@@ -97,6 +97,36 @@ class test_promise:
         assert [type(exc) for exc in errors] == [ZeroDivisionError]
         assert caplog.text == ""
 
+    def test_a_chained_then_gets_what_the_callback_returned(self):
+        seen = []
+        p = promise()
+        p.then(lambda value: value * 2).then(seen.append)
+
+        p(21)
+
+        assert seen == [42]
+
+    def test_callbacks_run_once_when_it_is_fulfilled_twice(self):
+        seen = []
+        p = promise()
+        p.then(seen.append)
+
+        p("first")
+        p("second")
+
+        assert seen == ["first"]
+
+    def test_an_error_reaches_the_handler_at_the_end_of_the_chain(self, caplog):
+        errors = []
+        p = promise()
+        p.then(lambda value: 1 / 0).then(print, errors.append)
+
+        with caplog.at_level(logging.ERROR, logger="celery.utils.promises"):
+            p("payload")
+
+        assert [type(exc) for exc in errors] == [ZeroDivisionError]
+        assert caplog.text == ""
+
     def test_throw_reports_to_on_error_and_reraises(self):
         errors = []
         p = promise(on_error=errors.append)

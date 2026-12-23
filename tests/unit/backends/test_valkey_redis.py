@@ -120,6 +120,8 @@ class Redis(conftest.MockCallbacks):
             return self.release_chord_claim
         if script == RedisBackend._CHORD_RESET_LUA:
             return self.reset_finished_chord
+        if script == RedisBackend._CHORD_ADD_LUA:
+            return self.count_added_task
 
         # The other script the backend registers on this client stores results:
         # for each key, SET unless the status stored there is one of the
@@ -171,6 +173,11 @@ class Redis(conftest.MockCallbacks):
         for key in keys:
             self.keyspace.pop(key, None)
         return 1
+
+    def count_added_task(self, keys, args):
+        added_key, call_key = keys
+        if self.set(call_key, 1, nx=True, ex=args[0]):
+            self.keyspace[added_key] = self.keyspace.get(added_key, 0) + 1
 
     def release_chord_claim(self, keys, args):
         claim_key, *chord_keys = keys
@@ -1073,7 +1080,8 @@ class test_RedisBackend(basetest_RedisBackend):
         b = self.Backend("redis://", app=self.app)
         gid = uuid()
         b.add_to_chord(gid, "sig")
-        b.client.incr.assert_called_with(b.get_key_for_group(gid, ".t"), 1)
+        b.add_to_chord(gid, "sig")
+        assert b.client.keyspace[b.get_key_for_group(gid, ".t")] == 2
 
     def test_set_chord_size(self):
         b = self.Backend("redis://", app=self.app)
@@ -2190,7 +2198,7 @@ class test_RedisBackend_aget_many:
             for i, tid in enumerate(ids):
                 self.b.store_result(tid, i, states.SUCCESS)
 
-        with patch("celery.backends.valkey_redis.monotonic", return_value=0.0):
+        with patch("celery.backends.base.time", Mock(monotonic=lambda: 0.0)):
             results = await self.b.aget_many(ids, timeout=0.01, interval=0.01, on_interval=results_arrive)
 
         assert len(results) == 3
@@ -2204,8 +2212,8 @@ class test_RedisBackend_aget_many:
             return await amget(keys)
 
         with (
-            patch("celery.backends.valkey_redis.monotonic", lambda: clock[0]),
-            patch("celery.backends.valkey_redis.asyncio.sleep", AsyncMock()),
+            patch("celery.backends.base.time", Mock(monotonic=lambda: clock[0])),
+            patch("celery.backends.base.asyncio.sleep", AsyncMock()),
             patch.object(self.b, "amget", side_effect=slow_amget) as polls,
             pytest.raises(TimeoutError),
         ):
@@ -2220,8 +2228,8 @@ class test_RedisBackend_aget_many:
             clock[0] += 5.0
 
         with (
-            patch("celery.backends.valkey_redis.monotonic", lambda: clock[0]),
-            patch("celery.backends.valkey_redis.asyncio.sleep", AsyncMock()) as sleep,
+            patch("celery.backends.base.time", Mock(monotonic=lambda: clock[0])),
+            patch("celery.backends.base.asyncio.sleep", AsyncMock()) as sleep,
             pytest.raises(TimeoutError),
         ):
             await self.b.aget_many([uuid()], timeout=2, interval=0.5, on_interval=slow_callback)
@@ -2229,7 +2237,7 @@ class test_RedisBackend_aget_many:
         sleep.assert_not_called()
 
     async def test_does_not_sleep_after_the_last_iteration(self):
-        with patch("celery.backends.valkey_redis.asyncio.sleep", AsyncMock()) as sleep:
+        with patch("celery.backends.base.asyncio.sleep", AsyncMock()) as sleep:
             assert await self.b.aget_many([uuid()], interval=10, max_iterations=1) == []
 
         sleep.assert_not_called()
@@ -2482,12 +2490,7 @@ class test_RedisBackend_aon_chord_part_return:
             self.b.on_chord_part_return(request, states.FAILURE, KeyError(10))
         fail.assert_called_once()
 
-    @pytest.mark.parametrize("variant", ["sync", "async"])
-    @pytest.mark.parametrize("lost", ["request", "reply"])
-    @pytest.mark.parametrize(
-        "nth_call", range(7), ids=["reopen", "size", "record", "claim", "read", "extend", "release"]
-    )
-    async def test_a_chord_body_is_sent_once_when_one_call_loses_its_connection(self, caplog, variant, lost, nth_call):
+    def _lose_connection_at(self, nth_call, lost):
         client, async_client = self.b.client, self.b.async_client
         calls = itertools.count()
 
@@ -2501,12 +2504,38 @@ class test_RedisBackend_aon_chord_part_return:
 
             return run
 
+        register_script = client.register_script
+        client.register_script = lambda script: lossy(register_script(script))
+        for name in ("delete", "set", "hset", "hvals"):
+            setattr(client, name, lossy(getattr(client, name)))
+            setattr(async_client, name, AsyncMock(side_effect=getattr(client, name)))
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    @pytest.mark.parametrize("lost", ["request", "reply"])
+    @pytest.mark.parametrize("nth_call", range(4), ids=["reset", "reopen", "size", "add"])
+    async def test_a_chord_is_sent_and_extended_when_one_call_loses_its_connection(self, variant, lost, nth_call):
+        self._lose_connection_at(nth_call, lost)
+
+        self.b.apply_chord(("gid", [self.app.AsyncResult("header-task")]), self.app.signature("body"))
+        if variant == "sync":
+            self.b.set_chord_size("gid", 1)
+        else:
+            await self.b.aset_chord_size("gid", 1)
+        self.b.add_to_chord("gid", self.app.AsyncResult("added-task"))
+
+        keyspace = self.b.client.keyspace
+        assert keyspace[self.b.get_key_for_group("gid", ".s")] == 1
+        assert keyspace[self.b.get_key_for_group("gid", ".t")] == 1
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    @pytest.mark.parametrize("lost", ["request", "reply"])
+    @pytest.mark.parametrize(
+        "nth_call", range(7), ids=["reopen", "size", "record", "claim", "read", "extend", "release"]
+    )
+    async def test_a_chord_body_is_sent_once_when_one_call_loses_its_connection(self, caplog, variant, lost, nth_call):
+        client = self.b.client
         with self._chord("gid-lossy", 1) as ((request,), callback_sig):
-            register_script = client.register_script
-            client.register_script = lambda script: lossy(register_script(script))
-            for name in ("delete", "setex", "hset", "hvals"):
-                setattr(client, name, lossy(getattr(client, name)))
-                setattr(async_client, name, AsyncMock(side_effect=getattr(client, name)))
+            self._lose_connection_at(nth_call, lost)
             token = _store_retry.set((10.0, None))
             try:
                 if variant == "sync":

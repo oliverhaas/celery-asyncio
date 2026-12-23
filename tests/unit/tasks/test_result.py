@@ -9,8 +9,9 @@ import pytest
 
 from celery import _state, states, uuid
 from celery.app.task import Context
-from celery.backends.base import Backend, SyncBackendMixin
-from celery.exceptions import Ignore, ImproperlyConfigured, IncompleteStream, TaskRevokedError, TimeoutError
+from celery.backends.asynchronous import AsyncBackendMixin
+from celery.backends.base import Backend, BaseKeyValueStoreBackend, SyncBackendMixin
+from celery.exceptions import ChordError, Ignore, ImproperlyConfigured, IncompleteStream, TaskRevokedError, TimeoutError
 from celery.result import (
     AsyncResult,
     EagerResult,
@@ -75,6 +76,117 @@ class _MockBackend:
 
     def remove_pending_result(self, *args, **kwargs):
         return True
+
+
+class PolledBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
+    """A backend that shows the next of the given states on each poll of a task, and then the last one again."""
+
+    supports_native_join = True
+
+    def __init__(self, app, **polls):
+        super().__init__(app=app)
+        self.polls = {
+            self.get_key_for_task(task_id): [
+                self.encode({"task_id": task_id, "status": state, "result": self.encode_result(result, state)})
+                for state, result in task_states
+            ]
+            for task_id, task_states in polls.items()
+        }
+
+    def get(self, key):
+        task_states = self.polls[key]
+        return task_states.pop(0) if len(task_states) > 1 else task_states[0]
+
+    def mget(self, keys):
+        return [self.get(key) for key in keys]
+
+
+async def wait_for(result, method, **options):
+    value = getattr(result, method)(**options)
+    return await value if method == "aget" else value
+
+
+@pytest.mark.parametrize("method", ["get", "aget"])
+class test_waits:
+    async def test_on_message_gets_every_new_state_once(self, method):
+        backend = PolledBackend(
+            self.app,
+            t=[
+                (states.PENDING, None),
+                (states.STARTED, {"pid": 1}),
+                (states.STARTED, {"pid": 1}),
+                (states.RETRY, KeyError("again")),
+                (states.RETRY, KeyError("again")),
+                (states.SUCCESS, 42),
+            ],
+        )
+        seen = []
+
+        value = await wait_for(
+            self.app.AsyncResult("t", backend=backend),
+            method,
+            interval=0.001,
+            on_message=lambda meta: seen.append((meta["task_id"], meta["status"])),
+        )
+
+        assert value == 42
+        assert seen == [("t", states.STARTED), ("t", states.RETRY), ("t", states.SUCCESS)]
+
+    async def test_on_interval_is_called_without_arguments(self, method):
+        backend = PolledBackend(self.app, t=[(states.PENDING, None), (states.SUCCESS, 42)])
+        on_interval = Mock()
+
+        await wait_for(self.app.AsyncResult("t", backend=backend), method, on_interval=on_interval)
+
+        assert on_interval.call_args_list == [call()]
+
+    async def test_the_error_of_a_parent_comes_before_the_one_it_causes(self, method):
+        backend = PolledBackend(
+            self.app,
+            header=[(states.PENDING, None), (states.FAILURE, ValueError("boom"))],
+            body=[(states.FAILURE, ChordError("Dependency header raised"))],
+        )
+        header = self.app.GroupResult("group", [self.app.AsyncResult("header", backend=backend)])
+
+        with pytest.raises(ValueError, match="boom"):
+            await wait_for(self.app.AsyncResult("body", backend=backend, parent=header), method)
+
+    async def test_a_group_raises_its_first_failure_at_once(self, method, monkeypatch):
+        backend = PolledBackend(self.app, slow=[(states.PENDING, None)], failed=[(states.FAILURE, KeyError("why"))])
+        monkeypatch.setattr("celery.Celery.backend", backend)
+        group = self.app.GroupResult("group", [self.app.AsyncResult("slow"), self.app.AsyncResult("failed")])
+
+        for _ in range(2):
+            with pytest.raises(KeyError, match="why"):
+                await wait_for(group, method, timeout=1)
+
+    async def test_a_set_can_hold_a_result_twice(self, method, monkeypatch):
+        backend = PolledBackend(self.app, a=[(states.SUCCESS, 1)], b=[(states.SUCCESS, 2)])
+        monkeypatch.setattr("celery.Celery.backend", backend)
+        results = self.app.ResultSet([self.app.AsyncResult(task_id) for task_id in "aba"])
+
+        assert await wait_for(results, method, timeout=1) == [1, 2, 1]
+
+    async def test_an_interval_of_none_means_the_default(self, method):
+        self.app.conf.result_backend = "cache+memory://"
+        result = self.app.AsyncResult(uuid())
+
+        with pytest.raises(TimeoutError):
+            await wait_for(result, method, timeout=0.01, interval=None)
+
+    @pytest.mark.parametrize("propagate", [False, True])
+    @pytest.mark.parametrize("state", [states.SUCCESS, states.FAILURE])
+    async def test_an_eager_result_calls_the_callback_as_a_stored_one_does(self, method, state, propagate):
+        callback = Mock()
+        value = KeyError("why") if state == states.FAILURE else 42
+
+        try:
+            await wait_for(EagerResult("t", value, state), method, callback=callback, propagate=propagate)
+        except KeyError:
+            assert propagate
+            callback.assert_not_called()
+        else:
+            callback.assert_called_once_with("t", value)
 
 
 class test_AsyncResult:

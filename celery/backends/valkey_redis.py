@@ -72,7 +72,7 @@ from kombu.utils.uuid import uuid
 from celery import states
 from celery.backends.base import _store_retry
 from celery.canvas import maybe_signature
-from celery.exceptions import BackendStoreError, ChordError, ImproperlyConfigured, TimeoutError
+from celery.exceptions import BackendStoreError, ChordError, ImproperlyConfigured
 from celery.result import GroupResult, result_from_tuple
 from celery.utils.eventloop import close_with_loop, drop_closed_loops
 from celery.utils.functional import _regen, dictfilter
@@ -161,6 +161,8 @@ CHORD_CLAIM_MIN_EXPIRES = 5
 #: Shortest time, in seconds, a dispatched chord stays marked done, so a late
 #: copy of one of its header tasks cannot dispatch the body again.
 CHORD_DONE_MIN_EXPIRES = 300
+#: Seconds in which adding a task to a chord may be tried again without counting it twice.
+CHORD_ADD_EXPIRES = 3600
 
 
 def _consume_outcome(future):
@@ -308,6 +310,14 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
 end
 redis.call('DEL', unpack(KEYS))
 return 1
+"""
+
+    #: Counts a task added to a chord in KEYS[1], once for the call that KEYS[2] stands for,
+    #: so a call whose reply was lost can be repeated in the next ARGV[1] seconds.
+    _CHORD_ADD_LUA = """\
+if redis.call('SET', KEYS[2], 1, 'NX', 'EX', ARGV[1]) then
+    redis.call('INCR', KEYS[1])
+end
 """
 
     def __init__(
@@ -789,7 +799,8 @@ return 1
         return self.client.expire(key, value)
 
     def add_to_chord(self, group_id, result):
-        self.client.incr(self.get_key_for_group(group_id, ".t"), 1)
+        keys = [self.get_key_for_group(group_id, suffix) for suffix in (".t", f".t.{uuid()}")]
+        self._read_until(None, partial(self._chord_add_script, keys=keys, args=[CHORD_ADD_EXPIRES]))
 
     def set_chord_size(self, group_id, chord_size):
         def store():
@@ -797,7 +808,7 @@ return 1
             self.delete(self.get_key_for_group(group_id, ".c"))
             self.set(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
 
-        self._with_store_retry(store)
+        self._read_until(None, store)
 
     def apply_chord(self, header_result_args, body, **kwargs):
         # A frozen chord that is sent again reuses its group id, so what the last run left goes.
@@ -822,6 +833,10 @@ return 1
     @cached_property
     def _chord_reset_script(self):
         return self.client.register_script(self._CHORD_RESET_LUA)
+
+    @cached_property
+    def _chord_add_script(self):
+        return self.client.register_script(self._CHORD_ADD_LUA)
 
     @cached_property
     def _transport_options(self):
@@ -1066,7 +1081,7 @@ return 1
             await self.adelete(self.get_key_for_group(group_id, ".c"))
             await self.aset(self.get_key_for_group(group_id, ".s"), chord_size, expires=self.chord_expires)
 
-        await self._awith_store_retry(store)
+        await self._aread_until(None, store)
 
     def _create_client(self, **params):
         # No more than one per thread that uses the backend, but redis-py 8 sets a limit of 100.
@@ -1319,57 +1334,6 @@ return 1
             return {"status": states.PENDING, "result": None}
         return self.decode_result(meta)
 
-    async def await_for_pending(
-        self,
-        result,
-        timeout=None,
-        interval=0.5,
-        no_ack=True,
-        on_message=None,
-        on_interval=None,
-        callback=None,
-        propagate=True,
-    ):
-        """Async version of wait_for_pending - wait for task result."""
-        self._ensure_not_eager()
-        meta = await self.await_for(
-            result.id,
-            timeout=timeout,
-            interval=interval,
-            on_interval=on_interval,
-            on_message=on_message,
-            no_ack=no_ack,
-        )
-        if meta:
-            result._maybe_set_cache(meta)
-            return result.maybe_throw(propagate=propagate, callback=callback)
-
-    async def await_for(self, task_id, timeout=None, interval=0.5, no_ack=True, on_interval=None, on_message=None):
-        """Async version of wait_for - poll for task result.
-
-        The wait never overshoots ``timeout``: the last sleep is trimmed to
-        whatever is left of it, so a 50 ms deadline does not cost a full
-        poll interval.
-        """
-        self._ensure_not_eager()
-        deadline = None if timeout is None else monotonic() + timeout
-
-        while True:
-            meta = await self._aread_until(deadline, partial(self.aget_task_meta, task_id))
-            if on_message is not None:
-                on_message(meta)
-            if meta["status"] in states.READY_STATES:
-                return meta
-            if on_interval:
-                on_interval()
-            sleep_for = interval
-            if deadline is not None:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("The operation timed out.")
-                sleep_for = min(interval, remaining)
-            await asyncio.sleep(sleep_for)
-
     async def aforget(self, task_id):
         """Async version of forget."""
         self._cache.pop(task_id, None)
@@ -1402,108 +1366,6 @@ return 1
             if cache:
                 self._cache[group_id] = meta
         return meta["result"]
-
-    async def aget_many(
-        self,
-        task_ids,
-        timeout=None,
-        interval=0.5,
-        no_ack=True,
-        on_message=None,
-        on_interval=None,
-        max_iterations=None,
-        READY_STATES=states.READY_STATES,
-    ):
-        """Async version of get_many - fetch multiple task results."""
-        interval = 0.5 if interval is None else interval
-        ids = task_ids if isinstance(task_ids, set) else set(task_ids)
-        cached_ids = set()
-        cache = self._cache
-        results = []
-
-        # First yield cached results
-        for task_id in ids:
-            try:
-                cached = cache[task_id]
-            except KeyError:
-                pass
-            else:
-                if cached["status"] in READY_STATES:
-                    results.append((bytes_to_str(task_id), cached))
-                    cached_ids.add(task_id)
-
-        ids.difference_update(cached_ids)
-        iterations = 0
-        time_elapsed = 0.0
-
-        while ids:
-            keys = list(ids)
-            started = monotonic()
-            deadline = None if timeout is None else started + timeout - time_elapsed
-            values = await self._aread_until(deadline, partial(self.amget, [self.get_key_for_task(k) for k in keys]))
-            r = self._mget_to_results(values, keys, READY_STATES)
-            cache.update(r)
-            ids.difference_update({bytes_to_str(v) for v in r})
-            # The backend request counts against the deadline, not only the sleep.
-            time_elapsed += monotonic() - started
-            for key, value in r.items():
-                if on_message is not None:
-                    on_message(value)
-                results.append((bytes_to_str(key), value))
-            if not ids:
-                # Nothing left to time out on, as in `wait_for`.
-                break
-            # Not truthiness: a timeout of 0 polls once, it does not wait forever
-            # (upstream 1ea3d4f64).
-            if timeout is not None and time_elapsed >= timeout:
-                raise TimeoutError(f"Operation timed out ({timeout})")
-            if on_interval:
-                started = monotonic()
-                on_interval()
-                time_elapsed += monotonic() - started
-                if timeout is not None and time_elapsed >= timeout:
-                    raise TimeoutError(f"Operation timed out ({timeout})")
-            iterations += 1
-            if max_iterations and iterations >= max_iterations:
-                # No poll follows, so a sleep would only delay the caller.
-                break
-            # Sleeping a whole interval would round a sub-interval timeout up.
-            nap = interval if timeout is None else min(interval, timeout - time_elapsed)
-            await asyncio.sleep(nap)
-            time_elapsed += nap
-
-        return results
-
-    async def aiter_native(self, result, timeout=None, interval=0.5, no_ack=True, on_message=None, on_interval=None):
-        """Async version of iter_native - iterate over task results."""
-        self._ensure_not_eager()
-        results = result.results
-        if not results:
-            return []
-
-        all_results = []
-        remaining = {}
-        for res in results:
-            # Check if it's a ResultSet (has .results attribute)
-            if hasattr(res, "results") and hasattr(res, "id"):
-                all_results.append((res.id, res.results))
-            else:
-                remaining[res.id] = res
-
-        if remaining:
-            many_results = await self.aget_many(
-                remaining,
-                timeout=timeout,
-                interval=interval,
-                no_ack=no_ack,
-                on_message=on_message,
-                on_interval=on_interval,
-            )
-            for task_id, meta in many_results:
-                remaining[task_id]._maybe_set_cache(meta)
-                all_results.append((task_id, meta))
-
-        return all_results
 
     async def _aset_with_state(self, key, value, state):
         """Async version of _set_with_state using native async Redis client."""
