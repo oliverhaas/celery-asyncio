@@ -724,9 +724,9 @@ class test_Pidfile:
             platforms.PIDFILE_FLAGS,
             platforms.PIDFILE_MODE,
         )
-        fdopen.assert_called_with(13, "w")
+        fdopen.assert_called_with(13, "w", encoding="utf-8")
         fsync.assert_called_with(13)
-        open_.assert_called_with(p.path)
+        open_.assert_called_with(p.path, encoding="utf-8")
 
     @patch("os.fsync")
     @patch("os.getpid")

@@ -2,6 +2,7 @@
 # https://github.com/celery/kombu
 """Utilities."""
 
+from .functional import reprkwargs
 from .imports import symbol_by_name
 
-__all__ = ("symbol_by_name",)
+__all__ = ("reprkwargs", "symbol_by_name")

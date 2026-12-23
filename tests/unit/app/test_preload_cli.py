@@ -1,5 +1,6 @@
 import contextlib
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import click
@@ -101,6 +102,21 @@ def test_plugin_command_without_var_keyword_accepts_preload_options(received):
 
     assert result.exit_code == 0, result.output
     assert entered == [True]
+    assert received == [{"ini": "some.ini", "ini_var": None}]
+
+
+def test_plugin_command_may_have_a_type_hint_for_the_type_checker_only(received):
+    if TYPE_CHECKING:
+        from decimal import Decimal
+
+    @click.command("plugin")
+    def plugin(price: Decimal = 0):
+        pass
+
+    with temporary_command(plugin):
+        result = CliRunner().invoke(celery, [*PYRAMID, "plugin", "--ini", "some.ini"], catch_exceptions=False)
+
+    assert result.exit_code == 0, result.output
     assert received == [{"ini": "some.ini", "ini_var": None}]
 
 

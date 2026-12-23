@@ -2,6 +2,8 @@
 # https://github.com/celery/celery
 """Entry-point for the :program:`celery` umbrella command."""
 
+import os
+import signal
 import sys
 
 __all__ = ("main",)
@@ -9,6 +11,11 @@ __all__ = ("main",)
 
 def main() -> None:
     """Entrypoint to the ``celery`` umbrella command."""
+    if os.getpid() == 1:
+        # The kernel drops a signal that PID 1 of a container has no handler for. Until the
+        # command installs its own handlers, exit as every other process does by default.
+        signal.signal(signal.SIGTERM, lambda signum, frame: os._exit(128 + signum))
+
     from celery.bin.celery import main as _main
 
     sys.exit(_main())

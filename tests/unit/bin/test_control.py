@@ -142,6 +142,14 @@ def test_friendly_error_when_broker_unreachable(target, argv, label, cli_runner:
     assert "Traceback" not in res.output
 
 
+@pytest.mark.parametrize("broker", ["redis://127.0.0.1:1", "amqp://127.0.0.1:1"])
+def test_friendly_error_for_the_error_of_the_client_library(broker, cli_runner: CliRunner):
+    res = cli_runner.invoke(celery, [*_GLOBAL_OPTIONS[:-1], broker, "status"], catch_exceptions=False)
+
+    assert res.exit_code == EX_UNAVAILABLE, (res, res.output)
+    assert "Error: Could not connect to the message broker." in res.output
+
+
 @pytest.mark.parametrize(("target", "argv", "label"), _REMOTE_COMMANDS, ids=["status", "inspect", "control"])
 def test_unexpected_error_is_summarized(target, argv, label, cli_runner: CliRunner):
     with patch(target, side_effect=RuntimeError("boom")):

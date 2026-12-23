@@ -773,6 +773,17 @@ class test_Consumer(ConsumerTestCase):
                 with pytest.raises(ConnectionError):
                     await c.ensure_connected(conn)
 
+    async def test_ensure_connected_retries_on_startup_without_broker_connection_retry(self):
+        c = self.get_consumer()
+        c.app.conf.broker_connection_retry_on_startup = True
+        c.app.conf.broker_connection_retry = False
+        conn = AsyncMock()
+
+        await c.ensure_connected(conn)
+
+        conn.ensure_connection.assert_awaited_once()
+        conn.connect.assert_not_called()
+
 
 @pytest.mark.parametrize(
     "broker_connection_retry_on_startup,is_connection_loss_on_startup",

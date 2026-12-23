@@ -392,6 +392,14 @@ class test_State:
         assert worker2.pid == 40
         assert not created2
 
+    def test_a_task_event_uses_the_clock_of_the_receiver_for_the_heartbeat(self):
+        now = time()
+        state = State()
+        state.event(
+            Event("task-received", hostname="w", uuid=uuid(), clock=1, timestamp=now - 600, local_received=now),
+        )
+        assert state.workers["w"].heartbeats == [now]
+
     def test_worker_online_offline(self):
         r = ev_worker_online_offline(State())
         next(r)

@@ -51,6 +51,7 @@ class test_Info:
     "s,maxsize,expected",
     [
         ("ABCDEFGHI", 3, "ABC..."),
+        ("ABCDEFGHI", 9, "ABCDEFGHI"),
         ("ABCDEFGHI", 10, "ABCDEFGHI"),
     ],
 )
@@ -65,6 +66,7 @@ def test_truncate_text(s, maxsize, expected):
         (("ABCDEFGHI", 6), "ABC..."),
         (("ABCDEFGHI", 20), "ABCDEFGHI"),
         (("ABCDEFGHI", 6, None), "ABCDEF"),
+        (("ABCDEFGHI", 2), "AB"),
     ],
 )
 def test_abbr(args, expected):

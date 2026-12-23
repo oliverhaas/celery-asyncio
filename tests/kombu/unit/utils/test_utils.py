@@ -17,6 +17,12 @@ def test_every_name_in_all_is_importable():
         assert getattr(kombu.utils, name, None) is not None, name
 
 
+def test_reprkwargs_is_exported():
+    from kombu.utils import reprkwargs
+
+    assert reprkwargs({"a": 1}) == "a=1"
+
+
 @pytest.mark.parametrize(
     "version,expected",
     [

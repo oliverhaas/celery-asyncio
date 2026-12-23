@@ -783,6 +783,14 @@ class test_ControlPanel:
             assert list(maybe_list(header_to_revoke[key])) == revoked_stamps[key]
         revoked_stamps.clear()
 
+    def test_revoke_by_stamped_headers_given_as_pairs_keeps_every_value(self):
+        revoked_stamps.clear()
+        try:
+            control.revoke_by_stamped_headers(self.create_state(), ["team=a", "team=b", "url=/x?y=z"])
+            assert revoked_stamps == {"team": ["a", "b"], "url": ["/x?y=z"]}
+        finally:
+            revoked_stamps.clear()
+
     def test_revoke_by_stamped_headers_skips_a_stamped_header_without_a_value(self):
         message = self.TaskMessage(self.mytask.name, "do re mi")
         message.headers.update({"stamped_headers": ["empty", "foo"], "stamps": {"foo": "bar"}})

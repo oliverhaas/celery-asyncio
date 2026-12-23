@@ -2,6 +2,7 @@
 # https://github.com/celery/celery
 """Click customizations for Celery."""
 
+import annotationlib
 import inspect
 import json
 import numbers
@@ -134,7 +135,14 @@ def handle_remote_command_error(command: str, exc: Exception) -> NoReturn:
         # Already has a message and an exit code of its own.
         raise exc
 
-    if isinstance(exc, OperationalError):
+    # The error of the client library arrives here, which only the transport knows.
+    try:
+        app = click.get_current_context().obj.app
+        connection_errors = app.connection_for_write().connection_errors
+    except Exception:
+        connection_errors = ()  # A URL that no transport takes, which `exc` says already.
+
+    if isinstance(exc, (OperationalError, *connection_errors)):
         raise CeleryCommandException(
             message=(
                 "Could not connect to the message broker. "
@@ -192,7 +200,9 @@ def consume_preload_options(fun):
 def take_preload_options(app, kwargs, fun):
     """Return the preload values in ``kwargs``, removing those ``fun`` cannot accept."""
     try:
-        parameters = inspect.signature(fun).parameters.values()
+        # FORWARDREF: a type hint may exist for the type checker only.
+        signature = inspect.signature(fun, annotation_format=annotationlib.Format.FORWARDREF)
+        parameters = signature.parameters.values()
     except TypeError, ValueError:
         parameters = ()
     accepts_any = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters)

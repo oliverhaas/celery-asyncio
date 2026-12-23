@@ -135,7 +135,7 @@ class test_saferepr:
         assert saferepr(D_D_TEXT, 100).endswith("...', ...}}")
 
     def test_maxlen_closes_every_open_container(self):
-        assert saferepr([[[1, 2, 3] * 5] * 3], 10) == "[[[1, 2, 3..., ...]]]"
+        assert saferepr([[[1, 2, 3] * 5] * 3], 10) == "[[[1, 2, 3, ...]]]"
 
     def test_maxlen_leaves_the_rest_unvisited(self):
         # The closing brackets used to be found by walking everything after
@@ -150,7 +150,7 @@ class test_saferepr:
                     pulled += 1
                     yield item
 
-        assert saferepr(counting(range(100_000)), 20) == "[0, 1, 2, 3, 4, 5, 6..., ...]"
+        assert saferepr(counting(range(100_000)), 20) == "[0, 1, 2, 3, 4, 5, 6, ...]"
         assert pulled < 20
 
     @pytest.mark.parametrize(

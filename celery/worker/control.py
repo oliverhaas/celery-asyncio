@@ -203,7 +203,10 @@ def revoke_by_stamped_headers(state, headers, terminate=False, signal=None, **kw
     signum = _signals.signum(signal or TERM_SIGNAME)
 
     if isinstance(headers, list):
-        headers = {h.split("=")[0]: h.split("=")[1] for h in headers}
+        stamps_by_header = defaultdict(list)
+        for header, stamp in (pair.split("=", 1) for pair in headers):
+            stamps_by_header[header].append(stamp)
+        headers = dict(stamps_by_header)
 
     for header, stamps in headers.items():
         updated_stamps = maybe_list(worker_state.revoked_stamps.get(header) or []) + list(maybe_list(stamps))

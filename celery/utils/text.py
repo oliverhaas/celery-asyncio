@@ -72,7 +72,9 @@ def abbr(S: str, max: int, ellipsis: str | bool = "...") -> str:
     if S is None:
         return "???"
     if len(S) > max:
-        return (isinstance(ellipsis, str) and (S[: max - len(ellipsis)] + ellipsis)) or S[:max]
+        if isinstance(ellipsis, str) and len(ellipsis) < max:
+            return S[: max - len(ellipsis)] + ellipsis
+        return S[:max]
     return S
 
 
@@ -94,7 +96,7 @@ def indent(t: str, indent: int = 0, sep: str = "\n") -> str:
 
 def truncate(s: str, maxlen: int = 128, suffix: str = "...") -> str:
     """Truncate text to a maximum number of characters."""
-    if maxlen and len(s) >= maxlen:
+    if maxlen and len(s) > maxlen:
         return s[:maxlen].rsplit(" ", 1)[0] + suffix
     return s
 
@@ -167,14 +169,13 @@ def remove_repeating(substr: str, s: str) -> str:
     """Remove repeating module names from string.
 
     Arguments:
-        task_name (str): Task name (full path including module),
-            to use as the basis for removing module names.
+        substr (str): The text to keep only once, a module name with its dot.
         s (str): The string we want to work on.
 
     Example:
 
-        >>> _shorten_names(
-        ...    'x.tasks.add',
+        >>> remove_repeating(
+        ...    'x.tasks.',
         ...    'x.tasks.add(2, 2) | x.tasks.add(4) | x.tasks.mul(8)',
         ... )
         'x.tasks.add(2, 2) | add(4) | mul(8)'

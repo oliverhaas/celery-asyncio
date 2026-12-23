@@ -1,3 +1,7 @@
+import subprocess
+import sys
+
+import pytest
 from click import Option
 from click.testing import CliRunner
 
@@ -35,3 +39,19 @@ def test_an_invocation_leaves_the_command_parameters_as_it_found_them(cli_runner
     cli_runner.invoke(celery, [*_PYRAMID, "purge", "--help"], catch_exceptions=False)
 
     assert {name: command.params for name, command in celery.commands.items()} == before
+
+
+@pytest.mark.parametrize(("pid", "returncode"), [(1, 143), (2, -15)])
+def test_a_sigterm_during_the_imports_ends_pid_1_as_any_other_process(pid, returncode):
+    script = f"""
+import os, signal, sys
+from types import SimpleNamespace
+from celery.__main__ import main
+os.getpid = lambda: {pid}
+sys.modules["celery.bin.celery"] = SimpleNamespace(main=lambda: signal.raise_signal(signal.SIGTERM))
+main()
+"""
+
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False)
+
+    assert done.returncode == returncode, done.stderr
