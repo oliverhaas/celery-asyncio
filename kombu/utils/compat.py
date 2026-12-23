@@ -16,6 +16,14 @@ def entrypoints(namespace):
     return ((ep, ep.load()) for ep in entry_points)
 
 
+def register_after_fork(obj, func):
+    """Call ``func(obj)`` in each child process that :mod:`multiprocessing` forks."""
+    # Not at the top: nothing else here needs multiprocessing.
+    from multiprocessing.util import register_after_fork
+
+    register_after_fork(obj, func)
+
+
 def fileno(f):
     """Get fileno from file-like object."""
     if isinstance(f, numbers.Integral):
