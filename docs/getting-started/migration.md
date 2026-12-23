@@ -140,9 +140,6 @@ do instead. They have no effect:
   `worker_pool_putlocks`, `worker_pool_start_method`, `worker_lost_wait` and
   `worker_proc_alive_timeout`, and `worker_agent`, which named a class nothing
   loaded
-- `worker_eta_task_limit`, which limits how many tasks with a `countdown` or an
-  `eta` one worker holds until they are due. The worker here holds them without
-  a limit
 - `worker_detect_quorum_queues` and `worker_disable_prefetch`
 - `broker_pool_limit` and `broker_pool_acquire_timeout`. There is no producer
   pool; a connection belongs to the loop that opened it
@@ -406,6 +403,9 @@ await result.aget(timeout=10)
   Redis and RabbitMQ
 - Without a broker URL, sending a task and starting a worker raise
   `ImproperlyConfigured`. Celery uses `amqp://guest@localhost//`
+- A task that waits for its `rate_limit` does not keep a prefetch slot, so the
+  tasks behind it run. `worker_eta_task_limit` counts it too, and
+  `inspect reserved` and `query_task` show it
 - `celery purge` has a space after `WARNING:`, and
   `beat.cron_starting_deadline=60` after `--` on the command line is read as a
   number. Celery raises a `KeyError`

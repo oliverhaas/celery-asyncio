@@ -42,11 +42,13 @@ from celery.worker.background import call_blocking, spawn, spawn_threadsafe
 from celery.worker.request import Request
 from celery.worker.state import (
     active_requests,
+    limited_requests,
     maybe_shutdown,
     requests,
     reserved_requests,
     scheduled_requests,
     successful_requests,
+    task_limited,
     task_reserved,
 )
 
@@ -297,11 +299,21 @@ class Consumer:
         return TokenBucket(limit, capacity=1) if limit else None
 
     def reset_rate_limits(self):
-        self.task_buckets.update((n, self.bucket_for_task(t)) for n, t in self.app.tasks.items())
+        for name, task in self.app.tasks.items():
+            old, new = self.task_buckets[name], self.bucket_for_task(task)
+            if old and new and old.fill_rate == new.fill_rate:
+                continue
+            self.task_buckets[name] = new
+            if old:
+                if old in self._limit_timers:
+                    self.timer.discard([self._limit_timers.pop(old)])
+                for request, tokens in old.contents:
+                    self._limit_again(request, tokens)
 
     def _limit_move_to_pool(self, request):
         task_reserved(request)
         self.on_task_request(request)
+        self.qos.decrement_eventually()
 
     def _schedule_bucket_request(self, bucket):
         while True:
@@ -332,11 +344,21 @@ class Consumer:
         self._schedule_bucket_request(bucket)
 
     def _limit_task(self, request, bucket, tokens):
+        # It waits like a task with an ETA, and leaves its prefetch slot to the other tasks.
+        self.qos.increment_eventually()
+        task_limited(request)
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
     def _limit_post_eta(self, request, bucket, tokens):
-        self.qos.decrement_eventually()
+        return self._limit_again(request, tokens)
+
+    def _limit_again(self, request, tokens):
+        """Set a task aside by the rate its type has now, which may have changed since it came."""
+        bucket = self.task_buckets[request.task.name]
+        if bucket is None:
+            return self._limit_move_to_pool(request)
+        task_limited(request)
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
@@ -540,9 +562,10 @@ class Consumer:
             reserved_requests.update(tuple(active_requests))
             # Their timer entries are cancelled above, so none of them runs here
             # and the broker delivers them again.
-            for request in tuple(scheduled_requests):
-                requests.pop(request.id, None)
-            scheduled_requests.clear()
+            for waiting in (scheduled_requests, limited_requests):
+                for request in tuple(waiting):
+                    requests.pop(request.id, None)
+                waiting.clear()
         if self.pool and self.pool.flush:
             self.pool.flush()
 
@@ -863,7 +886,7 @@ class Consumer:
             if self._maximum_prefetch_restored:
                 return
             restored = min(self.initial_prefetch_count + self.prefetch_multiplier, self.max_prefetch_count)
-            qos.value += restored - self.initial_prefetch_count
+            qos.increment_eventually(restored - self.initial_prefetch_count)
             self.initial_prefetch_count = restored
             self._maximum_prefetch_restored = done = restored == self.max_prefetch_count
         if done:

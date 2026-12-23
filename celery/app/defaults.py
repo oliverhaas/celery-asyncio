@@ -279,6 +279,7 @@ NAMESPACES = Namespace(
         pool=Option(DEFAULT_POOL),
         pool_restarts=Option(False, type="bool"),
         prefetch_multiplier=Option(4, type="int"),
+        eta_task_limit=Option(None, type="int"),
         enable_prefetch_count_reduction=Option(True, type="bool"),
         redirect_stdouts=Option(
             True,
@@ -400,9 +401,6 @@ _REMOVED_NAMESPACES = Namespace(
         **_removed("quorum queues need no setting; remove it", "detect_quorum_queues", __old__=OLD_NS_WORKER),
         **_removed(
             "use `worker_prefetch_multiplier = 1` with `task_acks_late`", "disable_prefetch", __old__=OLD_NS_WORKER
-        ),
-        **_removed(
-            "the worker holds tasks with an ETA without a limit; remove it", "eta_task_limit", __old__=OLD_NS_WORKER
         ),
         **_removed(
             _NO_CHILDREN,

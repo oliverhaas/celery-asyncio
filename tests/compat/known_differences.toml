@@ -215,7 +215,7 @@ celery.worker.worker.WorkController.setup_defaults: parameters timer_cls, timer_
 celery.worker.worker.WorkController.{pool_putlocks,pool_restarts,timer_cls,timer_precision,worker_lost_wait}: gone
 '''
 settings = '''
-{worker_agent,worker_detect_quorum_queues,worker_disable_prefetch,worker_eta_task_limit,worker_lost_wait,
+{worker_agent,worker_detect_quorum_queues,worker_disable_prefetch,worker_lost_wait,
     worker_pool_putlocks,worker_proc_alive_timeout,worker_timer,worker_timer_precision}: gone
 '''
 commands = '''

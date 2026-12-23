@@ -154,7 +154,7 @@ def _state_of_task(request):
     with worker_state._lock:
         if request in worker_state.active_requests:
             return "active"
-        elif request in worker_state.reserved_requests:
+        elif request in worker_state.reserved_requests or request in worker_state.limited_requests:
             return "reserved"
         elif request in worker_state.scheduled_requests:
             return "scheduled"
@@ -505,7 +505,8 @@ def _iter_schedule_requests(timer, safe=False):
 def reserved(state, safe=False, **kwargs):
     """List of currently reserved tasks, not including scheduled/active."""
     with worker_state._lock:
-        reserved_tasks = state.tset(worker_state.reserved_requests) - state.tset(worker_state.active_requests)
+        waiting = state.tset(worker_state.reserved_requests) | state.tset(worker_state.limited_requests)
+        reserved_tasks = waiting - state.tset(worker_state.active_requests)
     if not reserved_tasks:
         return []
     return [request.info(safe=safe) for request in reserved_tasks]

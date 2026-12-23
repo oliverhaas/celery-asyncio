@@ -497,6 +497,7 @@ the settings.
 | Setting | CLI flag | Default | Description |
 |---------|----------|---------|-------------|
 | `worker_prefetch_multiplier` | `--prefetch-multiplier` | 4 | Multiplied by the concurrency to get the prefetch count the worker asks the transport for |
+| `worker_eta_task_limit` | | None | The most messages the worker holds unacknowledged, tasks that wait for their `eta`, `countdown` or `rate_limit` included; `None` for no limit |
 | `worker_enable_prefetch_count_reduction` | | True | After a connection loss, reconnect with a prefetch count reduced by the number of tasks still running |
 
 The prefetch count caps how many messages the worker holds unacknowledged. On
@@ -513,10 +514,12 @@ pool idle. The count follows the pool's slots unless `-c` is set, so only a
 can cause it: with `-c 1` the worker runs 4 tasks at a time, although the banner
 shows the 11 slots of the pool.
 
-A task that waits for its `rate_limit` holds a slot too. A burst of them fills
-the prefetch count, and then tasks without a limit wait as well. Give
-rate-limited tasks a queue and a worker of their own. A task with a `rate_limit`
-and a `countdown` starts at the later of the two times.
+A task that waits for its `eta`, `countdown` or `rate_limit` holds no slot: the
+worker raises the count by one for it, so the tasks behind it still run. The
+worker therefore takes such tasks without a limit, and a long queue of them ends
+up in its memory. `worker_eta_task_limit` caps the count, and with it the tasks
+the worker holds in all. At the cap, waiting tasks do keep the others back. A
+task with a `rate_limit` and a `countdown` starts at the later of the two times.
 
 With `worker_enable_prefetch_count_reduction` on, a worker that reconnects
 while N tasks are still running comes back with the count lowered by one
@@ -524,9 +527,8 @@ multiplier for each of them. Every task acked or rejected after that gives one
 multiplier back until the count is whole again, so the worker does not claim a
 second full window on top of the work already in hand.
 
-The worker also raises the count by one for each task it holds back until its
-`eta` or `countdown`. RabbitMQ cannot change the count of a running consumer,
-so the worker registers further consumers instead. The management UI can show
+RabbitMQ cannot change the count of a running consumer, so the worker registers
+further consumers to raise it. The management UI can show
 up to four for one queue, and their prefetch counts add up to the worker's. For
 a quorum queue it also counts the cancelled ones until their messages are acked.
 RabbitMQ gives messages to the consumers in turn, so a worker with several of

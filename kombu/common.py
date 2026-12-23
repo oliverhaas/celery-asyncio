@@ -230,9 +230,8 @@ class QoS:
     Arguments:
         callback: Async function to set new prefetch count.
         initial_value: Initial prefetch count value.
-        max_prefetch: Maximum allowed prefetch count. If specified,
-            increment_eventually will not exceed this limit.
-            If None (default), there is no upper limit.
+        max_prefetch: Maximum allowed prefetch count. If None (default),
+            there is no upper limit. An initial value of 0 has none either.
 
     Example:
         >>> qos = QoS(channel.basic_qos, initial_prefetch_count=2)
@@ -258,6 +257,10 @@ class QoS:
         self._mutex = threading.RLock()
         self.value = initial_value or 0
         self.max_prefetch = max_prefetch
+        #: How far the count would be above max_prefetch. A decrement takes from this first,
+        #: or as many decrements as increments would end below the initial value.
+        self._above_max = 0
+        self._cap()
 
     def increment_eventually(self, n: int = 1) -> int:
         """Increment the value, but do not update the channels QoS.
@@ -268,11 +271,14 @@ class QoS:
         """
         with self._mutex:
             if self.value:
-                new_value = self.value + max(n, 0)
-                if self.max_prefetch is not None and new_value > self.max_prefetch:
-                    new_value = self.max_prefetch
-                self.value = new_value
+                self.value += max(n, 0)
+                self._cap()
         return self.value
+
+    def _cap(self) -> None:
+        if self.max_prefetch is not None and self.value > self.max_prefetch:
+            self._above_max += self.value - self.max_prefetch
+            self.value = self.max_prefetch
 
     def decrement_eventually(self, n: int = 1) -> int:
         """Decrement the value, but do not update the channels QoS.
@@ -282,8 +288,9 @@ class QoS:
         """
         with self._mutex:
             if self.value:
-                self.value -= n
-                self.value = max(self.value, 1)
+                held_back = min(n, self._above_max)
+                self._above_max -= held_back
+                self.value = max(self.value - (n - held_back), 1)
         return self.value
 
     async def set(self, pcount: int) -> int:

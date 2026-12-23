@@ -39,6 +39,7 @@ class Tasks(bootsteps.StartStopStep):
         c.qos = QoS(
             c.task_consumer.qos,
             c.initial_prefetch_count,
+            max_prefetch=c.app.conf.worker_eta_task_limit or None,
         )
         await c.qos.update()
 

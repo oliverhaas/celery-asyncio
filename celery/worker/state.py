@@ -97,8 +97,11 @@ reserved_requests: weakref.WeakSet[Request] = weakref.WeakSet()
 active_requests: weakref.WeakSet[Request] = weakref.WeakSet()
 
 #: set of :class:`~celery.worker.request.Request`'s waiting for their
-#: ETA/countdown. A rate-limited one stays here until it gets a token.
+#: ETA/countdown.
 scheduled_requests: weakref.WeakSet[Request] = weakref.WeakSet()
+
+#: set of :class:`~celery.worker.request.Request`'s waiting for their rate limit.
+limited_requests: weakref.WeakSet[Request] = weakref.WeakSet()
 
 #: A limited set of successful :class:`~celery.worker.request.Request`'s.
 successful_requests = LimitedSet(maxlen=SUCCESSFUL_MAX, expires=SUCCESSFUL_EXPIRES)
@@ -149,6 +152,7 @@ def reset_state():
         reserved_requests.clear()
         active_requests.clear()
         scheduled_requests.clear()
+        limited_requests.clear()
         successful_requests.clear()
         total_count.clear()
         is_draining = False
@@ -190,6 +194,7 @@ def task_reserved(request):
         requests[request.id] = request
         reserved_requests.add(request)
         scheduled_requests.discard(request)
+        limited_requests.discard(request)
 
 
 def task_scheduled(request):
@@ -197,6 +202,14 @@ def task_scheduled(request):
     with _lock:
         requests[request.id] = request
         scheduled_requests.add(request)
+
+
+def task_limited(request):
+    """Update global state when a task is set aside for its rate limit."""
+    with _lock:
+        requests[request.id] = request
+        limited_requests.add(request)
+        scheduled_requests.discard(request)
 
 
 def task_accepted(request):

@@ -20,6 +20,7 @@ from celery.contrib.testing.mocks import TaskMessage
 from celery.utils.log import get_task_logger
 from celery.worker import components, control, state, worker
 from celery.worker.consumer.consumer import Consumer
+from celery.worker.consumer.tasks import Tasks
 from celery.worker.request import Request
 
 from ..surface import class_name
@@ -109,6 +110,15 @@ def class_of_the_consumer(app):
 @effect("messages that a worker with two slots reserves", worker_prefetch_multiplier=[0, 1, 2])
 def prefetch_count(app):
     return create_consumer(app, concurrency=2).initial_prefetch_count
+
+
+@effect("messages that a worker with eight slots and three waiting tasks reserves", worker_eta_task_limit=[10, 20])
+def prefetch_count_with_waiting_tasks(app):
+    consumer = create_consumer(app, concurrency=2)
+    consumer.connection = Mock()
+    app.amqp.TaskConsumer = lambda *args, **kwargs: Mock(qos=lambda **options: nothing() if OURS else None)
+    settle(Tasks(consumer).start(consumer))
+    return consumer.qos.increment_eventually(3)
 
 
 @effect("heartbeat of the connection", broker_heartbeat=[0, 33], broker_heartbeat_checkrate=[5])

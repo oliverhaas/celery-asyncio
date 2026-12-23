@@ -174,6 +174,18 @@ class test_QoS:
         result = qos.decrement_eventually(10)
         assert result == 1  # Floor is 1
 
+    @pytest.mark.parametrize(("initial", "maximum", "expected"), [(4, 10, 4), (4, 2, 2), (0, 2, 0)])
+    def test_as_many_decrements_as_increments_restore_the_count_past_the_maximum(self, initial, maximum, expected):
+        qos = QoS(lambda **kwargs: None, initial_value=initial, max_prefetch=maximum)
+        for _ in range(20):
+            qos.increment_eventually()
+        assert qos.value == (maximum if initial else 0)
+
+        for _ in range(20):
+            qos.decrement_eventually()
+
+        assert qos.value == expected
+
     async def test_update(self):
         called_with = {}
 

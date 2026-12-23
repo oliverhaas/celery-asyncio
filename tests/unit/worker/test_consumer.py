@@ -101,6 +101,7 @@ class test_Consumer(ConsumerTestCase):
     def test_limit_moved_to_pool(self):
         with patch("celery.worker.consumer.consumer.task_reserved") as task_reserved:
             c = self.get_consumer()
+            c.qos = Mock(name="qos")
             c.on_task_request = Mock(name="on_task_request")
             request = Mock(name="request")
             c._limit_move_to_pool(request)
@@ -319,6 +320,7 @@ class test_Consumer(ConsumerTestCase):
 
     def test_rate_limited_requests_share_one_timer_per_bucket(self):
         c = self.get_consumer()
+        c.qos = Mock(name="qos")
         c.timer = Timer()
         c._limit_move_to_pool = Mock(name="_limit_move_to_pool")
         bucket = TokenBucket(1.0, capacity=1)
@@ -331,6 +333,7 @@ class test_Consumer(ConsumerTestCase):
 
     def test_a_rate_limited_bucket_gets_a_timer_again_after_the_connection_closes(self):
         c = self.get_consumer()
+        c.qos = Mock(name="qos")
         c.timer = Timer()
         c._limit_move_to_pool = Mock(name="_limit_move_to_pool")
         bucket = c.task_buckets["limited"] = TokenBucket(1.0, capacity=1)
@@ -342,27 +345,82 @@ class test_Consumer(ConsumerTestCase):
 
         assert len(c.timer) == 1
 
-    def test_limit_task(self):
-        c = self.get_consumer()
-        bucket = Mock()
-        request = Mock()
+    def limited(self, c, name="limited"):
+        return Request(self.TaskMessage(self.add.name, id=name, args=(1, 1)), app=self.app, task=self.add)
 
-        with patch("celery.worker.consumer.consumer.Consumer._schedule_bucket_request") as task_reserved:
+    @pytest.mark.parametrize(
+        ("limit", "while_waiting", "after"), [(None, 6, 2), (4, 4, 2), (1, 1, 1)], ids=["no limit", "limit", "below"]
+    )
+    async def test_a_rate_limited_task_leaves_its_prefetch_slot_to_the_others(self, limit, while_waiting, after):
+        self.app.conf.worker_eta_task_limit = limit
+        c = self.get_consumer(initial_prefetch_count=2)
+        c.app.amqp.TaskConsumer = Mock(name="TaskConsumer", return_value=Mock(qos=AsyncMock()))
+        await Tasks(c).start(c)
+        bucket = c.task_buckets[self.add.name] = TokenBucket(1.0, capacity=1)
+        requests = [self.limited(c, f"id-{n}") for n in range(5)]
+
+        for request in requests:
             c._limit_task(request, bucket, 1)
-            bucket.add.assert_called_with((request, 1))
-            task_reserved.assert_called_with(bucket)
 
-    def test_post_eta(self):
+        assert c.on_task_request.call_args_list == [call(requests[0])]
+        assert c.qos.value == while_waiting
+
+        bucket.can_consume = Mock(return_value=True)
+        c._on_bucket_wakeup(bucket)
+
+        assert c.on_task_request.call_args_list == [call(request) for request in requests]
+        assert c.qos.value == after
+
+    def test_a_task_past_its_eta_keeps_its_place_until_its_rate_limit_lets_it_run(self):
         c = self.get_consumer()
-        c.qos = Mock()
-        bucket = Mock()
-        request = Mock()
+        c.qos = QoS(AsyncMock(), 2)
+        bucket = c.task_buckets[self.add.name] = TokenBucket(1.0, capacity=1)
+        bucket.can_consume = Mock(return_value=False)
+        c.qos.increment_eventually()
 
-        with patch("celery.worker.consumer.consumer.Consumer._schedule_bucket_request") as task_reserved:
-            c._limit_post_eta(request, bucket, 1)
-            c.qos.decrement_eventually.assert_called_with()
-            bucket.add.assert_called_with((request, 1))
-            task_reserved.assert_called_with(bucket)
+        c._limit_post_eta(self.limited(c), bucket, 1)
+
+        assert c.qos.value == 3
+        c.on_task_request.assert_not_called()
+
+        bucket.can_consume.return_value = True
+        c._on_bucket_wakeup(bucket)
+
+        assert c.qos.value == 2
+        c.on_task_request.assert_called_once()
+
+    @pytest.mark.parametrize("rate_limit", ["1000/s", None])
+    def test_a_new_rate_limit_reaches_the_tasks_that_wait_for_the_old_one(self, rate_limit):
+        self.add.rate_limit = "1/h"
+        c = self.get_consumer()
+        c.qos = QoS(AsyncMock(), 2)
+        c.timer = Timer()
+        old = c.task_buckets[self.add.name]
+        for n in range(3):
+            c._limit_task(self.limited(c, f"id-{n}"), old, 1)
+        c.timer.call_after(0, c._limit_post_eta, (self.limited(c, "with an eta"), old, 1))
+        c.qos.increment_eventually()
+
+        self.add.rate_limit = rate_limit
+        c.reset_rate_limits()
+        end = monotonic() + 10
+        while c.on_task_request.call_count < 4 and monotonic() < end:
+            _, entry = next(c.timer)
+            if entry:
+                c.timer.apply_entry(entry)
+
+        assert c.on_task_request.call_count == 4
+        assert c.qos.value == 2
+        assert not c.timer.queue
+
+    def test_another_rate_limit_gives_no_token_to_this_task(self):
+        self.add.rate_limit = "1/h"
+        c = self.get_consumer()
+        bucket = c.task_buckets[self.add.name]
+
+        c.reset_rate_limits()
+
+        assert c.task_buckets[self.add.name] is bucket
 
     async def test_max_restarts_exceeded(self):
         c = self.get_consumer()
@@ -955,6 +1013,7 @@ class test_Tasks:
     def setup_method(self):
         self.c = Mock()
         self.c.app.conf.worker_detect_quorum_queues = True
+        self.c.app.conf.worker_eta_task_limit = None
         self.c.connection_errors = (socket.error, OSError)
         self.c.channel_errors = (ChannelError,)
 

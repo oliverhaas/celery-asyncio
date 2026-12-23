@@ -540,6 +540,18 @@ class test_ControlPanel:
         finally:
             worker_state.reserved_requests.clear()
 
+    def test_a_task_that_waits_for_its_rate_limit_is_reserved(self):
+        request = Request(self.TaskMessage(self.mytask.name, id="waits", args=(2, 2)), app=self.app)
+        worker_state.task_limited(request)
+        try:
+            assert [task["id"] for task in self.panel.handle("dump_reserved")] == ["waits"]
+            assert self.panel.handle("query_task", {"ids": ["waits"]})["waits"][0] == "reserved"
+        finally:
+            worker_state.task_reserved(request)
+            worker_state.task_ready(request)
+
+        assert not self.panel.handle("dump_reserved")
+
     def test_rate_limit_invalid_rate_limit_string(self):
         e = self.panel.handle("rate_limit", arguments={"task_name": "tasks.add", "rate_limit": "x1240301#%!"})
         assert "Invalid rate limit string" in e.get("error")
