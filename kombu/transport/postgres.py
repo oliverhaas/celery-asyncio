@@ -25,7 +25,10 @@ Connection String
     postgresql+psycopg://...
 
 The URL is a libpq connection URI, so ``sslmode`` and the other libpq
-parameters work as query parameters.
+parameters work as query parameters. Several hosts work too, as in
+``postgresql://db1:5432,db2:5432/app?target_session_attrs=read-write``.
+TCP keepalives and ``tcp_user_timeout`` find a server that vanished within
+about 30 seconds, unless the URL sets them.
 
 Tables
 ======
@@ -67,8 +70,10 @@ Transport Options
   which makes publishing and acking about ten times faster. A database crash
   can then lose the last fraction of a second of commits; the tables stay
   consistent. (default: None, the server's setting)
-* ``pool_min_size``, ``pool_max_size``: Connection pool size (default: 1, 10)
-* ``connect_timeout``: Seconds to wait for a connection (default: 10)
+* ``pool_min_size``, ``pool_max_size``: Size of the connection pool, which each
+  event loop that uses the transport has for itself (default: 1, 10)
+* ``connect_timeout``: Seconds each host has to accept a connection, in whole
+  seconds and at least 2 (default: 10)
 """
 
 from __future__ import annotations
@@ -76,7 +81,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import math
 import uuid
 from collections import deque
 from functools import partial
@@ -95,14 +99,16 @@ from .base import decode_envelope, delivery_info, topic_match
 if TYPE_CHECKING:
     import psycopg.conninfo
     from psycopg import sql
-    from psycopg_pool import AsyncConnectionPool, PoolTimeout
+
+    from kombu.utils import postgres as pg
 else:
     try:
         import psycopg.conninfo
         from psycopg import sql
-        from psycopg_pool import AsyncConnectionPool, PoolTimeout
+
+        from kombu.utils import postgres as pg
     except ImportError:
-        psycopg = sql = AsyncConnectionPool = PoolTimeout = None
+        psycopg = sql = pg = None
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -130,6 +136,8 @@ MAX_CLAIM_BATCH = 100
 MAX_ACK_BATCH = 100
 #: Fanout messages a channel keeps for a bound queue nobody consumes yet.
 MAX_INBOX = 1000
+#: Longest a ``drain_events`` that does not wait gives the server to answer.
+READY_CLAIM_TIMEOUT = 5.0
 #: Seconds between the sweeps that drop old broadcasts and expired bindings.
 CLEANUP_INTERVAL = 60.0
 #: Seconds the listener waits for a notification before it checks its connection.
@@ -156,14 +164,6 @@ def _channel_name(namespace: str, suffix: str) -> str:
         return name
     digest = hashlib.blake2b(name.encode(), digest_size=8).hexdigest()
     return f"kombu_{suffix}_{digest}"
-
-
-def _normalize_url(url: str) -> str:
-    """Turn the SQLAlchemy-style ``postgresql+psycopg://`` into a libpq URI."""
-    scheme, sep, rest = url.partition("://")
-    if sep and scheme.startswith("postgresql+"):
-        return f"postgresql://{rest}"
-    return url
 
 
 def _message_meta(message: bytes) -> tuple[int, float | None]:
@@ -271,23 +271,19 @@ class _Statements:
             q("CREATE INDEX IF NOT EXISTS {broadcast_created} ON {broadcast} (created_at)"),
         ]
 
-        # Publishing. Each statement notifies the queues it made a ready row in,
-        # and PostgreSQL sends the notification only after the row is committed.
+        # Publishing. Statements that make rows ready return their queues, whose
+        # consumers are notified once that is committed.
         self.put = q(
-            "WITH ins AS ("
-            " INSERT INTO {message} (queue, payload, priority, visible_at)"
+            "INSERT INTO {message} (queue, payload, priority, visible_at)"
             " SELECT name, %(payload)s, %(priority)s, to_timestamp(%(eta)s) FROM unnest(%(queues)s::text[]) AS name"
-            " RETURNING queue, visible_at)"
-            " SELECT queue, CASE WHEN visible_at IS NULL THEN pg_notify(%(channel)s, queue) END FROM ins"
+            " RETURNING queue"
         )
         self.put_routed = q(
-            "WITH ins AS ("
-            " INSERT INTO {message} (queue, payload, priority, visible_at)"
+            "INSERT INTO {message} (queue, payload, priority, visible_at)"
             " SELECT b.queue, %(payload)s, %(priority)s, to_timestamp(%(eta)s) FROM {binding} b"
             " WHERE b.exchange = %(exchange)s AND b.routing_key = %(routing_key)s"
             " AND (b.expires_at IS NULL OR b.expires_at > now())"
-            " RETURNING queue, visible_at)"
-            " SELECT queue, CASE WHEN visible_at IS NULL THEN pg_notify(%(channel)s, queue) END FROM ins"
+            " RETURNING queue"
         )
         self.has_bindings = q(
             "SELECT EXISTS (SELECT 1 FROM {binding} WHERE exchange = %s AND (expires_at IS NULL OR expires_at > now()))"
@@ -296,10 +292,10 @@ class _Statements:
             "SELECT queue, routing_key FROM {binding}"
             " WHERE exchange = %s AND (expires_at IS NULL OR expires_at > now())"
         )
+        # Notifies in the transaction: nobody looks for a broadcast whose notification got lost.
         self.broadcast = q(
-            "WITH ins AS (INSERT INTO {broadcast} (exchange, payload) VALUES (%(exchange)s, %(payload)s)"
-            " RETURNING id, exchange)"
-            " SELECT pg_notify(%(channel)s, id::text || ':' || exchange) FROM ins"
+            "WITH sent AS (INSERT INTO {broadcast} (exchange, payload) VALUES (%s, %s) RETURNING id, exchange)"
+            " SELECT pg_notify(%s, id || ':' || exchange) FROM sent"
         )
         self.broadcast_by_id = q("SELECT payload FROM {broadcast} WHERE id = %s")
         self.broadcasts_since = q(
@@ -344,19 +340,14 @@ class _Statements:
         # Puts rows back. %(undo)s is 1 for rows claimed but never handed to a
         # consumer, so their claim does not count as a delivery.
         self.requeue = q(
-            "WITH r AS ("
-            " UPDATE {message} m SET visible_at = NULL, claimed_by = NULL,"
+            "UPDATE {message} m SET visible_at = NULL, claimed_by = NULL,"
             " delivery_count = m.delivery_count - %(undo)s"
             " FROM unnest(%(ids)s::bigint[], %(counts)s::integer[]) AS d(id, delivery_count)"
             " WHERE m.id = d.id AND m.delivery_count = d.delivery_count AND m.claimed_by = %(owner)s"
-            " RETURNING m.queue)"
-            " SELECT pg_notify(%(channel)s, queue) FROM (SELECT DISTINCT queue FROM r) AS d"
+            " RETURNING m.queue"
         )
         self.release = q(
-            "WITH r AS ("
-            " UPDATE {message} SET visible_at = NULL, claimed_by = NULL WHERE claimed_by = %(owner)s"
-            " RETURNING queue)"
-            " SELECT pg_notify(%(channel)s, queue) FROM (SELECT DISTINCT queue FROM r) AS d"
+            "UPDATE {message} SET visible_at = NULL, claimed_by = NULL WHERE claimed_by = %s RETURNING queue"
         )
         self.drop_over_limit = q("DELETE FROM {message} WHERE id = ANY(%s::bigint[]) AND claimed_by = %s")
         # Only the rows a channel still tracks: a row it lost track of times out.
@@ -370,13 +361,11 @@ class _Statements:
         self.promote = q(
             "WITH due AS ("
             " SELECT id FROM {message}"
-            " WHERE visible_at <= now() + %(lead)s * interval '1 second'"
+            " WHERE visible_at <= now() + %s * interval '1 second'"
             " AND (claimed_by IS NULL OR visible_at <= now())"
-            " ORDER BY visible_at LIMIT 1000 FOR UPDATE SKIP LOCKED),"
-            " r AS ("
+            " ORDER BY visible_at LIMIT 1000 FOR UPDATE SKIP LOCKED)"
             " UPDATE {message} m SET visible_at = NULL, claimed_by = NULL FROM due WHERE m.id = due.id"
-            " RETURNING m.queue)"
-            " SELECT pg_notify(%(channel)s, queue) FROM (SELECT DISTINCT queue FROM r) AS d"
+            " RETURNING m.queue"
         )
 
         # Queues.
@@ -429,6 +418,7 @@ class Channel(BaseChannel):
         self._prefetch_count = 0
         self._claim_task: asyncio.Task | None = None
         self._claim_size = 0
+        self._has_claimed = False
         self._next_queue = 0
         self._claim_no_ack_next = False
         self._wakeup = asyncio.Event()
@@ -466,10 +456,8 @@ class Channel(BaseChannel):
         held = len(self._delivered) + len(self._buffer) + self._claim_size
         return min(max((self._prefetch_count or MAX_CLAIM_BATCH) - held, 0), MAX_CLAIM_BATCH)
 
-    async def _execute(self, query: Any, params: Any = None) -> list[tuple]:
-        async with self._transport.pool.connection() as conn:
-            cursor = await conn.execute(query, params)
-            return await cursor.fetchall() if cursor.description else []
+    async def _execute(self, query: Any, params: Any = None, **limits: float | None) -> list[tuple]:
+        return await self._transport.fetch(query, params, **limits)
 
     # ---- exchanges and queues ---------------------------------------------
 
@@ -539,7 +527,7 @@ class Channel(BaseChannel):
             count = len(inbox)
             inbox.clear()
             return count
-        async with self._transport.pool.connection() as conn:
+        async with self._transport.pool.connection(answer_timeout=None) as conn:
             cursor = await conn.execute(self._sql.purge, (queue,))
             return cursor.rowcount
 
@@ -556,7 +544,9 @@ class Channel(BaseChannel):
                 return 0
             self._fanout_queues.pop(queue, None)
             return len(inbox)
-        async with self._transport.pool.connection() as conn:
+        # Deleting many messages takes long, but a channel that closes does not wait for it.
+        answer_timeout = self._transport.connect_timeout if self._closed else None
+        async with self._transport.pool.connection(answer_timeout=answer_timeout) as conn:
             if if_empty:
                 cursor = await conn.execute(self._sql.queue_has_messages, (queue,))
                 row = await cursor.fetchone()
@@ -585,10 +575,7 @@ class Channel(BaseChannel):
         exchange = exchange or ""
         exchange_type = self._exchanges.get(exchange, {}).get("type", "direct")
         if exchange_type == "fanout":
-            await self._execute(
-                self._sql.broadcast,
-                {"exchange": exchange, "payload": message, "channel": self._transport.broadcast_channel},
-            )
+            await self._execute(self._sql.broadcast, (exchange, message, self._transport.broadcast_channel))
             return
 
         priority, eta = _message_meta(message)
@@ -598,29 +585,27 @@ class Channel(BaseChannel):
             "payload": message,
             "priority": priority,
             "eta": eta,
-            "channel": self._transport.queue_channel,
         }
         if not exchange:
-            await self._execute(self._sql.put, {**params, "queues": [routing_key]})
+            rows = await self._execute(self._sql.put, {**params, "queues": [routing_key]})
         elif exchange_type == "topic":
-            rows = await self._execute(self._sql.bindings, (exchange,))
-            queues = sorted({queue for queue, pattern in rows if topic_match(routing_key, pattern)})
-            if queues:
-                await self._execute(self._sql.put, {**params, "queues": queues})
+            bindings = await self._execute(self._sql.bindings, (exchange,))
+            queues = sorted({queue for queue, pattern in bindings if topic_match(routing_key, pattern)})
+            rows = await self._execute(self._sql.put, {**params, "queues": queues}) if queues else []
         else:
-            await self._direct_publish(exchange, routing_key, params)
-
-    async def _direct_publish(self, exchange: str, routing_key: str, params: dict) -> None:
-        async with self._transport.pool.connection() as conn:
-            cursor = await conn.execute(
+            rows = await self._execute(
                 self._sql.put_routed,
                 {**params, "exchange": exchange, "routing_key": routing_key},
             )
-            if cursor.rowcount:
-                return
-            cursor = await conn.execute(self._sql.has_bindings, (exchange,))
-            row = await cursor.fetchone()
-        if row and row[0]:
+            if not rows:
+                await self._check_bindings(exchange, routing_key)
+        if eta is None:
+            await self._transport.notify_queues(rows)
+
+    async def _check_bindings(self, exchange: str, routing_key: str) -> None:
+        """Raise when a message went nowhere because nothing declared the queues of ``exchange``."""
+        [(has_bindings,)] = await self._execute(self._sql.has_bindings, (exchange,))
+        if has_bindings:
             # Routed nowhere, as AMQP drops a message no binding matches.
             return
         if not self._exchanges.get(exchange, {}).get("durable", True):
@@ -680,14 +665,14 @@ class Channel(BaseChannel):
         A cancelled call loses nothing: a claim in progress finishes in its
         own task and its rows wait in the buffer for the next call.
         """
-        if timeout is not None and timeout <= 0:
-            return await self._deliver_next()
         loop = asyncio.get_running_loop()
+        if timeout is not None and timeout <= 0:
+            return await self._deliver_next(loop.time() + READY_CLAIM_TIMEOUT)
         deadline = None if timeout is None else loop.time() + timeout
         while True:
             # Cleared before looking, so a wake-up during the look is not lost.
             self._wakeup.clear()
-            if await self._deliver_next():
+            if await self._deliver_next(deadline):
                 return True
             wait = self._transport.polling_interval
             if deadline is not None:
@@ -702,7 +687,7 @@ class Channel(BaseChannel):
                 if deadline is not None and loop.time() >= deadline:
                     return False
 
-    async def _deliver_next(self) -> bool:
+    async def _deliver_next(self, deadline: float | None) -> bool:
         if self._closed:
             return False
         if await self._deliver_buffered():
@@ -710,7 +695,7 @@ class Channel(BaseChannel):
         if await self._deliver_broadcast():
             return True
         # A claim whose rows were all over the delivery limit claims again.
-        while await self._claim():
+        while await self._claim(deadline):
             if await self._deliver_buffered():
                 return True
         return False
@@ -773,9 +758,9 @@ class Channel(BaseChannel):
             if queues
         ]
 
-    async def _claim(self) -> bool:
+    async def _claim(self, deadline: float | None) -> bool:
         task = self._claim_task
-        if task is None or task.done():
+        if task is None:
             if self._closed:
                 return False
             groups = self._claims_to_try()
@@ -788,9 +773,18 @@ class Channel(BaseChannel):
                 limit = 1
             self._claim_size = limit
             task = self._claim_task = asyncio.ensure_future(self._claim_rows(groups, limit))
-        return await asyncio.shield(task)
+            task.add_done_callback(_consume_outcome)
+        # On a server that does not answer the claim goes on without the caller.
+        wait = None if deadline is None else max(deadline - asyncio.get_running_loop().time(), 0)
+        done, _ = await asyncio.wait({task}, timeout=wait)
+        if not done:
+            return False
+        if self._claim_task is task:
+            self._claim_task = None
+        return task.result()
 
     async def _claim_rows(self, groups: list[tuple[list[str], bool]], limit: int) -> bool:
+        self._has_claimed = True
         rows: list[tuple] = []
         try:
             for queues, no_ack in groups:
@@ -897,6 +891,7 @@ class Channel(BaseChannel):
             if not no_ack:
                 self._fanout_tags.add(tag)
             return message
+        self._has_claimed = True
         while True:
             rows = await self._execute(
                 self._sql.claim_no_ack if no_ack else self._sql.claim,
@@ -1004,16 +999,18 @@ class Channel(BaseChannel):
         rows = list(rows)
         if not rows:
             return
-        await self._execute(
+        queues = await self._execute(
             self._sql.requeue,
             {
                 "ids": [row[0] for row in rows],
                 "counts": [row[1] for row in rows],
                 "undo": 0 if delivered else 1,
                 "owner": self.channel_id,
-                "channel": self._transport.queue_channel,
             },
+            # A worker that stops waits for this, also when the server is gone.
+            answer_timeout=self._transport.connect_timeout,
         )
+        await self._transport.notify_queues(queues)
 
     async def basic_recover(self, requeue: bool = True) -> None:
         buffered = [(row.id, row.delivery_count) for row in self._buffer]
@@ -1030,11 +1027,10 @@ class Channel(BaseChannel):
             return
         self._closed = True
         self._transport.forget_channel(self)
-        if self._claim_task is not None and not self._claim_task.done():
-            # The claim requeues its rows itself once it sees the channel closed.
-            await asyncio.gather(self._claim_task, return_exceptions=True)
-        while self._ack_flushes:
-            await asyncio.wait(set(self._ack_flushes))
+        # The claim requeues its rows itself once it sees the channel closed.
+        pending = {task for task in (self._claim_task, *self._ack_flushes) if task is not None}
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=self._transport.connect_timeout)
         self._consumers.clear()
         buffered = [(row.id, row.delivery_count) for row in self._buffer]
         self._buffer.clear()
@@ -1043,15 +1039,20 @@ class Channel(BaseChannel):
         self._inbox.clear()
         if not self._transport.is_connected:
             return
-        try:
-            await self._requeue(buffered, delivered=False)
-            await self._execute(
-                self._sql.release,
-                {"owner": self.channel_id, "channel": self._transport.queue_channel},
-            )
-        except self._transport.connection_errors:
-            # The visibility timeout brings them back.
-            logger.warning("Could not release the messages of channel %s on close.", self.channel_id, exc_info=True)
+        if pending:
+            # The visibility timeout brings the messages back.
+            logger.warning("Channel %s closed without the PostgreSQL server, which does not answer.", self.channel_id)
+            return
+        if self._has_claimed:
+            try:
+                await self._requeue(buffered, delivered=False)
+                queues = await self._execute(
+                    self._sql.release, (self.channel_id,), answer_timeout=self._transport.connect_timeout
+                )
+                await self._transport.notify_queues(queues)
+            except self._transport.connection_errors:
+                logger.warning("Could not release the messages of channel %s on close.", self.channel_id, exc_info=True)
+                return
         for queue in list(self.auto_delete_queues):
             try:
                 await self.queue_delete(queue)
@@ -1086,25 +1087,16 @@ class Transport(BaseTransport):
     driver_type = "postgresql"
     driver_name = "psycopg"
 
-    if psycopg is not None:
-        connection_errors = BaseTransport.connection_errors + (
-            OSError,
-            psycopg.OperationalError,
-            psycopg.InterfaceError,
-            PoolTimeout,
-        )
-        channel_errors = BaseTransport.channel_errors + (
-            psycopg.ProgrammingError,
-            psycopg.DataError,
-            psycopg.IntegrityError,
-        )
+    if pg is not None:
+        connection_errors = BaseTransport.connection_errors + pg.CONNECTION_ERRORS
+        channel_errors = BaseTransport.channel_errors + pg.CHANNEL_ERRORS
 
     def __init__(self, url: str = "postgresql://localhost/", **options: Any) -> None:
         if psycopg is None:
             raise ImportError(
                 "The PostgreSQL transport needs psycopg 3: pip install 'celery-asyncio[postgres]'",
             )
-        super().__init__(_normalize_url(url), **options)
+        super().__init__(pg.normalize_url(url), **options)
         self._schema: str | None = options.get("schema")
         self._prefix: str = options.get("table_prefix", DEFAULT_TABLE_PREFIX)
         if self._schema and len(self._schema.encode()) > MAX_IDENTIFIER_LENGTH:
@@ -1128,10 +1120,10 @@ class Transport(BaseTransport):
             self.requeue_check_interval,
         )
         self.broadcast_ttl = _option_seconds(options, "broadcast_ttl", DEFAULT_BROADCAST_TTL)
-        self._connect_timeout = _option_seconds(options, "connect_timeout", DEFAULT_CONNECT_TIMEOUT)
+        self.connect_timeout = _option_seconds(options, "connect_timeout", DEFAULT_CONNECT_TIMEOUT)
         in_url = psycopg.conninfo.conninfo_to_dict(self._url)
         if "connect_timeout" in in_url:
-            self._connect_timeout = psycopg.conninfo.timeout_from_conninfo(in_url)
+            self.connect_timeout = psycopg.conninfo.timeout_from_conninfo(in_url)
         delivery_limit = options.get("delivery_limit", DEFAULT_DELIVERY_LIMIT)
         if delivery_limit is not None and (
             not isinstance(delivery_limit, int) or isinstance(delivery_limit, bool) or delivery_limit < 1
@@ -1147,8 +1139,6 @@ class Transport(BaseTransport):
         # table names: two prefixes in one database do not wake each other.
         self.queue_channel = _channel_name(namespace, "message")
         self.broadcast_channel = _channel_name(namespace, "broadcast")
-        # libpq takes whole seconds.
-        self._connection_kwargs = {"autocommit": True, "connect_timeout": math.ceil(self._connect_timeout)}
         self._sql = _Statements(self._schema, self._prefix, self._unlogged)
 
         self._pool: Any = None
@@ -1176,51 +1166,43 @@ class Transport(BaseTransport):
             if self._connected:
                 return
             self._closing = False
-            pool = AsyncConnectionPool(
+            pool = pg.AsyncPool(
                 self._url,
+                connect_timeout=self.connect_timeout,
+                synchronous_commit=self._synchronous_commit,
                 min_size=self._pool_min_size,
                 max_size=self._pool_max_size,
-                kwargs=self._connection_kwargs,
-                configure=self._configure_connection,
-                open=False,
                 name="kombu",
             )
             try:
-                await pool.open(wait=True, timeout=self._connect_timeout)
-                if self._create_tables:
-                    await self._ensure_tables(pool)
+                await pool.open()
+                async with pool.connection(answer_timeout=None) as conn:
+                    if self._create_tables:
+                        await self._ensure_tables(conn)
             except BaseException:
                 await pool.close()
                 raise
             self._pool = pool
             self._connected = True
 
-    async def _configure_connection(self, conn: Any) -> None:
-        if self._synchronous_commit is not None:
-            await conn.execute(
-                "SELECT set_config('synchronous_commit', %s, false)",
-                (str(self._synchronous_commit),),
-            )
-
-    async def _ensure_tables(self, pool: Any) -> None:
-        async with pool.connection() as conn:
-            cursor = await conn.execute(
-                "SELECT bool_and(to_regclass(name) IS NOT NULL) FROM unnest(%s::text[]) AS name",
-                ([table.as_string(conn) for table in self._sql.tables],),
-            )
-            row = await cursor.fetchone()
-            if row and row[0]:
-                return
-            async with conn.transaction():
-                # Several workers starting at once would race on CREATE TABLE IF NOT EXISTS.
-                await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self._schema or self.queue_channel,))
-                if self._schema:
-                    # CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the schema exists.
-                    cursor = await conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self._schema,))
-                    if await cursor.fetchone() is None:
-                        await conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self._schema)))
-                for statement in self._sql.schema:
-                    await conn.execute(statement)
+    async def _ensure_tables(self, conn: Any) -> None:
+        cursor = await conn.execute(
+            "SELECT bool_and(to_regclass(name) IS NOT NULL) FROM unnest(%s::text[]) AS name",
+            ([table.as_string(conn) for table in self._sql.tables],),
+        )
+        row = await cursor.fetchone()
+        if row and row[0]:
+            return
+        async with conn.transaction():
+            # Several workers starting at once would race on CREATE TABLE IF NOT EXISTS.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self._schema or self.queue_channel,))
+            if self._schema:
+                # CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the schema exists.
+                cursor = await conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self._schema,))
+                if await cursor.fetchone() is None:
+                    await conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self._schema)))
+            for statement in self._sql.schema:
+                await conn.execute(statement)
 
     async def close(self) -> None:
         async with self._lock:
@@ -1240,6 +1222,8 @@ class Transport(BaseTransport):
                 self._connected = False
                 pool, self._pool = self._pool, None
                 if pool is not None:
+                    # Statements a channel did not wait for any longer.
+                    pool.hang_up()
                     await pool.close()
 
     async def create_channel(self) -> _Channel:
@@ -1275,17 +1259,23 @@ class Transport(BaseTransport):
         """Receive the fanout messages of ``exchange`` from now on."""
         if exchange in self._watched_exchanges:
             return
-        rows = await self._fetch(self._sql.last_broadcast)
+        rows = await self.fetch(self._sql.last_broadcast)
         newest = rows[0][0] if rows else 0
         if not self._watched_exchanges:
             self._last_broadcast = max(self._last_broadcast, newest)
         self._watched_exchanges[exchange] = newest
         await self.start_consuming()
 
-    async def _fetch(self, query: Any, params: Any = None) -> list[tuple]:
-        async with self.pool.connection() as conn:
+    async def fetch(self, query: Any, params: Any = None, **limits: float | None) -> list[tuple]:
+        """Run one statement and return its rows; ``limits`` go to :meth:`AsyncPool.connection`."""
+        async with self.pool.connection(**limits) as conn:
             cursor = await conn.execute(query, params)
             return await cursor.fetchall() if cursor.description else []
+
+    async def notify_queues(self, rows: Iterable[tuple[str]]) -> None:
+        """Wake the consumers of the queues in ``rows``, which got ready messages."""
+        # A notification that gets lost costs the polling interval.
+        await self.pool.notify(self.queue_channel, {queue for (queue,) in rows})
 
     def _wake_queue(self, queue: str) -> None:
         for channel in self._channels:
@@ -1304,7 +1294,7 @@ class Transport(BaseTransport):
     async def _catch_up_broadcasts(self) -> None:
         if not self._watched_exchanges:
             return
-        rows = await self._fetch(self._sql.broadcasts_since, (sorted(self._watched_exchanges), self._last_broadcast))
+        rows = await self.fetch(self._sql.broadcasts_since, (sorted(self._watched_exchanges), self._last_broadcast))
         for broadcast_id, exchange, payload in rows:
             self._deliver_broadcast(broadcast_id, exchange, bytes(payload))
 
@@ -1317,7 +1307,7 @@ class Transport(BaseTransport):
         raw_id, _sep, exchange = payload.partition(":")
         if exchange not in self._watched_exchanges:
             return
-        rows = await self._fetch(self._sql.broadcast_by_id, (int(raw_id),))
+        rows = await self.fetch(self._sql.broadcast_by_id, (int(raw_id),))
         if rows:
             self._deliver_broadcast(int(raw_id), exchange, bytes(rows[0][0]))
 
@@ -1327,11 +1317,12 @@ class Transport(BaseTransport):
         while not self._closing:
             conn = None
             try:
-                conn = await psycopg.AsyncConnection.connect(
-                    self._url, autocommit=True, connect_timeout=self._connection_kwargs["connect_timeout"]
+                conn = await pg.AsyncConnection.connect(
+                    self._url, **pg.connection_options(self._url, self.connect_timeout)
                 )
-                for name in (self.queue_channel, self.broadcast_channel):
-                    await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(name)))
+                with conn.answer_within(self.connect_timeout):
+                    for name in (self.queue_channel, self.broadcast_channel):
+                        await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(name)))
                 self.listening = True
                 delay = 0.5
                 # Whatever was published while nobody listened.
@@ -1342,7 +1333,7 @@ class Transport(BaseTransport):
                     async for notify in conn.notifies(timeout=LISTENER_CHECK_INTERVAL):
                         await self._on_notify(notify.channel, notify.payload)
                     # No notification for a while: make sure the connection is alive.
-                    async with asyncio.timeout(self._connect_timeout):
+                    with conn.answer_within(self.connect_timeout):
                         await conn.execute("SELECT 1")
             except asyncio.CancelledError:
                 raise
@@ -1377,12 +1368,9 @@ class Transport(BaseTransport):
                         ids += held
                         owners += [channel.channel_id] * len(held)
                     if ids:
-                        await self._fetch(self._sql.heartbeat, (self.visibility_timeout, ids, owners))
+                        await self.fetch(self._sql.heartbeat, (self.visibility_timeout, ids, owners))
                     last_heartbeat = now
-                await self._fetch(
-                    self._sql.promote,
-                    {"lead": self.requeue_check_interval, "channel": self.queue_channel},
-                )
+                await self.notify_queues(await self.fetch(self._sql.promote, (self.requeue_check_interval,)))
                 bindings = [b for channel in self._channels for b in channel.bindings_to_refresh()]
                 if bindings and now - last_refresh >= min(b[3] for b in bindings) / 3000:
                     # An upsert: another worker's cleanup can have dropped a lapsed binding.
@@ -1391,8 +1379,8 @@ class Transport(BaseTransport):
                             await conn.execute(self._sql.bind, binding)
                     last_refresh = now
                 if now - last_cleanup >= CLEANUP_INTERVAL:
-                    await self._fetch(self._sql.drop_old_broadcasts, (self.broadcast_ttl,))
-                    await self._fetch(self._sql.drop_expired_queues)
+                    await self.fetch(self._sql.drop_old_broadcasts, (self.broadcast_ttl,), answer_timeout=None)
+                    await self.fetch(self._sql.drop_expired_queues, answer_timeout=None)
                     last_cleanup = now
                 if not self.listening:
                     # No notifications: look at the queues and broadcasts anyway.

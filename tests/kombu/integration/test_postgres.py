@@ -16,6 +16,7 @@ import pytest
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import InconsistencyError
 from kombu.transport.postgres import Transport
+from tests.proxy import Proxy
 
 psycopg = pytest.importorskip("psycopg")
 
@@ -41,8 +42,8 @@ async def connect(prefix):
     """Open connections that share the test's tables; all are closed afterwards."""
     opened = []
 
-    async def connect(**options):
-        conn = Connection(POSTGRES_URL, transport_options={"table_prefix": prefix, **options})
+    async def connect(url=POSTGRES_URL, **options):
+        conn = Connection(url, transport_options={"table_prefix": prefix, **options})
         await conn.connect()
         opened.append(conn)
         return conn
@@ -50,6 +51,22 @@ async def connect(prefix):
     yield connect
     for conn in opened:
         await conn.close()
+
+
+@pytest.fixture
+def proxy():
+    proxy = Proxy(POSTGRES_URL, 5432)
+    yield proxy
+    proxy.close()
+
+
+def terminate_connections(application_name):
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
+        return conn.execute(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = %s"
+            " AND pid <> pg_backend_pid()",
+            (application_name,),
+        ).fetchone()[0]
 
 
 def rows(prefix, where="true"):
@@ -173,6 +190,31 @@ class TestPublishConsume:
 
         assert received == [{"n": 1}]
         assert time.monotonic() - started < 2
+
+    async def test_publishers_at_the_same_time_wake_the_consumers_of_all_their_queues(self, connect):
+        consuming, publishing = await connect(polling_interval=60), await connect()
+        queues = [direct_queue(f"q{n}") for n in range(8)]
+        channel = await consuming.default_channel()
+        for queue in queues:
+            await queue.declare(channel)
+        received = asyncio.Queue()
+        consumer = consuming.Consumer(queues, callbacks=[lambda body, message: received.put_nowait(body)], no_ack=True)
+        await consumer.consume()
+        with contextlib.suppress(TimeoutError):
+            await consuming.drain_events(timeout=1)
+
+        async def drain():
+            while True:
+                await consuming.drain_events()
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            draining = group.create_task(drain())
+            for n, queue in enumerate(queues):
+                group.create_task(publish(publishing, queue, n))
+            bodies = [await received.get() for _ in queues]
+            draining.cancel()
+
+        assert sorted(bodies) == list(range(8))
 
 
 class TestRejectAndRedelivery:
@@ -431,12 +473,9 @@ class TestSharing:
         await consumer.consume()
         with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
             admin.execute(f'DELETE FROM "{prefix}binding" WHERE queue = %s', (queue.name,))
-
-        await asyncio.sleep(1.2)
-
-        with psycopg.connect(POSTGRES_URL, autocommit=True) as admin:
-            bindings = admin.execute(f'SELECT count(*) FROM "{prefix}binding" WHERE queue = %s', (queue.name,))
-            assert bindings.fetchone()[0] == 1
+            async with asyncio.timeout(10):
+                while not admin.execute(f'SELECT 1 FROM "{prefix}binding" WHERE queue = %s', (queue.name,)).fetchall():
+                    await asyncio.sleep(0.1)
         await consumer.cancel()
 
 
@@ -459,6 +498,101 @@ class TestQueues:
         assert await channel.queue_delete(queue.name, if_empty=True) == 0
         assert await channel.queue_delete(queue.name) == 1
         assert rows(prefix) == 0
+
+
+class TestLostServer:
+    async def test_a_server_that_falls_silent_holds_up_neither_the_consumer_nor_the_close(self, connect, proxy):
+        conn = await connect(proxy.url, connect_timeout=1)
+        queue = direct_queue()
+        await publish(conn, queue, 1)
+        assert len(await consume(conn, queue, 1, ack=False)) == 1
+        await conn.Consumer([queue], callbacks=[lambda body, message: None]).consume()
+        proxy.fall_silent()
+
+        async with asyncio.timeout(15):
+            with pytest.raises(TimeoutError):
+                await conn.drain_events(timeout=1)
+            await conn.close()
+
+    async def test_a_statement_without_an_answer_ends_as_a_lost_connection(self, connect, proxy):
+        conn = await connect(proxy.url)
+        proxy.fall_silent()
+
+        async with asyncio.timeout(10):
+            with pytest.raises(conn.connection_errors):
+                await conn.transport.fetch("SELECT 1", answer_timeout=1)
+
+    async def test_a_server_that_only_reads_counts_as_a_lost_connection(self, connect):
+        queue = direct_queue()
+        await publish(await connect(), queue, 1)
+        separator = "&" if urlsplit(POSTGRES_URL).query else "?"
+        standby = await connect(f"{POSTGRES_URL}{separator}options=-c%20default_transaction_read_only%3Don")
+
+        with pytest.raises(standby.connection_errors):
+            await consume(standby, queue, 1)
+
+    async def test_the_first_publish_after_a_restart_succeeds(self, connect, prefix, monkeypatch):
+        monkeypatch.setenv("PGAPPNAME", prefix)
+        conn = await connect()
+        queue = direct_queue()
+        await publish(conn, queue, 1)
+        assert terminate_connections(prefix) == 1
+
+        await publish(conn, queue, 2)
+
+        assert rows(prefix) == 2
+
+    async def test_a_close_after_a_restart_gives_unacked_messages_back(self, connect, prefix, monkeypatch):
+        monkeypatch.setenv("PGAPPNAME", prefix)
+        conn = await connect()
+        queue = direct_queue()
+        await publish(conn, queue, 1)
+        assert len(await consume(conn, queue, 1, ack=False)) == 1
+        assert terminate_connections(prefix) >= 1
+
+        await conn.close()
+
+        assert rows(prefix, "claimed_by IS NULL") == 1
+
+    async def test_many_publishers_share_the_pool_after_a_restart(self, connect, prefix, monkeypatch):
+        monkeypatch.setenv("PGAPPNAME", prefix)
+        conn = await connect(pool_max_size=3)
+        queue = direct_queue()
+        await queue.declare(await conn.default_channel())
+        running = True
+
+        async def publish_repeatedly():
+            producer = conn.Producer(auto_declare=False)
+            while running:
+                with contextlib.suppress(conn.connection_errors):
+                    await producer.publish(1, exchange=queue.exchange, routing_key=queue.routing_key, retry=True)
+
+        async with asyncio.TaskGroup() as group:
+            for _ in range(20):
+                group.create_task(publish_repeatedly())
+            await asyncio.sleep(0.5)
+            assert terminate_connections(prefix) <= 3
+            await asyncio.sleep(1)
+            open_connections = terminate_connections(prefix)
+            running = False
+
+        assert 1 <= open_connections <= 3
+
+    async def test_a_failed_connect_says_why_at_once(self, connect):
+        missing = urlsplit(POSTGRES_URL)._replace(path="/no_such_database").geturl()
+
+        async with asyncio.timeout(5):
+            with pytest.raises(psycopg.OperationalError, match="no_such_database"):
+                await connect(missing)
+
+    async def test_a_url_with_several_hosts_uses_the_one_that_answers(self, connect, prefix):
+        parts = urlsplit(POSTGRES_URL)
+        userinfo, at, server = parts.netloc.rpartition("@")
+        conn = await connect(parts._replace(netloc=f"{userinfo}{at}127.0.0.1:1,{server}").geturl())
+
+        await publish(conn, direct_queue(), 1)
+
+        assert rows(prefix) == 1
 
 
 class TestTables:

@@ -126,7 +126,9 @@ uv add "celery-asyncio[postgres]"
 psycopg needs libpq. Where the system has none, install `psycopg[binary]` as
 well. The URL is a libpq connection URI, so `sslmode` and the other libpq
 parameters work as query parameters; `postgres://` and `postgresql+psycopg://`
-work too.
+work too. For a failover, name several servers and ask for the one that takes
+writes: `postgresql://app:secret@db1:5432,db2:5432/app?target_session_attrs=read-write`.
+Give each host its port, as one without gets 5432.
 
 Messages are rows of an ordinary table. A worker claims a batch with
 `FOR UPDATE SKIP LOCKED`, so any number of workers share a queue and no message
@@ -155,8 +157,8 @@ died come back.
 | `polling_interval` | 2 | Longest idle wait between two looks at the queues, in case a notification was lost |
 | `delivery_limit` | 20 | Deliveries after which a message is dropped, a positive integer; `None` for no limit |
 | `broadcast_ttl` | 60 | Seconds a fanout message is kept for a listener that reconnects |
-| `pool_min_size`, `pool_max_size` | 1, 10 | Size of each process's connection pool |
-| `connect_timeout` | `broker_connection_timeout` | Seconds to wait for a connection |
+| `pool_min_size`, `pool_max_size` | 1, 10 | Size of each connection pool, see below for how many there are |
+| `connect_timeout` | `broker_connection_timeout` | Seconds each host has to accept a connection, in whole seconds and at least 2; a `connect_timeout` in the URL wins |
 
 ```python
 app.config_from_object({
@@ -176,10 +178,25 @@ task run again. `unlogged` gives the same speed and loses every message on a
 crash. Acknowledgements made in the same pass of the event loop share one
 `DELETE`.
 
-Each worker process holds one connection for `LISTEN` and up to
-`pool_max_size` for its queries. Count them into `max_connections`, and run a
-pooler in session mode, not transaction mode, in front of the database, since
-`LISTEN` needs the same session.
+A server that restarts, or that only reads for a while during a failover, is a
+lost connection to the worker, which connects again. A server that vanishes
+without closing the connection is noticed in about 30 seconds through TCP
+keepalives and `tcp_user_timeout`, which the libpq parameters of the same names
+in the URL change, and one that accepts data but does not answer after 60
+seconds.
+
+Each event loop that uses the broker has a pool of its own, of up to
+`pool_max_size` connections: a worker has one for consuming, one in each loop
+worker whose tasks publish, and one for the sync tasks that publish. It holds
+another connection for `LISTEN`. So a worker with one loop worker uses at most
+31 connections with the default pool size, and 4 while it is idle. A process
+that only publishes uses one pool. Add the connections of the result backend, if
+that is PostgreSQL too, and keep the sum below `max_connections`.
+
+A pooler such as PgBouncer has to run in session mode. In transaction mode the
+notifications of `LISTEN` do not arrive, the settings that the transport makes
+on its connections (`default_transaction_isolation`, `synchronous_commit`) reach
+the wrong ones, and prepared statements can fail.
 
 ## Result backend
 
