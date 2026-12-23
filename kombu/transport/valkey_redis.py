@@ -88,9 +88,9 @@ from ssl import CERT_NONE
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kombu.exceptions import ConnectionError, ContentDisallowed, InconsistencyError, OperationalError
+from kombu.exceptions import ConnectionError, InconsistencyError, OperationalError
 from kombu.log import get_logger
-from kombu.message import Message
+from kombu.message import Message, deliver
 from kombu.transport._valkey_redis_compat import (
     client_cert_reqs,
     follow_token_rotation,
@@ -1990,27 +1990,9 @@ class Channel:
                     # Only now that somebody takes it, and before the callback, as RabbitMQ does.
                     await self._remove_acked(queue, delivery_tag)
 
-                try:
-                    body = message.decode()
-                except ContentDisallowed:
-                    # Only the consumer knows what it accepts, and decodes it again.
-                    body = message.body
-                except Exception:
-                    # The consumer gets the raw body; the transport cannot know
-                    # which content types this consumer accepts.
-                    logger.warning(
-                        "Could not decode message %s on queue %r; passing the raw body.",
-                        delivery_tag,
-                        queue,
-                        exc_info=True,
-                    )
-                    body = message.body
-
                 _delivering_task.set(asyncio.current_task())
                 try:
-                    result = callback(body, message)
-                    if asyncio.iscoroutine(result):
-                        await result
+                    await deliver(callback, message)
                 except Exception:
                     if delivery_tag in self._delivered:
                         self._failed_tags.add(delivery_tag)
