@@ -7,6 +7,7 @@ import asyncio
 import gc
 import json
 import logging
+import math
 import re
 import ssl
 from collections import deque
@@ -34,6 +35,7 @@ from kombu.transport.valkey_redis import (
     MIN_QUEUE_EXPIRES,
     SOCKET_TIMEOUT_HEADROOM,
     Channel,
+    LostClaim,
     SweepStats,
     Transport,
     _parse_db_from_url,
@@ -43,6 +45,11 @@ from kombu.utils.json import dumps as json_dumps
 # ---------------------------------------------------------------------------
 # Mock helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def no_lost_claims(monkeypatch):
+    monkeypatch.setattr(valkey_redis, "_lost_claims", {})
 
 
 def _make_transport(**opts) -> Transport:
@@ -669,7 +676,7 @@ class TestEnqueueDueMessages:
         ch._enqueue_script = enqueue_script
 
         stats = await ch._enqueue_due_messages()
-        assert stats == SweepStats(enqueued=5, dropped=2, redelivered=3, orphaned=1, next_in=60.0)
+        assert stats == SweepStats(enqueued=5, dropped=2, redelivered=3, orphaned=1)
 
     async def test_a_sweep_goes_on_until_nothing_is_due(self):
         ch = _make_channel()
@@ -685,7 +692,7 @@ class TestEnqueueDueMessages:
 
         ch._enqueue_script = script
 
-        assert await ch._enqueue_due_messages() == SweepStats(enqueued=511, next_in=1.5)
+        assert await ch._enqueue_due_messages() == SweepStats(enqueued=511)
         assert order == ["queue:q1", "queue:q2", "queue:q1", "queue:q1"]
 
     async def test_enqueue_no_active_queues(self):
@@ -702,7 +709,7 @@ class TestEnqueueDueMessages:
 
         stats = await ch._enqueue_due_messages()
         assert stats.enqueued == 4
-        assert stats.next_in == valkey_redis.FAILED_SWEEP_PAUSE
+        assert ch._sweep_at["q1"] < ch._sweep_at["q2"]
 
 
 # ---------------------------------------------------------------------------
@@ -2541,7 +2548,7 @@ class TestPeriodicTasks:
         ch = _make_channel(requeue_check_interval=0.01)
         call_count = 0
 
-        async def mock_enqueue():
+        async def mock_enqueue(due):
             nonlocal call_count
             call_count += 1
             return SweepStats()
@@ -2559,24 +2566,26 @@ class TestPeriodicTasks:
 
         assert call_count >= 1
 
-    @pytest.mark.parametrize("wake", ["next message due", "new queue"])
-    async def test_a_sweep_does_not_wait_out_the_interval(self, monkeypatch, wake):
+    async def test_a_sweep_visits_only_new_queues_and_those_with_a_due_message(self, monkeypatch):
         monkeypatch.setattr(valkey_redis, "MIN_SWEEP_PAUSE", 0)
         ch = _make_channel(requeue_check_interval=3600)
-        ch._enqueue_due_messages = AsyncMock(
-            side_effect=[SweepStats(next_in=0.01 if wake == "next message due" else 3600), SweepStats()],
-        )
+        swept = []
 
-        await ch.basic_consume("q1", MagicMock())
-        while ch._enqueue_due_messages.await_count < 1:
-            await asyncio.sleep(0)
-        if wake == "new queue":
-            await ch.basic_consume("q2", MagicMock())
+        async def script(keys, args):
+            swept.append(keys[1])
+            return [0, 0, 0, 0, [], 1 if keys[1] == "queue:busy" else 3_600_000]
 
+        ch._enqueue_script = script
         async with asyncio.timeout(5):
-            while ch._enqueue_due_messages.await_count < 2:
+            await ch.basic_consume("idle", MagicMock())
+            while not swept:
+                await asyncio.sleep(0)
+            await ch.basic_consume("busy", MagicMock())
+            while swept.count("queue:busy") < 3:
                 await asyncio.sleep(0.001)
         await ch.close()
+
+        assert swept.count("queue:idle") == 1
 
     async def test_periodic_heartbeat_runs_and_cancels(self):
         ch = _make_channel(visibility_timeout=0.03)
@@ -2603,7 +2612,7 @@ class TestPeriodicTasks:
         ch = _make_channel(requeue_check_interval=0.01)
         call_count = 0
 
-        async def mock_enqueue():
+        async def mock_enqueue(due):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
@@ -2990,17 +2999,6 @@ class TestFailingCallback:
         ch.client.zadd = AsyncMock()
         return ch
 
-    async def test_the_message_stays_with_the_consumer(self):
-        ch = self._channel_with_a_broken_callback()
-        payload = json.dumps({"body": "hi", "properties": {}, "headers": {}})
-
-        with pytest.raises(ValueError, match="bad task"):
-            await ch._deliver_claimed("q1", "dtag1", payload, 0, 1000.0)
-
-        assert "dtag1" in ch._delivered
-        ch._requeue_by_tag.assert_not_called()
-        ch.client.zadd.assert_not_called()
-
     async def test_a_fanout_delivery_leaves_nothing_behind(self):
         ch = self._channel_with_a_broken_callback(no_ack=True)
         ch._fanout_tags.add("dtag1")
@@ -3095,6 +3093,28 @@ class TestFastConsumeErrors:
 # ---------------------------------------------------------------------------
 
 
+class TestLostClaim:
+    async def test_two_callers_return_it_once(self):
+        ch = _make_channel()
+        ch._lost_claims.append(LostClaim("note", "claim", None, math.inf))
+        ch.client.get = AsyncMock(return_value=b"claim tag-1")
+        ch._requeue_by_tag = AsyncMock()
+        _stub_pipeline(ch, [[]])
+
+        await asyncio.gather(ch._return_lost_claims(), ch._return_lost_claims())
+
+        ch._requeue_by_tag.assert_awaited_once()
+
+    async def test_it_stays_away_once_the_visibility_timeout_is_over(self):
+        ch = _make_channel()
+        ch._lost_claims.append(LostClaim("note", "claim", ("queue:q1", 1.0, "tag-1"), 0))
+        ch.client.get = AsyncMock()
+
+        await ch._return_lost_claims()
+
+        ch.client.get.assert_not_called()
+
+
 class TestRestoreOnCancel:
     """After BZMPOP/Lua already popped server-side, a cancel before delivery
     must push the tag back onto the queue ZSET so the next consume cycle
@@ -3102,20 +3122,6 @@ class TestRestoreOnCancel:
     persistent tasks prevent the hot-path cancel, this guards the cold paths
     (close() hard-cancel, signal during iteration, etc.).
     """
-
-    @pytest.mark.parametrize("error", [asyncio.CancelledError, RedisConnectionError])
-    async def test_a_popped_message_goes_back_when_it_cannot_be_claimed(self, error):
-        ch = _make_channel()
-        ch._consumers["tag1"] = ("q1", MagicMock(), True)
-        ch.client.bzmpop = AsyncMock(return_value=(b"queue:q1", [(b"tag-1", 1234.5)]))
-        ch._consume_script = AsyncMock(side_effect=error)
-        ch.client.zadd = AsyncMock()
-
-        with pytest.raises(error):
-            await ch._slow_consume(["q1"], timeout=1.0)
-
-        ch.client.zadd.assert_awaited_once_with("queue:q1", {"tag-1": 1234.5})
-        assert ch._claims_in_flight == 0
 
     async def test_fast_consume_restores_on_deliver_cancel(self):
         ch = _make_channel()
@@ -3326,8 +3332,8 @@ class TestPrefetchWindow:
 
     def _channel(self):
         ch = Channel.__new__(Channel)
-        ch._channel_id = "c1"
-        ch._lost_claim = None
+        ch._lost_claims = deque()
+        ch._claim_note = "note"
         ch._global_keyprefix = ""
         ch._visibility_timeout = 100
         ch._requeue_check_interval = 10

@@ -12,8 +12,9 @@
 --       [4] = messages_index_prefix, [5] = max messages to return,
 --       [6] = '1' to delete what is returned, for a caller that will not ack it,
 --       [7] = key that notes what this call took, or '', [8] = id of this call,
---       [9..8+N] = queue_name_1, queue_name_2, ... (raw names, in KEYS order)
---       [9+N..11+N] = optional: key, score and tag of a message that BZMPOP took off
+--       [9] = seconds to keep that note,
+--       [10..9+N] = queue_name_1, queue_name_2, ... (raw names, in KEYS order)
+--       [10+N..12+N] = optional: key, score and tag of a message that BZMPOP took off
 --             its queue. It goes back first, so that it is claimed like any other.
 -- Returns: a flat {queue_name, delivery_tag, payload, delivery_count, score, ...}
 -- of up to `max messages` groups, or nil when nothing was available at all. The
@@ -32,8 +33,8 @@ local out = {}
 local note = {ARGV[8]}
 local found = 0
 
-if ARGV[9 + num_queues] then
-    redis.call('ZADD', ARGV[9 + num_queues], 'NX', ARGV[10 + num_queues], ARGV[11 + num_queues])
+if ARGV[10 + num_queues] then
+    redis.call('ZADD', ARGV[10 + num_queues], 'NX', ARGV[11 + num_queues], ARGV[12 + num_queues])
 end
 
 for _attempt = 1, max_attempts do
@@ -62,7 +63,7 @@ for _attempt = 1, max_attempts do
     end
 
     local tag = result[1]
-    local queue_name = ARGV[8 + best_idx]
+    local queue_name = ARGV[9 + best_idx]
 
     -- Fetch message data
     local message_key = global_keyprefix .. message_key_prefix .. tag
@@ -101,10 +102,10 @@ if found == 0 then
     return nil  -- Nothing available
 end
 
--- When this answer gets lost with the connection, the channel can still give the
--- messages back. It asks within seconds, or not at all.
+-- When this answer gets lost with the connection, the program can still give the
+-- messages back.
 if ARGV[7] ~= '' then
-    redis.call('SET', ARGV[7], table.concat(note, ' '), 'EX', 60)
+    redis.call('SET', ARGV[7], table.concat(note, ' '), 'EX', ARGV[9])
 end
 
 return out

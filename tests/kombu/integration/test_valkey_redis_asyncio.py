@@ -5,7 +5,7 @@ import os
 import re
 from contextlib import suppress
 from time import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -554,20 +554,6 @@ class TestFanoutDelivery:
         assert sorted(seen) == ["one", "two"]
         await channel.client.delete(channel._fanout_stream_key(exchange.name))
 
-    async def test_every_queue_of_an_exchange_gets_the_message(self, channel):
-        exchange = Exchange(f"fanout-{uuid4()}", type="fanout")
-        await channel.declare_exchange(exchange)
-        received = []
-        for name in ("one", "two"):
-            await channel.declare_queue(Queue(name, exchange))
-            await channel.basic_consume(name, callback=lambda body, _message, name=name: received.append((name, body)))
-        await channel.publish(JSON_MESSAGE, exchange=exchange.name, routing_key="")
-
-        await channel.drain_events(timeout=5)
-
-        assert sorted(name for name, _body in received) == ["one", "two"]
-        await channel.client.delete(channel._fanout_stream_key(exchange.name))
-
     async def test_a_backlog_does_not_hold_up_control_commands(self, channel):
         name, exchange = "test_backlog", Exchange(f"control-{uuid4()}", type="fanout")
         await channel.queue_purge(name)
@@ -883,24 +869,22 @@ class TestDeliveryTracking:
 
         await channel.queue_purge(queue_name)
 
-    async def test_consuming_recreates_a_missing_index_entry(self, channel):
-        """PORT-PLAN fix 2."""
-        queue_name = "test_consume_recreates_index"
+    @pytest.mark.parametrize("dated", [None, 1], ids=["not in the index", "due"])
+    async def test_a_claim_gives_the_message_a_full_visibility_timeout(self, channel, dated):
+        queue_name = "test_claim_dates_the_message"
         await channel.queue_purge(queue_name)
         await channel.publish(JSON_MESSAGE, exchange="", routing_key=queue_name)
-
-        # Drop the index entry. A delivery that leaves nothing tracking the
-        # message is out of the queue and out of the index, so a worker crash
-        # loses it permanently.
         index_key = channel._messages_index_key(queue_name)
-        await channel.client.delete(index_key)
+        if dated is None:
+            await channel.client.delete(index_key)
+        else:
+            await channel.client.zadd(index_key, dict.fromkeys(await channel.client.zrange(index_key, 0, -1), dated))
 
         msg = await channel.get(queue_name, no_ack=False)
-        assert msg is not None
-        assert await channel.client.zscore(index_key, msg.delivery_tag) is not None
 
+        deadline = time() + channel._visibility_timeout + channel._requeue_check_interval
+        assert await channel.client.zscore(index_key, msg.delivery_tag) == pytest.approx(deadline, abs=30)
         await msg.ack()
-        await channel.queue_purge(queue_name)
 
     async def test_a_backlogged_message_is_not_counted_as_redelivered(self, channel):
         """PORT-PLAN fix 3."""
@@ -1088,6 +1072,20 @@ class TestDeliveryTracking:
             assert await channel.client.zcard(channel._queue_key(queue_name)) == 0
             assert await channel.client.exists(channel._message_key(second.delivery_tag)) == 0
             assert await channel.get(queue_name, no_ack=False) is None
+
+    async def test_a_channel_that_closes_does_not_use_up_the_delivery_limit(self):
+        queue_name = "test_close_is_not_counted"
+        async with Connection(REDIS_URL, transport_options={"delivery_limit": 1}) as conn:
+            channel = await conn.channel()
+            await channel.queue_purge(queue_name)
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key=queue_name)
+
+            for _ in range(3):
+                holder = await conn.channel()
+                assert await holder.get(queue_name, no_ack=False) is not None
+                await holder.close()
+
+            await channel.queue_purge(queue_name)
 
     async def test_the_error_of_a_callback_reaches_the_caller_and_counts_when_the_channel_closes(self):
         queue_name = "test_failing_callback_limit"
@@ -1648,10 +1646,11 @@ class TestPrefetchWindow:
 
         monkeypatch.setattr(channel, "_consume_script", cut)
 
+    @pytest.mark.parametrize("ran", [True, False])
     @pytest.mark.parametrize("fast_mode", [True, False])
-    @pytest.mark.parametrize("closes", [True, False])
+    @pytest.mark.parametrize("ending", ["none", "close", "close without server"])
     async def test_messages_whose_claim_lost_its_answer_come_at_once(
-        self, connection, channel, monkeypatch, closes, fast_mode
+        self, connection, channel, monkeypatch, ending, fast_mode, ran
     ):
         queue_name = f"test_lost_claim_{uuid4()}"
         await self._publish(channel, queue_name, 3)
@@ -1664,13 +1663,16 @@ class TestPrefetchWindow:
         await channel.basic_consume(queue_name, callback=on_message)
         await channel.basic_qos(prefetch_count=3)
         channel._consume_fast_mode = fast_mode
-        self._lose_the_answer(channel, monkeypatch, ran=True)
+        self._lose_the_answer(channel, monkeypatch, ran=ran)
         with pytest.raises(RedisConnectionError):
             await channel.drain_events(timeout=5)
 
         reader = channel
-        if closes:
-            await channel.close()
+        if ending != "none":
+            with monkeypatch.context() as outage:
+                if ending == "close without server":
+                    outage.setattr(channel.client, "get", AsyncMock(side_effect=RedisConnectionError))
+                await channel.close()
             reader = await connection.channel()
             await reader.basic_consume(queue_name, callback=on_message)
         while await reader.drain_events(timeout=0):
@@ -1690,6 +1692,45 @@ class TestPrefetchWindow:
             await channel._fast_consume([queue_name])
 
         await channel.close()
+
+        assert await other.client.zcard(other._queue_key(queue_name)) == 0
+
+    async def test_a_lost_claim_comes_back_although_the_channel_claimed_again(self, channel, monkeypatch):
+        queue_name = f"test_claim_after_lost_claim_{uuid4()}"
+        await self._publish(channel, queue_name, 2)
+        await channel._get_consume_script()
+        self._lose_the_answer(channel, monkeypatch, ran=True)
+        with pytest.raises(RedisConnectionError):
+            await channel._claim([queue_name])
+        assert await channel._claim([queue_name])
+
+        await channel._return_lost_claims()
+
+        assert await channel.client.zcard(channel._queue_key(queue_name)) == 1
+
+    async def test_a_lost_claim_goes_back_once_although_that_loses_its_answer_too(
+        self, connection, channel, monkeypatch
+    ):
+        queue_name = f"test_claim_lost_twice_{uuid4()}"
+        await self._publish(channel, queue_name, 1)
+        await channel._get_consume_script()
+        self._lose_the_answer(channel, monkeypatch, ran=True)
+        with pytest.raises(RedisConnectionError):
+            await channel._claim([queue_name])
+        pipeline = type(channel.client.pipeline())
+        execute = pipeline.execute
+
+        async def cut(pipe):
+            await execute(pipe)
+            raise RedisConnectionError("Connection closed by server.")
+
+        with monkeypatch.context() as outage, pytest.raises(RedisConnectionError):
+            outage.setattr(pipeline, "execute", cut)
+            await channel._return_lost_claims()
+        other = await connection.channel()
+        assert await other.get(queue_name) is not None
+
+        await channel._return_lost_claims()
 
         assert await other.client.zcard(other._queue_key(queue_name)) == 0
 

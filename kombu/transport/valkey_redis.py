@@ -129,6 +129,18 @@ class IterationOutcome(NamedTuple):
     exhausted: bool = False
 
 
+class LostClaim(NamedTuple):
+    """A claim whose answer never came, so that nobody knows whether Redis has done it."""
+
+    #: The key where the script notes what it took, and the id it notes there.
+    note: str
+    claim_id: str
+    #: The key, the score and the tag of what BZMPOP had popped for it.
+    popped: tuple[str, float, str] | None
+    #: Monotonic time from which on the visibility timeout may have restored the messages.
+    until: float
+
+
 class SweepStats(NamedTuple):
     """What one requeue sweep did, summed over the queues it visited."""
 
@@ -136,8 +148,6 @@ class SweepStats(NamedTuple):
     dropped: int = 0
     redelivered: int = 0
     orphaned: int = 0
-    #: Seconds until the next message of any of the queues is due.
-    next_in: float = math.inf
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +184,8 @@ FAILED_SWEEP_PAUSE = 5.0
 MAX_CONSUME_BATCH = 100
 # The same ceiling for the acks sent together in one script run.
 MAX_ACK_BATCH = 100
+# How long messages whose claim lost its answer can come back before their visibility timeout, in seconds.
+LOST_CLAIM_LIFETIME = 600
 # How long acks are sent again after a lost connection, and the pause between two tries, in seconds.
 ACK_RETRY_WINDOW = 5.0
 ACK_RETRY_PAUSE = 0.25
@@ -281,6 +293,10 @@ _NO_CERTIFICATE = (None, "none", "CERT_NONE", CERT_NONE)
 
 #: The queues that this process has searched for messages of kombu's own transport, with their URL.
 _searched_queues: set[tuple[str, str]] = set()
+
+#: The lost claims of this process by URL and key prefix. A channel that ends with its connection
+#: leaves them to the one that follows.
+_lost_claims: dict[tuple[str, str], deque[LostClaim]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -435,8 +451,6 @@ class Channel:
         # Messages a consume round-trip is fetching that are not in _delivered
         # or the buffer yet. They count against the prefetch window already.
         self._claims_in_flight = 0
-        # The id of a claim whose answer never came, and the tag that BZMPOP had popped for it.
-        self._lost_claim: tuple[str, str | None] | None = None
         # Set whenever the prefetch window can have room again; a consume
         # iteration facing a full window waits on it.
         self._slot_freed = asyncio.Event()
@@ -468,6 +482,8 @@ class Channel:
             "requeue_check_interval",
             DEFAULT_REQUEUE_CHECK_INTERVAL,
         )
+        self._lost_claims = _lost_claims.setdefault((transport._url, self._global_keyprefix), deque())
+        self._claim_note = self._new_claim_note()
         self._message_ttl: int = opts.get("message_ttl", DEFAULT_MESSAGE_TTL)
         self._queue_expires: int | None = opts.get("queue_expires", DEFAULT_QUEUE_EXPIRES)
         self._stream_maxlen: int = opts.get("stream_maxlen", DEFAULT_STREAM_MAXLEN)
@@ -507,6 +523,7 @@ class Channel:
         self._enqueue_task: asyncio.Task | None = None
         # Set when a queue is new here, whose messages may be due already.
         self._sweep_wanted = asyncio.Event()
+        self._sweep_at: dict[str, float] = {}  # queue → monotonic time when its next message is due
         self._heartbeat_task: asyncio.Task | None = None
         self._expires_task: asyncio.Task | None = None
 
@@ -527,8 +544,8 @@ class Channel:
     def _messages_index_key(self, queue: str) -> str:
         return self._prefixed(f"{MESSAGES_INDEX_PREFIX}{queue}")
 
-    def _last_claim_key(self) -> str:
-        return self._prefixed(f"{LAST_CLAIM_PREFIX}{self._channel_id}")
+    def _new_claim_note(self) -> str:
+        return self._prefixed(f"{LAST_CLAIM_PREFIX}{uuid.uuid4()}")
 
     def _messages_renewed_key(self, queue: str) -> str:
         return self._prefixed(f"{MESSAGES_RENEWED_PREFIX}{queue}")
@@ -1363,6 +1380,7 @@ class Channel:
             # Another consumer may still be reading the same queue.
             if not any(q == queue for q, _cb, _na in self._consumers.values()):
                 self.active_fanout_queues.discard(queue)
+                self._sweep_at.pop(queue, None)
                 await self._restore_prefetch_buffer(queue)
                 if self._shares_auto_delete(queue):
                     await self._leave_queue(queue)
@@ -1633,8 +1651,7 @@ class Channel:
 
     async def _fast_consume(self, queues: list[str]) -> bool:
         """FAST mode: atomic Lua script for non-blocking consume."""
-        if self._lost_claim:
-            await self._return_lost_claim(*self._lost_claim)
+        await self._return_lost_claims()
         if await self._deliver_buffered():
             return True
         if self._room() == 0 or not await self._claim(queues):
@@ -1650,7 +1667,8 @@ class Channel:
         room = self._room()
         batch = 1 if room is None else min(max(room, 1), MAX_CONSUME_BATCH)
         queue_keys = [self._queue_key(q) for q in queues]
-        claim_id = str(uuid.uuid4())
+        lifetime = min(self._visibility_timeout, LOST_CLAIM_LIFETIME)
+        claim = LostClaim(self._claim_note, str(uuid.uuid4()), popped, monotonic() + lifetime)
 
         self._claims_in_flight += batch
         try:
@@ -1666,14 +1684,17 @@ class Channel:
                     batch,
                     # Not even for a no_ack consumer: it can go before it gets the message.
                     0,
-                    self._last_claim_key(),
-                    claim_id,
+                    claim.note,
+                    claim.claim_id,
+                    math.ceil(lifetime),
                     *queues,
                     *(popped or ()),
                 ],
             )
         except BaseException:
-            self._lost_claim = (claim_id, popped[2] if popped else None)
+            self._lost_claims.append(claim)
+            # The next claim must not overwrite the note of this one.
+            self._claim_note = self._new_claim_note()
             raise
         finally:
             # The script can claim fewer than it was asked for.
@@ -1687,17 +1708,32 @@ class Channel:
         self._prefetch_buffer.extend(self._parse_consume_result(result[i : i + 5]) for i in range(0, len(result), 5))
         return True
 
-    async def _return_lost_claim(self, claim_id: str, popped: str | None) -> None:
-        """Put back what a claim took although its answer got lost.
-
-        ``popped`` is back on its queue already, so another worker can have it.
-        """
-        noted_id, *tags = (await self.client.get(self._last_claim_key()) or b"-").decode().split()
-        self._lost_claim = None
-        if noted_id == claim_id:
-            for delivery_tag in tags:
-                if delivery_tag != popped:
-                    await self._requeue_by_tag(delivery_tag, leftmost=True, counted=False)
+    async def _return_lost_claims(self) -> None:
+        """Put back what claims took or popped although their answer got lost."""
+        while self._lost_claims:
+            try:
+                # Before anything awaits, or two callers put the same messages back.
+                claim = self._lost_claims.popleft()
+            except IndexError:  # another thread was faster
+                return
+            if monotonic() >= claim.until:
+                continue
+            try:
+                noted_id, *tags = (await self.client.get(claim.note) or b"-").decode().split()
+                async with self.client.pipeline() as pipe:
+                    if noted_id == claim.claim_id:
+                        for delivery_tag in tags:
+                            await self._requeue_by_tag(delivery_tag, leftmost=True, counted=False, client=pipe)
+                    elif claim.popped:
+                        # The script never ran, or it would have put this back.
+                        key, score, delivery_tag = claim.popped
+                        await pipe.zadd(key, {delivery_tag: score}, nx=True)
+                    # Nothing is left for a second try, should the answer to this get lost as well.
+                    await pipe.set(claim.note, claim.claim_id, ex=LOST_CLAIM_LIFETIME)
+                    await pipe.execute()
+            except BaseException:
+                self._lost_claims.append(claim)
+                raise
 
     async def _deliver_buffered(self) -> bool:
         """Hand out the next claimed message waiting in the buffer."""
@@ -1796,12 +1832,7 @@ class Channel:
         queue_key = queue_key_raw.decode() if isinstance(queue_key_raw, bytes) else queue_key_raw
         delivery_tag_raw, score = members[0]
         delivery_tag = delivery_tag_raw.decode() if isinstance(delivery_tag_raw, bytes) else delivery_tag_raw
-        try:
-            claimed = await self._claim(queues, (queue_key, float(score), delivery_tag))
-        except BaseException:
-            # Popped, so without this it would be hidden until the visibility timeout.
-            await self._restore_to_queues({queues[queue_keys.index(queue_key)]: {delivery_tag: float(score)}})
-            raise
+        claimed = await self._claim(queues, (queue_key, float(score), delivery_tag))
         return claimed and await self._deliver_buffered()
 
     def _parse_consume_result(self, result: list) -> tuple[str, str, bytes, int, float]:
@@ -2136,6 +2167,7 @@ class Channel:
         delivery_tag: str,
         leftmost: bool = False,
         counted: bool = True,
+        client: Any = None,
     ) -> bool:
         """Requeue a rejected message to its queue using Lua script.
 
@@ -2145,6 +2177,7 @@ class Channel:
         ``delivery_limit``, since a consumer rejecting in a tight loop never
         lets the sweep see the message come due. ``counted=False`` leaves that
         limit alone, for messages that only go back because the channel closes.
+        ``client`` can be a pipeline, which has no result yet.
 
         Returns False when the message was not found or was dropped at the
         delivery limit.
@@ -2166,6 +2199,7 @@ class Channel:
                 -1 if self._delivery_limit is None else self._delivery_limit,
                 1 if counted else 0,
             ],
+            client=client,
         )
         if result == -1:
             logger.warning(
@@ -2193,12 +2227,16 @@ class Channel:
         """Enqueue delayed and timed-out messages when they are due."""
         while not self._closed:
             self._sweep_wanted.clear()
+            now = monotonic()
+            # Not all of them, or one queue with messages that come due keeps every worker at all queues.
+            due = [queue for queue in self._regular_queues() if self._sweep_at.get(queue, 0) <= now]
             try:
-                pause = (await self._enqueue_due_messages()).next_in
+                await self._enqueue_due_messages(due)
             except Exception:
                 logger.exception("Error in periodic enqueue")
-                pause = FAILED_SWEEP_PAUSE
-            pause = min(pause, self._requeue_check_interval)
+                self._sweep_at.update(dict.fromkeys(due, now + FAILED_SWEEP_PAUSE))
+            next_at = min((self._sweep_at.get(queue, 0) for queue in self._regular_queues()), default=math.inf)
+            pause = min(next_at - monotonic(), self._requeue_check_interval)
             rest = min(MIN_SWEEP_PAUSE, self._requeue_check_interval)
             await asyncio.sleep(rest)
             with suppress(TimeoutError):
@@ -2247,13 +2285,14 @@ class Channel:
                 self._periodic_refresh_expires(),
             )
 
-    async def _enqueue_due_messages(self) -> SweepStats:
+    async def _enqueue_due_messages(self, active_queues: list[str] | None = None) -> SweepStats:
         """Run Lua script to enqueue the messages whose queue_at has passed, until none is left."""
         # Same predicate the consume path uses, and deliberately the same
         # order-preserving dedupe: a set here made the sweep visit queues in
         # hash order, so which backlog got restored first under the batch limit
         # differed between two workers with identical configuration.
-        active_queues = self._regular_queues()
+        if active_queues is None:
+            active_queues = self._regular_queues()
         if not active_queues:
             return SweepStats()
 
@@ -2280,27 +2319,29 @@ class Channel:
                             DROPPED_REPORT_LIMIT,
                         ],
                     )
-                except Exception:
+                except Exception as exc:
                     # One unreachable or misbehaving queue must not cost the
                     # others their sweep.
                     logger.warning(
-                        "Failed to enqueue due messages for queue %s, will retry in %.0fs",
+                        "Failed to enqueue due messages for queue %s, will retry in %.0fs: %s",
                         queue,
                         FAILED_SWEEP_PAUSE,
-                        exc_info=True,
+                        exc,
+                        exc_info=_unless_connection_lost(exc),
                     )
-                    totals = totals._replace(next_in=min(totals.next_in, FAILED_SWEEP_PAUSE))
+                    self._sweep_at[queue] = monotonic() + FAILED_SWEEP_PAUSE
                     continue
                 enqueued, dropped, redelivered, orphaned, dropped_payloads, next_in_ms = result
                 self._log_sweep(queue, dropped, redelivered, orphaned, dropped_payloads)
-                if not next_in_ms:
+                if next_in_ms:
+                    self._sweep_at[queue] = monotonic() + next_in_ms / 1000
+                else:
                     unfinished.append(queue)
                 totals = SweepStats(
                     totals.enqueued + enqueued,
                     totals.dropped + dropped,
                     totals.redelivered + redelivered,
                     totals.orphaned + orphaned,
-                    min(totals.next_in, next_in_ms / 1000) if next_in_ms else totals.next_in,
                 )
             active_queues = unfinished
 
@@ -2465,6 +2506,7 @@ class Channel:
                 1 if no_ack else 0,
                 "",
                 "",
+                0,
                 queue,
             ],
         )
@@ -2558,11 +2600,10 @@ class Channel:
         # skipping it then keeps the intent explicit rather than relying on the
         # requeue script's missing-hash guard to no-op.
         errors = []
-        if self._lost_claim:
-            try:
-                await self._return_lost_claim(*self._lost_claim)
-            except Exception as exc:
-                errors.append(exc)
+        try:
+            await self._return_lost_claims()
+        except Exception as exc:
+            errors.append(exc)
         for delivery_tag in list(self._delivered):
             if delivery_tag not in self._fanout_tags and delivery_tag in self._delivered:
                 try:
