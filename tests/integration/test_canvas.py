@@ -245,8 +245,8 @@ class test_chain:
     def test_chain_on_error(self, manager):
         from .tasks import ExpectedException
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         # Run the chord and wait for the error callback to finish.
         c1 = chain(
@@ -281,8 +281,8 @@ class test_chain:
 
     @flaky
     def test_group_chord_group_chain(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
         before = group(redis_echo.si(f"before {i}") for i in range(3))
@@ -312,8 +312,8 @@ class test_chain:
 
     @flaky
     def test_second_order_replace(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
@@ -359,8 +359,8 @@ class test_chain:
         """Test that if soft timeout happens in task but is managed by task,
         chord still get results normally
         """
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         c = chord(
             [
@@ -560,8 +560,8 @@ class test_chain:
         assert res.get(timeout=TIMEOUT) == [42, 42]
 
     def test_chain_replaced_with_a_chain_and_a_callback(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
@@ -579,8 +579,8 @@ class test_chain:
         await_redis_echo({link_msg})
 
     def test_chain_replaced_with_a_chain_and_an_error_callback(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
@@ -596,8 +596,8 @@ class test_chain:
         await_redis_echo({link_msg})
 
     def test_chain_with_cb_replaced_with_chain_with_cb(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
@@ -616,8 +616,8 @@ class test_chain:
         await_redis_echo({link_msg, "Hello world"})
 
     def test_chain_flattening_keep_links_of_inner_chain(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
 
@@ -639,8 +639,8 @@ class test_chain:
         await_redis_echo((link_b_msg,), redis_key=link_b_key)
 
     def test_chain_with_eb_replaced_with_chain_with_eb(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
@@ -668,8 +668,8 @@ class test_chain:
             r.get(timeout=TIMEOUT)
 
     def test_chain_children_with_callbacks(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -689,8 +689,8 @@ class test_chain:
         redis_connection.delete(redis_key)
 
     def test_chain_children_with_errbacks(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -712,8 +712,8 @@ class test_chain:
         redis_connection.delete(redis_key)
 
     def test_chain_with_callback_child_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -731,8 +731,8 @@ class test_chain:
         redis_connection.delete(redis_key)
 
     def test_chain_with_errback_child_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -751,8 +751,8 @@ class test_chain:
         redis_connection.delete(redis_key)
 
     def test_chain_child_with_callback_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -771,8 +771,8 @@ class test_chain:
         redis_connection.delete(redis_key)
 
     def test_chain_child_with_errback_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -913,8 +913,8 @@ class test_chain:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_key = "echo_chamber"
@@ -966,8 +966,8 @@ class test_chain:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_key = "echo_chamber"
@@ -1025,8 +1025,8 @@ class test_chain:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_key = "echo_chamber"
@@ -1092,8 +1092,8 @@ class test_chain:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         redis_connection = get_redis_connection()
         redis_key = "echo_chamber"
@@ -1147,8 +1147,8 @@ class test_chain:
         assert res.get(timeout=TIMEOUT) == 60
 
     def test_upgrade_to_chord_inside_chains(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         try:
             manager.app.backend.ensure_chords_allowed()
         except NotImplementedError as e:
@@ -1188,8 +1188,8 @@ class test_result_set:
 class test_group:
     @flaky
     def test_ready_with_exception(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         g = group([add.s(1, 2), raise_error.s()])
         result = g.apply_async()
@@ -1198,8 +1198,8 @@ class test_group:
 
     @flaky
     def test_empty_group_result(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         task = group([])
         result = task.apply_async()
@@ -1362,8 +1362,8 @@ class test_group:
         assert res.get(timeout=TIMEOUT) == [[42]]
 
     def test_callback_called_by_group(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         callback_msg = str(uuid.uuid4()).encode()
@@ -1381,8 +1381,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_errback_called_by_group_fail_first(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback_msg = str(uuid.uuid4()).encode()
@@ -1401,8 +1401,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_errback_called_by_group_fail_last(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback_msg = str(uuid.uuid4()).encode()
@@ -1421,8 +1421,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_errback_called_by_group_fail_multiple(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         expected_errback_count = 42
@@ -1446,8 +1446,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_group_children_with_callbacks(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -1467,8 +1467,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_group_children_with_errbacks(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -1489,8 +1489,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_group_with_callback_child_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -1508,8 +1508,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_group_with_errback_child_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -1528,8 +1528,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_group_child_with_callback_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -1548,8 +1548,8 @@ class test_group:
         redis_connection.delete(redis_key)
 
     def test_group_child_with_errback_replaced(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         redis_key = str(uuid.uuid4())
@@ -1677,8 +1677,8 @@ class test_chord:
 
     @flaky
     def test_add_to_chord(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         c = group([add_to_all_to_chord.s([1, 2, 3], 4)]) | identity.s()
         res = c()
@@ -1686,8 +1686,8 @@ class test_chord:
 
     @flaky
     def test_add_chord_to_chord(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         c = group([add_chord_to_chord.s([1, 2, 3], 4)]) | identity.s()
         res = c()
@@ -1818,8 +1818,8 @@ class test_chord:
 
     @flaky
     def test_parent_ids(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         root = ids.si(i=1)
         expected_root_id = root.freeze().id
         g = chain(
@@ -1834,8 +1834,8 @@ class test_chord:
 
     @flaky
     def test_parent_ids__OR(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         root = ids.si(i=1)
         expected_root_id = root.freeze().id
         g = root | ids.si(i=2) | group(ids.si(i=i) for i in range(3, 50)) | collect_ids.s(i=50) | ids.si(i=51)
@@ -1923,8 +1923,8 @@ class test_chord:
     @flaky
     @pytest.mark.parametrize("size", [3, 4, 5, 6, 7, 8, 9])
     def test_generator(self, manager, size):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
 
         def assert_generator(file_name):
             for i in range(size):
@@ -2163,8 +2163,8 @@ class test_chord:
                 res.get(timeout=TIMEOUT)
 
     def test_immutable_errback_called_by_chord_from_simple(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback_msg = str(uuid.uuid4()).encode()
@@ -2198,8 +2198,8 @@ class test_chord:
         [errback_old_style, errback_new_style],
     )
     def test_mutable_errback_called_by_chord_from_simple(self, errback_task, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback = errback_task.s()
@@ -2249,8 +2249,8 @@ class test_chord:
                 res.get(timeout=TIMEOUT)
 
     def test_immutable_errback_called_by_chord_from_chain(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback_msg = str(uuid.uuid4()).encode()
@@ -2284,8 +2284,8 @@ class test_chord:
         [errback_old_style, errback_new_style],
     )
     def test_mutable_errback_called_by_chord_from_chain(self, errback_task, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback = errback_task.s()
@@ -2337,8 +2337,8 @@ class test_chord:
                 res.get(timeout=TIMEOUT)
 
     def test_immutable_errback_called_by_chord_from_chain_tail(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback_msg = str(uuid.uuid4()).encode()
@@ -2372,8 +2372,8 @@ class test_chord:
         [errback_old_style, errback_new_style],
     )
     def test_mutable_errback_called_by_chord_from_chain_tail(self, errback_task, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback = errback_task.s()
@@ -2425,8 +2425,8 @@ class test_chord:
                 res.get(timeout=TIMEOUT)
 
     def test_immutable_errback_called_by_chord_from_group(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback_msg = str(uuid.uuid4()).encode()
@@ -2461,8 +2461,8 @@ class test_chord:
         [errback_old_style, errback_new_style],
     )
     def test_mutable_errback_called_by_chord_from_group(self, errback_task, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         errback = errback_task.s()
@@ -2494,8 +2494,8 @@ class test_chord:
         redis_connection.delete(expected_redis_key)
 
     def test_immutable_errback_called_by_chord_from_group_fail_multiple(self, manager, subtests):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         fail_task_count = 42
@@ -2537,8 +2537,8 @@ class test_chord:
     def test_mutable_errback_called_by_chord_from_group_fail_multiple_on_header_failure(
         self, errback_task, manager, subtests
     ):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         fail_task_count = 42
@@ -2570,8 +2570,8 @@ class test_chord:
     def test_mutable_errback_called_by_chord_from_group_fail_multiple_on_body_failure(
         self, errback_task, manager, subtests
     ):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         fail_task_count = 42
@@ -2832,8 +2832,8 @@ class test_chord:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         manager.app.conf.task_allow_error_cb_on_chord_header = True
@@ -2902,8 +2902,8 @@ class test_chord:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         manager.app.conf.task_allow_error_cb_on_chord_header = False
@@ -2961,8 +2961,8 @@ class test_chord:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         manager.app.conf.task_allow_error_cb_on_chord_header = True
@@ -3022,8 +3022,8 @@ class test_chord:
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         redis_connection = get_redis_connection()
 
         manager.app.conf.task_allow_error_cb_on_chord_header = True
@@ -3205,8 +3205,8 @@ class test_chord:
         ids=["task", "chain-with-group"],
     )
     def test_every_result_of_an_added_canvas_reaches_the_body(self, manager, header_task, result):
-        if not manager.app.conf.result_backend.startswith(("redis", "valkey")):
-            raise pytest.skip("Requires valkey/redis result backend.")
+        if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
+            raise pytest.skip("Requires redis or postgresql result backend.")
         added = chain(numbers(1, 2), both())
 
         results = chord([add_signature_to_chord.s(added), header_task()], identity.s())().get(timeout=10)
