@@ -9,6 +9,7 @@ the preferred library (with automatic fallback if only one is installed):
 """
 
 import asyncio
+import threading
 import warnings
 import weakref
 from collections.abc import Iterable
@@ -155,22 +156,20 @@ UNLIMITED_CONNECTIONS = 2**31
 #: ``redis_socket_timeout``, the default of that setting.
 DEFAULT_POOL_TIMEOUT = 120
 
-#: Shortest lease, in seconds, on the dispatch of a chord's body. The lease is
-#: twice result_chord_join_timeout.
-CHORD_CLAIM_MIN_EXPIRES = 5
-#: Shortest time, in seconds, a dispatched chord stays marked done, so a late
-#: copy of one of its header tasks cannot dispatch the body again.
-CHORD_DONE_MIN_EXPIRES = 300
+#: Lease, in seconds, on the dispatch of a chord's body. A worker that waits for the lease of a dead one has to
+#: be done well before its time limits, which leave it 20 seconds after the task body.
+CHORD_CLAIM_EXPIRES = 6
+#: Seconds between two renewals of that lease, which go on until the body is sent.
+CHORD_CLAIM_RENEWAL = 2
+#: Seconds for which a copy of a header task waits for the claim of another worker, looking every
+#: ``CHORD_CLAIM_NAP``. The claim of a dead worker has run out by then.
+CHORD_CLAIM_WAIT = CHORD_CLAIM_EXPIRES + 1
+CHORD_CLAIM_NAP = 0.1
+#: Seconds a dispatched chord stays marked done, so a late copy of one of its
+#: header tasks cannot dispatch the body again.
+CHORD_DONE_EXPIRES = 300
 #: Seconds in which adding a task to a chord may be tried again without counting it twice.
 CHORD_ADD_EXPIRES = 3600
-
-
-def _chord_claim_naps():
-    """Seconds between two looks at a dispatch claim that another worker holds, rarely for long."""
-    nap = 0.05
-    while True:
-        yield nap
-        nap = min(nap * 2, 0.5)
 
 
 def _consume_outcome(future):
@@ -897,7 +896,7 @@ end
         totaldiff = int(totaldiff or 0)
 
         if chord_size_bytes:
-            claim = None
+            claim = renewal = None
             join_failed = False
             try:
                 callback = maybe_signature(request.chord, app=app)
@@ -905,12 +904,13 @@ end
                 if readycount == total:
                     claim = uuid()
                     hold_claim = partial(
-                        self._chord_claim_extend_script, keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
+                        self._chord_claim_extend_script, keys=[ckey, skey], args=[claim, CHORD_CLAIM_EXPIRES]
                     )
                     if not self._take_chord_claim(hold_claim):
-                        # Another worker dispatched the body.
+                        # Another worker dispatched the body, or is about to.
                         claim = None
                         return None
+                    renewal = self._renew_chord_claim(hold_claim)
                     header_result = GroupResult.restore(gid, app=app)
                     parts = self._with_store_retry(partial(client.hvals, jkey))
                     resl = self._unpack_chord_parts(parts, header_result)
@@ -940,6 +940,8 @@ end
                     ChordError(f"Join error: {exc!r}"),
                 )
             finally:
+                if renewal is not None:
+                    renewal.set()
                 # Dispatched or failed, the chord is over: a late copy of a header task must not run it again.
                 # A chord whose header failed keeps its saved results; dropping its size is enough.
                 if claim is not None:
@@ -947,22 +949,50 @@ end
                     self._release_chord_claim(gid, keys, claim)
 
     def _take_chord_claim(self, hold_claim):
-        """Return true once `hold_claim` got the dispatch claim, false when the chord is over.
+        """Return true once `hold_claim` got the dispatch claim, false when another worker sees to the body.
 
         The worker that holds it may have died, and this run may be the one that the broker sent
-        again for it: the last one that can dispatch the body. So wait until the claim is gone.
+        again for it: the last one that can dispatch the body. So wait for longer than one lease.
+        A claim that is still there was renewed, so its worker lives.
         """
-        naps = _chord_claim_naps()
-        while (held := self._with_store_retry(hold_claim)) < 0:
-            sleep(next(naps))
+        give_up = monotonic() + CHORD_CLAIM_WAIT
+        while (held := self._with_store_retry(hold_claim)) < 0 and monotonic() < give_up:
+            sleep(CHORD_CLAIM_NAP)
         return held > 0
 
     async def _atake_chord_claim(self, hold_claim):
         """Async version of _take_chord_claim."""
-        naps = _chord_claim_naps()
-        while (held := await self._awith_store_retry(hold_claim)) < 0:
-            await asyncio.sleep(next(naps))
+        give_up = monotonic() + CHORD_CLAIM_WAIT
+        while (held := await self._awith_store_retry(hold_claim)) < 0 and monotonic() < give_up:
+            await asyncio.sleep(CHORD_CLAIM_NAP)
         return held > 0
+
+    @staticmethod
+    def _renew_chord_claim(hold_claim):
+        """Renew the dispatch claim that `hold_claim` got until the returned event is set or the claim is gone."""
+        over = threading.Event()
+
+        def renew():
+            while not over.wait(CHORD_CLAIM_RENEWAL):
+                try:
+                    if hold_claim() != 1:
+                        return
+                except Exception as exc:
+                    logger.debug("Chord claim not renewed, trying again: %r", exc)
+
+        threading.Thread(target=renew, name="celery-chord-claim", daemon=True).start()
+        return over
+
+    @staticmethod
+    async def _arenew_chord_claim(hold_claim):
+        """Renew the dispatch claim that `hold_claim` got until cancelled or the claim is gone."""
+        while True:
+            await asyncio.sleep(CHORD_CLAIM_RENEWAL)
+            try:
+                if await hold_claim() != 1:
+                    return
+            except Exception as exc:
+                logger.debug("Chord claim not renewed, trying again: %r", exc)
 
     @cached_property
     def _chord_claim_extend_script(self):
@@ -976,21 +1006,13 @@ end
         """Delete a finished chord's keys and mark it done, if `claim` still holds its dispatch."""
         try:
             released = self._with_store_retry(
-                partial(self._chord_release_script, keys=keys, args=[claim, self._chord_done_expires()])
+                partial(self._chord_release_script, keys=keys, args=[claim, CHORD_DONE_EXPIRES])
             )
         except Exception:
             logger.exception("Chord %r keys not cleaned up; they expire on their own", gid)
             return
         if not released:
             logger.warning("Chord %r lost its dispatch claim before cleanup; its keys expire on their own", gid)
-
-    def _chord_claim_expires(self):
-        """Seconds the dispatch claim on a chord's body lasts: twice the join timeout."""
-        join_timeout = self.app.conf.result_chord_join_timeout or CHORD_CLAIM_MIN_EXPIRES
-        return max(CHORD_CLAIM_MIN_EXPIRES, int(join_timeout * 2))
-
-    def _chord_done_expires(self):
-        return max(self._chord_claim_expires() * 2, CHORD_DONE_MIN_EXPIRES)
 
     async def aon_chord_part_return(self, request, state, result, propagate=None, **kwargs):
         """Async version of on_chord_part_return using async Redis client."""
@@ -1029,7 +1051,7 @@ end
         totaldiff = int(totaldiff or 0)
 
         if chord_size_bytes:
-            claim = None
+            claim = renewal = None
             join_failed = interrupted = False
             try:
                 callback = maybe_signature(request.chord, app=app)
@@ -1037,12 +1059,13 @@ end
                 if readycount == total:
                     claim = uuid()
                     hold_claim = partial(
-                        self._achord_claim_extend_script, keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
+                        self._achord_claim_extend_script, keys=[ckey, skey], args=[claim, CHORD_CLAIM_EXPIRES]
                     )
                     if not await self._atake_chord_claim(hold_claim):
-                        # Another worker dispatched the body.
+                        # Another worker dispatched the body, or is about to.
                         claim = None
                         return None
+                    renewal = asyncio.create_task(self._arenew_chord_claim(hold_claim))
                     # Try to restore a saved GroupResult (only exists for
                     # complex nested headers saved by apply_chord()).
                     header_result = await self.arestore_group(gid)
@@ -1079,6 +1102,8 @@ end
                     ChordError(f"Join error: {exc!r}"),
                 )
             finally:
+                if renewal is not None:
+                    renewal.cancel()
                 # Dispatched or failed, the chord is over: a late copy of a header task must not run it again.
                 # A chord whose header failed keeps its saved results; dropping its size is enough.
                 if claim is not None:
@@ -1103,7 +1128,7 @@ end
         """Async version of _release_chord_claim."""
         try:
             released = await self._awith_store_retry(
-                partial(self._achord_release_script, keys=keys, args=[claim, self._chord_done_expires()])
+                partial(self._achord_release_script, keys=keys, args=[claim, CHORD_DONE_EXPIRES])
             )
         except Exception:
             logger.exception("Chord %r keys not cleaned up; they expire on their own", gid)

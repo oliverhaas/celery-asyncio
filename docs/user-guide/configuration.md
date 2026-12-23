@@ -327,6 +327,10 @@ setting, at least 5 seconds. When the worker that starts the body dies, another
 copy of a header task can start it after the lease. On PostgreSQL the setting
 does nothing: that copy waits up to 8 seconds for the worker, and then starts
 the body.
+The worker that starts the body holds a lease. When it dies, another copy of a
+header task can start the body after the lease. On PostgreSQL the lease is twice
+this setting, at least 5 seconds. On Valkey/Redis it is always 6 seconds, and
+the worker renews it until the body is sent.
 
 ### Retries during an outage
 

@@ -24,6 +24,7 @@ except ImportError:
     CredentialProvider = None
 
 from celery import signature, states, uuid
+from celery.backends import valkey_redis
 from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC, _store_retry
 from celery.canvas import Signature
 from celery.exceptions import (
@@ -2420,8 +2421,13 @@ class test_RedisBackend_aon_chord_part_return:
         assert keyspace[self.b.get_key_for_group("gid-copy", ".c")] == "done"
 
     @pytest.mark.parametrize("is_async", [False, True])
-    @pytest.mark.parametrize("worker_lives", [True, False])
-    async def test_a_chord_claimed_by_another_worker_is_sent_only_if_that_worker_died(self, is_async, worker_lives):
+    @pytest.mark.parametrize("other_worker", ["finished", "still at it", "died"])
+    async def test_a_chord_claimed_by_another_worker_is_sent_only_if_that_worker_died(
+        self, is_async, other_worker, monkeypatch
+    ):
+        self.app.conf.result_chord_join_timeout = 60
+        if other_worker == "still at it":
+            monkeypatch.setattr(valkey_redis, "CHORD_CLAIM_WAIT", 0.01)
         ckey = self.b.get_key_for_group("gid-claimed", ".c")
         keyspace = self.b.client.keyspace
         with self._chord("gid-claimed", 1) as ((last,), callback_sig):
@@ -2431,13 +2437,58 @@ class test_RedisBackend_aon_chord_part_return:
             else:
                 copy = asyncio.ensure_future(asyncio.to_thread(self.b.on_chord_part_return, last, states.SUCCESS, 20))
             await asyncio.sleep(0.02)
-            if worker_lives:
+            if other_worker == "finished":
                 keyspace[ckey] = "done"
-            else:
+            elif other_worker == "died":
                 del keyspace[ckey]
-            await asyncio.wait_for(copy, 10)
+            try:
+                await asyncio.wait_for(copy, 5)
+            finally:
+                keyspace[ckey] = "done"
         publish = callback_sig.adelay if is_async else callback_sig.delay
-        assert publish.call_count == (0 if worker_lives else 1)
+        assert publish.call_count == (1 if other_worker == "died" else 0)
+
+    @pytest.mark.parametrize(("is_async", "cancelled"), [(False, False), (True, False), (True, True)])
+    async def test_a_short_claim_is_renewed_until_the_body_is_sent(self, is_async, cancelled, monkeypatch):
+        monkeypatch.setattr(valkey_redis, "CHORD_CLAIM_RENEWAL", 0.001)
+        self.app.conf.result_chord_join_timeout = 60
+        ckey = self.b.get_key_for_group("gid-slow", ".c")
+        client = self.b.client
+        extend, leases = client.extend_chord_claim, []
+        publishing, renewed = threading.Event(), threading.Event()
+        outages = iter([True])
+
+        def extend_chord_claim(keys, args):
+            if publishing.is_set() and next(outages, False):
+                raise self.b.connection_errors[0]("connection lost")
+            leases.append((args[1], publishing.is_set()))
+            if leases.count((args[1], True)) == 3:
+                renewed.set()
+            return extend(keys, args)
+
+        def publish(results):
+            publishing.set()
+            renewed.wait(5)
+
+        async def apublish(results):
+            await asyncio.to_thread(publish, results)
+            if cancelled:
+                raise asyncio.CancelledError
+
+        client.extend_chord_claim = extend_chord_claim
+        with self._chord("gid-slow", 1) as ((request,), callback_sig):
+            callback_sig.delay.side_effect = publish
+            callback_sig.adelay.side_effect = apublish
+            if is_async:
+                sent = self.b.aon_chord_part_return(request, states.SUCCESS, 10)
+            else:
+                sent = asyncio.to_thread(self.b.on_chord_part_return, request, states.SUCCESS, 10)
+            await asyncio.gather(sent, return_exceptions=True)
+
+        assert renewed.is_set()
+        assert max(lease for lease, _ in leases) < 10
+        await asyncio.sleep(0.02)
+        assert client.keyspace.get(ckey) == (None if cancelled else "done")
 
     async def test_claim_lost_during_the_join(self):
         ckey = self.b.get_key_for_group("gid-lost", ".c")
