@@ -25,6 +25,7 @@ from celery.concurrency.aio import (
 )
 from celery.concurrency.base import BasePool, apply_target
 from celery.exceptions import (
+    ImproperlyConfigured,
     Reject,
     Retry,
     SoftTimeLimitExceeded,
@@ -506,6 +507,10 @@ class test_TaskPool:
         assert pool._loop_concurrency == 20
         assert pool._sync_worker_count == 4
 
+    def test_a_loop_without_a_slot_is_refused(self):
+        with pytest.raises(ImproperlyConfigured, match="worker_loop_concurrency"):
+            TaskPool(10, app=Mock(), loop_concurrency=0)
+
     def test_start_stop(self):
         app = Mock()
         pool = TaskPool(10, app=app, loop_workers=2, loop_concurrency=5, sync_workers=2)
@@ -597,6 +602,7 @@ class test_TaskPool:
         pool._loop_workers = [Mock(_active_count=1), Mock(_active_count=2)]
         info = pool._get_info()
         assert info["implementation"] == "asyncio+threads"
+        assert info["max-concurrency"] == 13
         assert info["loop-workers"] == 2
         assert info["loop-concurrency"] == 5
         assert info["sync-workers"] == 3

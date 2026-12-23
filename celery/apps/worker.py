@@ -235,7 +235,7 @@ class Worker(WorkController):
 
     def startup_info(self, artlines=True):
         app = self.app
-        concurrency = str(self.concurrency)
+        concurrency = str(self.pool.info["max-concurrency"])
         appr = "{}:{:#x}".format(app.main or "__main__", id(app))
         if not isinstance(app.loader, AppLoader):
             loader = qualname(app.loader)

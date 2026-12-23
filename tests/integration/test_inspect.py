@@ -144,7 +144,7 @@ class test_Inspect:
         ret = inspect.stats()
         nodename = _get_nodename(ret)
         stats = ret[nodename]
-        assert stats["pool"]["max-concurrency"] == 1
+        assert stats["pool"]["max-concurrency"] == 11
         assert stats["uptime"] > 0
         # worker is running in the same process as separate thread
         assert stats["pid"] == os.getpid()

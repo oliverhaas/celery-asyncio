@@ -28,6 +28,7 @@ from threading import Lock
 from typing import Any
 
 from celery import signals
+from celery.exceptions import ImproperlyConfigured
 from celery.utils.log import get_logger
 from celery.utils.threads import call_in_thread
 
@@ -659,6 +660,8 @@ class TaskPool(BasePool):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
+        if loop_workers and loop_concurrency < 1:
+            raise ImproperlyConfigured(f"worker_loop_concurrency must be at least 1, not {loop_concurrency}")
         self._loop_worker_count = loop_workers
         self._loop_concurrency = loop_concurrency
         self._sync_worker_count = sync_workers
@@ -1285,6 +1288,7 @@ class TaskPool(BasePool):
         info.update(
             {
                 "implementation": "asyncio+threads",
+                "max-concurrency": self._loop_worker_count * self._loop_concurrency + self._sync_worker_count,
                 "loop-workers": self._loop_worker_count,
                 "loop-concurrency": self._loop_concurrency,
                 "sync-workers": self._sync_worker_count,
