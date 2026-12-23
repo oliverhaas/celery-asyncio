@@ -360,7 +360,7 @@ class _Statements:
             " ON m.id = h.id AND m.claimed_by = h.owner"
             " FOR UPDATE OF m SKIP LOCKED)"
             " UPDATE {message} m SET visible_at = now() + %s * interval '1 second'"
-            " FROM held WHERE m.id = held.id"
+            " FROM held WHERE m.id = held.id RETURNING m.id"
         )
         # Due rows: a lost claim (its deadline passed) and a delayed message
         # whose eta is within one check interval, as the sweep runs that often.
@@ -1385,20 +1385,25 @@ class Transport(BaseTransport):
         """Make due messages ready, keep claims and bindings alive, drop what expired."""
         loop = asyncio.get_running_loop()
         last_heartbeat = last_refresh = last_cleanup = loop.time()
+        skipped: set[int] = set()
         while not self._closing:
             await asyncio.sleep(self.requeue_check_interval)
             now = loop.time()
             try:
                 # Before the promote, which would take back a live channel's overdue claims.
-                if now - last_heartbeat >= self.visibility_timeout / 3:
-                    ids: list[int] = []
-                    owners: list[uuid.UUID] = []
-                    for channel in self._channels:
-                        held = channel.held_rows()
-                        ids += held
-                        owners += [channel.channel_id] * len(held)
-                    if ids:
-                        await self.fetch(self._sql.heartbeat, (ids, owners, self.visibility_timeout))
+                is_due = now - last_heartbeat >= self.visibility_timeout / 3
+                held = [
+                    (row_id, channel.channel_id)
+                    for channel in self._channels
+                    for row_id in channel.held_rows()
+                    if is_due or row_id in skipped
+                ]
+                if held:
+                    ids, owners = zip(*held, strict=True)
+                    renewed = await self.fetch(self._sql.heartbeat, (list(ids), list(owners), self.visibility_timeout))
+                    # Somebody has them locked. By the next heartbeat their claims could have lapsed.
+                    skipped = set(ids) - {row_id for (row_id,) in renewed}
+                if is_due:
                     last_heartbeat = now
                 await self.notify_queues(await self.fetch(self._sql.promote, (self.requeue_check_interval,)))
                 bindings = [b for channel in self._channels for b in channel.bindings_to_refresh()]

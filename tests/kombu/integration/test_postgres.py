@@ -387,8 +387,8 @@ class TestRejectAndRedelivery:
         assert received == list(range(6))
         assert rows(prefix) == 0
 
-    async def test_the_claims_of_a_channel_are_renewed_while_one_row_is_locked(self, connect, prefix):
-        conn = await connect(visibility_timeout=3, requeue_check_interval=0.2)
+    async def test_a_locked_row_delays_only_the_renewal_of_its_own_claim(self, connect, prefix):
+        conn = await connect(visibility_timeout=6, requeue_check_interval=0.2)
         queue = direct_queue()
         await publish(conn, queue, 1, 2)
         assert len(await consume(conn, queue, 2, ack=False, prefetch_count=2)) == 2
@@ -397,9 +397,12 @@ class TestRejectAndRedelivery:
             (first_deadline,) = acking.execute(
                 f'SELECT visible_at FROM "{prefix}message" ORDER BY id LIMIT 1 FOR UPDATE'
             ).fetchone()
-            await asyncio.sleep(2)
+            renewed = f"visible_at > '{first_deadline}'::timestamptz + interval '0.5 seconds'"
+            await asyncio.sleep(2.5)
+            assert rows(prefix, renewed) == 1
+        await asyncio.sleep(0.8)
 
-            assert rows(prefix, f"visible_at > '{first_deadline}'::timestamptz + interval '0.5 seconds'") == 1
+        assert rows(prefix, renewed) == 2
 
     async def test_the_error_of_a_callback_reaches_the_caller_and_the_message_stays_unacked(self, connect):
         conn = await connect()
