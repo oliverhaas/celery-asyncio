@@ -27,7 +27,7 @@ import uuid
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from kombu.exceptions import KombuError
+from kombu.exceptions import ContentDisallowed, KombuError
 from kombu.log import get_logger
 from kombu.message import Message
 
@@ -425,6 +425,9 @@ class Channel(BaseChannel):
         """Deliver a message to a callback."""
         try:
             body = message.decode()
+        except ContentDisallowed:
+            # Only the consumer knows what it accepts, and decodes it again.
+            body = message.body
         except KombuError as exc:
             logger.warning("Cannot decode message %s: %r", message.delivery_tag, exc)
             body = message.body

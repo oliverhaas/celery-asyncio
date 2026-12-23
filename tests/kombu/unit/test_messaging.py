@@ -605,9 +605,9 @@ class test_Consumer_accept:
     restriction, so what they assert on is the restriction and nothing else.
     """
 
-    async def _consume(self, *, serializer, accept, on_decode_error=None):
+    async def _consume(self, *, serializer, accept, on_decode_error=None, url="memory://", **options):
         received = []
-        async with Connection("memory://") as conn:
+        async with Connection(url, transport_options=options) as conn:
             async with conn.Producer() as producer:
                 await producer.publish({"x": 1}, routing_key="accept_q", serializer=serializer)
 
@@ -624,6 +624,19 @@ class test_Consumer_accept:
 
     async def test_an_accepted_content_type_is_delivered_decoded(self):
         assert await self._consume(serializer="json", accept=["json"]) == [{"x": 1}]
+
+    @pytest.mark.parametrize("url", ["memory://", "filesystem://"])
+    async def test_a_content_type_that_only_the_consumer_accepts_is_delivered_without_a_warning(
+        self, caplog, tmp_path, url
+    ):
+        folders = {
+            name: str(tmp_path / name.removesuffix("_in").removesuffix("_out"))
+            for name in ("data_folder_in", "data_folder_out", "control_folder")
+        }
+        options = folders if url == "filesystem://" else {}
+
+        assert await self._consume(serializer="pickle", accept=["pickle"], url=url, **options) == [{"x": 1}]
+        assert caplog.messages == []
 
     async def test_a_disallowed_content_type_raises_content_disallowed(self):
         with pytest.raises(ContentDisallowed, match="application/json"):

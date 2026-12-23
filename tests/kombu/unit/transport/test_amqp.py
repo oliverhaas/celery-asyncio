@@ -24,7 +24,7 @@ from aiormq import spec as aiormq_spec
 from kombu.compression import compress
 from kombu.connection import Connection
 from kombu.entity import Exchange, Queue
-from kombu.exceptions import ContentDisallowed
+from kombu.exceptions import ContentDisallowed, DecodeError
 from kombu.message import Message
 from kombu.transport.amqp import Channel, Transport, _get_exchange_type
 
@@ -140,6 +140,7 @@ def _make_incoming_message(
     msg = MagicMock(spec=aio_pika.abc.AbstractIncomingMessage)
     msg.body = body
     msg.delivery_tag = delivery_tag
+    msg.consumer_tag = None
     msg.content_type = content_type
     msg.content_encoding = content_encoding
     msg.exchange = exchange
@@ -1172,7 +1173,7 @@ class TestChannelDrainEvents:
         msg = MagicMock(spec=Message)
         msg.body = b"raw bytes"
         msg.delivery_tag = "7"
-        msg.decode.side_effect = ContentDisallowed("refusing to deserialize")
+        msg.decode.side_effect = DecodeError("not json")
 
         received = []
         channel._consumers["tag1"] = ("q1", lambda body, message: received.append(body), False)
@@ -1183,7 +1184,21 @@ class TestChannelDrainEvents:
 
         assert received == [b"raw bytes"]
         assert "Failed to decode message 7 from queue q1" in caplog.text
-        assert "ContentDisallowed" in caplog.text
+        assert "DecodeError" in caplog.text
+
+    async def test_a_content_type_only_the_consumer_accepts_is_no_error(self, channel, caplog):
+        received = []
+        channel._consumers["tag1"] = ("q1", lambda body, message: received.append(message), False)
+        body = pickle.dumps({"x": 1})
+        incoming = _make_incoming_message(
+            body, content_type="application/x-python-serialize", content_encoding="binary"
+        )
+        await channel._message_queue.put(("q1", channel._convert_message(incoming, "q1", "1", consumer_tag="tag1")))
+
+        await channel.drain_events(timeout=1.0)
+
+        assert [message.body for message in received] == [body]
+        assert caplog.messages == []
 
     async def test_drain_events_multiple_sequential(self, channel):
         """Multiple sequential drain_events calls deliver messages in order."""

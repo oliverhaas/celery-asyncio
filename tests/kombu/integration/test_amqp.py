@@ -138,6 +138,27 @@ class TestBinarySerializers:
         assert msg is not None
         assert msg.payload == payload
 
+    @pytest.mark.parametrize("serializer", ["pickle", "msgpack", "yaml"])
+    async def test_a_consumer_that_accepts_it_gets_it_without_a_warning(
+        self, connection, channel, queue, serializer, caplog
+    ):
+        disable_insecure_serializers()
+        received = []
+        consumer = connection.Consumer(
+            [Queue(queue, auto_delete=True)],
+            channel=channel,
+            callbacks=[lambda body, message: received.append(body)],
+            accept=[serializer],
+            no_ack=True,
+        )
+        await connection.Producer(channel=channel).publish({"x": 1}, serializer=serializer, routing_key=queue)
+        await consumer.consume()
+
+        await channel.drain_events(timeout=5)
+
+        assert received == [{"x": 1}]
+        assert caplog.messages == []
+
     async def test_pickle_body_is_not_base64_on_the_wire(self, connection, channel, queue):
         payload = {"task": "add"}
         producer = connection.Producer(channel=channel)

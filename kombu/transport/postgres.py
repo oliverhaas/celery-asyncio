@@ -87,7 +87,7 @@ from functools import partial
 from time import time
 from typing import TYPE_CHECKING, Any, LiteralString, NamedTuple
 
-from kombu.exceptions import InconsistencyError
+from kombu.exceptions import ContentDisallowed, InconsistencyError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.utils.json import loads as json_loads
@@ -861,6 +861,9 @@ class Channel(BaseChannel):
         """Pass a message on. When that fails the caller gets the error, and the message stays unacknowledged."""
         try:
             body = message.decode()
+        except ContentDisallowed:
+            # Only the consumer knows what it accepts, and decodes it again.
+            body = message.body
         except Exception:
             logger.warning("Could not decode message %s; passing the raw body.", tag, exc_info=True)
             body = message.body

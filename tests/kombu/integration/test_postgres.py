@@ -154,6 +154,21 @@ class TestPublishConsume:
         with pytest.raises(InconsistencyError):
             await channel.publish(b'{"body": "x"}', exchange="nowhere", routing_key="x")
 
+    async def test_a_content_type_only_the_consumer_accepts_is_delivered_without_a_warning(self, connect, caplog):
+        conn = await connect()
+        queue = direct_queue()
+        await publish(conn, queue, {"n": 1}, serializer="pickle")
+        received = []
+        consumer = conn.Consumer(
+            [queue], callbacks=[lambda body, message: received.append(body)], accept=["pickle"], no_ack=True
+        )
+        await consumer.consume()
+
+        await conn.drain_events(timeout=5)
+
+        assert received == [{"n": 1}]
+        assert caplog.messages == []
+
     async def test_a_higher_priority_is_delivered_first(self, connect):
         conn = await connect()
         queue = direct_queue()

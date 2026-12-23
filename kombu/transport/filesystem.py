@@ -65,7 +65,7 @@ from pathlib import Path
 from time import monotonic, monotonic_ns
 from typing import IO, TYPE_CHECKING, Any, ClassVar
 
-from kombu.exceptions import ChannelError, KombuError
+from kombu.exceptions import ChannelError, ContentDisallowed, KombuError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.utils.json import dumps as json_dumps
@@ -684,6 +684,9 @@ class Channel(BaseChannel):
         """Deliver a message to a callback."""
         try:
             body = message.decode()
+        except ContentDisallowed:
+            # Only the consumer knows what it accepts, and decodes it again.
+            body = message.body
         except KombuError as exc:
             logger.warning("Cannot decode message %s: %r", message.delivery_tag, exc)
             body = message.body

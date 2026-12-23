@@ -51,7 +51,7 @@ else:
         aio_pika = None
         aiormq_exc = None
 
-from kombu.exceptions import UnroutableError
+from kombu.exceptions import ContentDisallowed, UnroutableError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.transport.base import Transport as BaseTransport
@@ -1085,6 +1085,9 @@ class Channel:
 
         try:
             body = message.decode()
+        except ContentDisallowed:
+            # Only the consumer knows what it accepts, and decodes it again.
+            body = message.body
         except Exception:
             # The callback still gets the message, but a payload that cannot
             # be read must not pass for a normal one without a word.
