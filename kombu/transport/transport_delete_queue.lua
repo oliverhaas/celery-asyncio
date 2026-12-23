@@ -3,7 +3,7 @@
 -- somebody declares meanwhile keeps its own. The caller deletes them in batches.
 --
 -- KEYS: [1] = queue:{queue}, [2] = messages_index:{queue}, [3] = messages_renewed:{queue},
---       [4] = queue_consumers:{queue}, a sorted set of channels with the time they count as gone,
+--       [4] = _kombu.queue_consumers.{queue}, a sorted set of channels with the time they count as gone,
 --       [5] = new name for KEYS[1], [6] = new name for KEYS[2],
 --       [7...] = binding tables (all with global_keyprefix applied)
 -- ARGV: [1] = the consumer that leaves ('' = delete the queue in any case),

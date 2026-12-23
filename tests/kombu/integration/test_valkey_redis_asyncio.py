@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 from contextlib import suppress
 from time import time
 from unittest.mock import patch
@@ -1325,10 +1326,10 @@ class TestRepeatedPublish:
                 await producer.publish("x", routing_key=name, retry=True)
             channel = await conn.default_channel()
 
-            assert await channel.client.zcard(f"{name}:published") == 1
+            assert await channel.client.zcard(f"{name}:_kombu.published") == 1
 
             await channel.queue_purge(name)
-            await channel.client.delete(f"{name}:published")
+            await channel.client.delete(f"{name}:_kombu.published")
 
     async def test_a_forwarded_message_survives_the_ack_of_the_original(self, connection):
         name = "test_forward"
@@ -1373,14 +1374,31 @@ class TestDatabaseOfCelery:
 
         assert [record.args for record in caplog.records if "never delivered" in record.msg] == [(3, "tasks")]
 
-    async def test_a_publish_names_the_key_of_another_program(self, own_db):
+    @pytest.mark.parametrize("key", ["queue:mail", "_kombu.published"])
+    async def test_a_publish_names_the_key_of_another_program(self, own_db, key):
         channel = await own_db[0].default_channel()
-        await channel.client.rpush(channel._queue_key("mail"), "x")
+        await channel.client.rpush(channel._prefixed(key), "x")
 
-        with pytest.raises(OperationalError, match="queue:mail"):
-            await channel.publish(JSON_MESSAGE, exchange="", routing_key="mail")
+        with pytest.raises(OperationalError, match=f"the key '{channel._prefixed(key)}'"):
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key="mail", publish_id="1")
 
         assert not await channel.client.exists(channel._messages_index_key("mail"))
+
+    async def test_its_own_keys_do_not_have_names_that_an_application_would_use(self, own_db):
+        queue = Queue("mail", Exchange("ex"), routing_key="rk", auto_delete=True)
+        channel = await own_db[0].default_channel()
+        await channel.declare_queue(queue)
+        await channel.basic_consume("mail", callback=lambda *args: None)
+        await own_db[0].Producer().publish("x", exchange=queue.exchange, routing_key="rk", retry=True)
+        assert await channel.drain_events(timeout=5)
+
+        assert {re.sub("[0-9a-f-]{36}", "ID", key) for key in await TestQueueRemoval.keys(channel)} == {
+            "_kombu.binding.ex",
+            "_kombu.last_claim.ID",
+            "_kombu.published",
+            "_kombu.queue_consumers.mail",
+            "messages_index:mail",
+        }
 
 
 class TestQueueRemoval:

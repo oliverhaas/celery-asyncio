@@ -114,6 +114,43 @@ with app.connection():
 await app.connection().ensure_connection(max_retries=1)
 ```
 
+### Valkey and Redis
+
+The transport keeps its messages under these keys, in the database of the
+broker URL:
+
+| Key | Content |
+|-----|---------|
+| `queue:{queue}` | The messages that wait |
+| `messages_index:{queue}`, `messages_renewed:{queue}` | When delayed and unacknowledged messages are due |
+| `message:{id}` | The content of a message |
+| `_kombu.*` | Bindings, the consumers of auto-delete queues, the ids of the latest publishes and claims |
+| `/{db}.{exchange}` | The messages of a fanout exchange, such as `/0.celery.pidbox` |
+
+The transport option `global_keyprefix` goes in front of all of them, so that
+several applications can share a database.
+
+A user with ACL rules needs these keys, `celery-task*` if the results are in the
+same database, and these commands:
+
+```bash
+redis-cli ACL SETUSER celery on '>secret' \
+    '~queue:*' '~messages_index:*' '~messages_renewed:*' '~message:*' \
+    '~_kombu.*' '~/0.*' '~celery-task*' \
+    -@all +@read +@write +@connection +@scripting +@transaction +time
+```
+
+A rule that names each command needs these for the broker: `BZMPOP`, `CLIENT`,
+`DEL`, `EVALSHA`, `EXEC`, `EXISTS`, `EXPIRE`, `GET`, `HELLO`, `HGET`, `HINCRBY`,
+`HMGET`, `HSET`, `LLEN`, `MULTI`, `PEXPIRE`, `PING`, `PTTL`, `RENAME`, `SCAN`,
+`SCRIPT`, `SELECT`, `SET`, `SMEMBERS`, `SREM`, `TIME`, `TYPE`, `XADD`, `XREAD`,
+`XREVRANGE`, `ZADD`, `ZCARD`, `ZMSCORE`, `ZPOPMIN`, `ZRANGE`, `ZRANGEBYSCORE`,
+`ZREM`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZSCAN` and `ZSCORE`.
+
+A worker also reads the length of the lists in which Celery keeps tasks, to warn
+about [tasks that nobody delivers](../getting-started/migration.md#an-existing-redis-or-valkey-broker). Without the
+permission for the key `{queue}*` there is no warning, and all else works.
+
 ### PostgreSQL
 
 A project that already runs PostgreSQL can use it as the broker and run no

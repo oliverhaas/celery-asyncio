@@ -148,10 +148,12 @@ QUEUE_KEY_PREFIX = "queue:"
 MESSAGE_KEY_PREFIX = "message:"
 MESSAGES_INDEX_PREFIX = "messages_index:"
 MESSAGES_RENEWED_PREFIX = "messages_renewed:"
-QUEUE_CONSUMERS_PREFIX = "queue_consumers:"
-LAST_CLAIM_PREFIX = "last_claim:"
-PUBLISHED_KEY = "published"
 BINDING_KEY_PREFIX = "_kombu.binding."
+# An application can have keys of its own in this database, so a new one starts with `_kombu.`.
+QUEUE_CONSUMERS_PREFIX = "_kombu.queue_consumers."
+LAST_CLAIM_PREFIX = "_kombu.last_claim."
+PUBLISHED_KEY = "_kombu.published"
+DELETED_PREFIX = "_kombu.deleted."
 
 PRIORITY_SCORE_MULTIPLIER = 10**13
 MIN_PRIORITY = 0
@@ -950,8 +952,8 @@ class Channel:
         With ``leaving``, the id of a channel that consumed it, only if no other channel
         still consumes it, and -1 if one does.
         """
-        aside = self._prefixed(f"deleted:{uuid.uuid4()}:")
-        old_queue, old_index = f"{aside}queue", f"{aside}index"
+        aside = self._prefixed(f"{DELETED_PREFIX}{uuid.uuid4()}")
+        old_queue, old_index = f"{aside}.queue", f"{aside}.index"
         script = await self._get_delete_queue_script()
         size = await script(
             keys=[
@@ -1270,16 +1272,11 @@ class Channel:
             self._confirmed_ids[:MAX_CONFIRMED_IDS],
             self._confirmed_ids[MAX_CONFIRMED_IDS:],
         )
+        sorted_sets = [self._queue_key(queue), self._messages_index_key(queue), self._prefixed(PUBLISHED_KEY)]
         script = await self._get_publish_script()
         try:
             await script(
-                keys=[
-                    self._queue_key(queue),
-                    self._messages_index_key(queue),
-                    self._message_key(delivery_tag),
-                    self._prefixed(PUBLISHED_KEY),
-                    self._binding_key(exchange),
-                ],
+                keys=[*sorted_sets, self._message_key(delivery_tag), self._binding_key(exchange)],
                 args=[
                     delivery_tag,
                     json_dumps(payload),
@@ -1299,15 +1296,23 @@ class Channel:
                 ],
             )
         except _redis_channel_errors as exc:
-            if not _is_wrongtype(exc):
+            foreign = await self._foreign_keys(sorted_sets) if _is_wrongtype(exc) else []
+            if not foreign:
                 raise
             raise OperationalError(
-                f"Cannot put a message into the queue {queue!r}: another program, such as Celery with a queue of that "
-                f"name, uses the key {self._queue_key(queue)!r} or {self._messages_index_key(queue)!r} in this "
-                "database. Rename the queue, or use another database or a `global_keyprefix`.",
+                f"Cannot put a message into the queue {queue!r}: another program uses the key {foreign[0]!r} in this "
+                "database. Use another database or a `global_keyprefix`.",
             ) from exc
         if published:
             self._confirmed_ids.append(published)
+
+    async def _foreign_keys(self, sorted_sets: list[str]) -> list[str]:
+        """Those of the keys that hold something else than a sorted set."""
+        async with self.client.pipeline(transaction=False) as pipe:
+            for key in sorted_sets:
+                await pipe.type(key)
+            kinds = await pipe.execute()
+        return [key for key, kind in zip(sorted_sets, kinds, strict=True) if kind not in (b"zset", b"none")]
 
     async def _keep_bindings(self, queue: str) -> None:
         """Rescore the bindings of a queue with x-expires, as a producer runs no refresh timer."""

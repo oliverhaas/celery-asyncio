@@ -5,8 +5,8 @@
 -- they go. What remains is the few publishes in flight, and what a producer left
 -- behind when it ended, for as long as ARGV[11] says.
 --
--- KEYS: [1] = queue:{queue}, [2] = messages_index:{queue}, [3] = message:{tag},
---       [4] = published, the noted ids (global_keyprefix applied),
+-- KEYS: [1] = queue:{queue}, [2] = messages_index:{queue},
+--       [3] = _kombu.published, the noted ids, [4] = message:{tag} (global_keyprefix applied),
 --       [5] = optional: the binding table that led to this queue
 -- ARGV: [1] = delivery tag, [2] = payload, [3] = queue, [4] = priority,
 --       [5] = priority_multiplier, [6] = eta in unix seconds (0 = none),
@@ -32,11 +32,11 @@ if ARGV[12] ~= '' and not redis.pcall('ZSCORE', KEYS[5], ARGV[12]) then
     return 0
 end
 if #ARGV > 14 then
-    redis.call('ZREM', KEYS[4], unpack(ARGV, 15))
+    redis.call('ZREM', KEYS[3], unpack(ARGV, 15))
 end
 if ARGV[10] ~= '' then
-    redis.call('ZREMRANGEBYSCORE', KEYS[4], '-inf', now - tonumber(ARGV[11]))
-    if redis.call('ZSCORE', KEYS[4], ARGV[10]) then
+    redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now - tonumber(ARGV[11]))
+    if redis.call('ZSCORE', KEYS[3], ARGV[10]) then
         return 0
     end
 end
@@ -55,13 +55,13 @@ else
     redis.call('ZADD', KEYS[2], now + tonumber(ARGV[7]) + check_interval, tag)
 end
 redis.call(
-    'HSET', KEYS[3], 'payload', ARGV[2], 'routing_key', ARGV[3], 'priority', ARGV[4],
+    'HSET', KEYS[4], 'payload', ARGV[2], 'routing_key', ARGV[3], 'priority', ARGV[4],
     'native_delayed', delayed and 1 or 0, 'eta', ARGV[6], 'delivery_count', 0
 )
 if ttl_ms >= 0 then
-    redis.call('PEXPIRE', KEYS[3], ttl_ms)
+    redis.call('PEXPIRE', KEYS[4], ttl_ms)
 elseif ARGV[14] ~= '-1' then
-    redis.call('PEXPIRE', KEYS[3], ARGV[14])
+    redis.call('PEXPIRE', KEYS[4], ARGV[14])
 end
 if ARGV[13] ~= '-1' then
     for i = 1, 2 do
@@ -72,9 +72,9 @@ if ARGV[13] ~= '-1' then
 end
 
 if ARGV[10] ~= '' then
-    redis.call('ZADD', KEYS[4], now, ARGV[10])
+    redis.call('ZADD', KEYS[3], now, ARGV[10])
     -- A second bound, for many producers that publish once and end: about 10 MB.
-    redis.call('ZREMRANGEBYRANK', KEYS[4], 0, -100001)
-    redis.call('EXPIRE', KEYS[4], ARGV[11])
+    redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -100001)
+    redis.call('EXPIRE', KEYS[3], ARGV[11])
 end
 return 1
