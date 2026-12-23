@@ -2066,7 +2066,7 @@ class test_connection_options:
         [
             ("?heartbeat=20", {}, "20"),
             ("?heartbeat=0", {"broker_heartbeat": 30}, "0"),
-            ("?heartbeat=20", {"broker_transport_options": {"heartbeat": 5}}, "5"),
+            ("?heartbeat=20", {"broker_transport_options": {"heartbeat": 5}}, "20"),
             ("", {"broker_heartbeat": 0}, "0"),
         ],
     )
@@ -2075,6 +2075,15 @@ class test_connection_options:
         connection = app.connection_for_read(heartbeat=app.conf.broker_heartbeat)  # As the worker does.
         url, _ = AMQPTransport(connection._url, **connection._transport_options)._connect_arguments()
         assert parse_qs(urlsplit(url).query)["heartbeat"] == [expected]
+
+    def test_the_heartbeat_of_one_url_is_not_for_the_others(self):
+        app = self._app("amqp://a//?heartbeat=20;amqp://b//", broker_heartbeat=30)
+        connection = app.connection_for_write()
+        heartbeats = [
+            parse_qs(urlsplit(AMQPTransport(url, **connection._transport_options)._connect_arguments()[0]).query)
+            for url in connection.alt
+        ]
+        assert heartbeats == [{"heartbeat": ["20"]}, {"heartbeat": ["30"]}]
 
     def test_a_redis_connection_is_left_without_a_heartbeat(self):
         # Redis has no protocol-level heartbeat, and its transport hands

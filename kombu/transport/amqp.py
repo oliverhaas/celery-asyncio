@@ -1373,7 +1373,7 @@ class Transport(BaseTransport):
         kwargs: dict[str, Any] = {}
 
         if "heartbeat" in self._options:
-            query["heartbeat"] = str(self._options["heartbeat"])
+            query.setdefault("heartbeat", str(self._options["heartbeat"]))
         if "connection_timeout" in self._options:
             query.setdefault("timeout", str(self._options["connection_timeout"]))
             kwargs["timeout"] = float(query["timeout"])

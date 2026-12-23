@@ -213,7 +213,9 @@ count follows the pool as it does upstream. With `task_acks_late`, a `-c` below
 the slots can leave part of the pool idle. The default multiplier is 4.
 
 `broker_heartbeat_checkrate` has no effect. The RabbitMQ driver checks the
-heartbeat of `broker_heartbeat` by itself.
+heartbeat of `broker_heartbeat` by itself. A `?heartbeat=20` in the URL wins over
+that setting and, unlike in Celery, over the `heartbeat` in
+`broker_transport_options`.
 
 ## Worker startup
 

@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from operator import attrgetter
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from click.exceptions import Exit
 from dateutil.parser import isoparse
@@ -1572,8 +1572,7 @@ class Celery:
         options = {**completed[0][1], **(conf.broker_transport_options or {}), **(transport_options or {})}
         if heartbeat is None:
             heartbeat = conf.broker_heartbeat
-        in_url = any("heartbeat" in parse_qs(urlparse(url).query) for url in urls)
-        if heartbeat is not None and not in_url and urlparse(urls[0]).scheme in ("amqp", "amqps"):
+        if heartbeat is not None and urlparse(urls[0]).scheme in ("amqp", "amqps"):
             # AMQP only. Redis passes unknown options to its client.
             options.setdefault("heartbeat", heartbeat)
         return self.amqp.Connection(
