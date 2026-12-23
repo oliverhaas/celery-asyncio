@@ -162,6 +162,19 @@ def _is_chunks(sig):
     return isinstance(sig, Signature) and sig.task == "celery.chunks"
 
 
+def _end_chunks_as_group(sig, app):
+    """Return the copy ``sig`` with the group in place of chunks it ends in. An eager step after it gets their results."""
+    if _is_chunks(sig):
+        return chunks.from_dict(sig, app=sig._app or app).group()
+    if isinstance(sig, _chord):
+        sig.body = _end_chunks_as_group(sig.body, app)
+    elif isinstance(sig, _chain):
+        last = max((index for index, task in enumerate(sig.tasks) if not _is_empty_group(task)), default=None)
+        if last is not None:
+            sig.tasks[last] = _end_chunks_as_group(sig.tasks[last], app)
+    return sig
+
+
 def _ends_in_group(sig):
     """Return True if a step after ``sig`` has to wait for a group, and would run once per member without a chord."""
     if isinstance(sig, _chord):
@@ -1355,9 +1368,8 @@ class _chain(Signature):
         args, kwargs, app, merged_options = self._prepare_apply_async(args=args, kwargs=kwargs, **options)
 
         if app.conf.task_always_eager:
-            # Eager mode still uses sync apply (local execution)
             with allow_join_result():
-                return await sync_to_async(self.apply, thread_sensitive=False)(args, kwargs, **options)
+                return await self.aapply(args, kwargs, **options)
         return await self.arun(args, kwargs, app=app, **merged_options)
 
     def _prepare_run(
@@ -1389,7 +1401,7 @@ class _chain(Signature):
         use_link = self._use_link
         if use_link is None and app.conf.task_protocol == 1:
             use_link = True
-        args = tuple(args) + tuple(self.args) if args and not self.immutable else self.args
+        args = self._call_args(args)
 
         # Unpack nested chains/groups/chords
         tasks, results_from_prepare = self.prepare_steps(
@@ -1783,18 +1795,18 @@ class _chain(Signature):
         return tasks, results
 
     def apply(self, args=None, kwargs=None, **options):
-        args = args or ()
-        kwargs = kwargs or {}
-        last, (fargs, fkwargs) = None, (args, kwargs)
+        last, (fargs, fkwargs) = None, (self._call_args(args), kwargs or {})
         tasks = list(self.tasks)
-        task_options, link, last_index = self._eager_link_options(tasks, options)
+        task_options, link, task_id, last_index = self._eager_options(tasks, options)
         for index, task in enumerate(tasks):
             # An empty group is a no-op, unless nothing else in the chain runs.
             if _is_empty_group(task) and (index < len(tasks) - 1 or last is not None):
                 continue
             clone = task.clone()
-            if link and index == last_index:
-                _extend_eager_link(clone, link)
+            if index == last_index:
+                _end_eager_chain(clone, link, task_id)
+            else:
+                clone = _end_chunks_as_group(clone, self.app)
             res = clone.apply((last.get(),) if last else fargs, fkwargs, **task_options)
             res.parent, last, (fargs, fkwargs) = last, res, (None, None)
             # Ignore and Reject both mean "this task produced no result". A
@@ -1806,36 +1818,40 @@ class _chain(Signature):
                 break
         return last
 
-    def _eager_link_options(self, tasks, options):
-        """Split the chain's link off the options that apply() gives every task.
+    def _call_args(self, args):
+        """Return the arguments that a call with ``args`` gives to the first step."""
+        return tuple(args) + tuple(self.args) if args and not self.immutable else self.args
 
-        As in run(), the link fires once, on the last task that runs: the last
+    def _eager_options(self, tasks, options):
+        """Split the chain's link and task id off the options that apply() gives every task.
+
+        As in run(), both belong to the last task that runs: the last
         non-empty one. link_error stays on every task, as on a worker.
         """
         task_options = {**self.options, **{k: v for k, v in options.items() if v is not None}}
-        link = task_options.pop("link", None)
+        link, task_id = task_options.pop("link", None), task_options.pop("task_id", None)
         last_index = max(
             (index for index, task in enumerate(tasks) if not _is_empty_group(task)),
             default=len(tasks) - 1,
         )
-        return task_options, link, last_index
+        return task_options, link, task_id, last_index
 
     async def aapply(self, args=None, kwargs=None, **options):
         """Async version of :meth:`apply`.
 
         Arguments and return value are the same as :meth:`apply`.
         """
-        args = args or ()
-        kwargs = kwargs or {}
-        last, (fargs, fkwargs) = None, (args, kwargs)
+        last, (fargs, fkwargs) = None, (self._call_args(args), kwargs or {})
         tasks = list(self.tasks)
-        task_options, link, last_index = self._eager_link_options(tasks, options)
+        task_options, link, task_id, last_index = self._eager_options(tasks, options)
         for index, task in enumerate(tasks):
             if _is_empty_group(task) and (index < len(tasks) - 1 or last is not None):
                 continue
             clone = task.clone()
-            if link and index == last_index:
-                _extend_eager_link(clone, link)
+            if index == last_index:
+                _end_eager_chain(clone, link, task_id)
+            else:
+                clone = _end_chunks_as_group(clone, self.app)
             res = await clone.aapply((await last.aget(),) if last else fargs, fkwargs, **task_options)
             res.parent, last, (fargs, fkwargs) = last, res, (None, None)
             # See the note in apply(): an ignored or rejected step ends the
@@ -2292,7 +2308,9 @@ class group(Signature):
         if not self.tasks:
             return args, kwargs, app, options, None, None
         options, group_id, root_id = self._freeze_gid(options)
-        tasks = self._prepared(self.tasks, [], group_id, root_id, app)
+        # Nobody reads the results of a freeze here, and that of a chain ending
+        # in a group connects to the result backend (upstream 0c87f9647).
+        tasks = self._prepared(self.tasks, [], group_id, root_id, app, freeze=False)
         return args, kwargs, app, options, group_id, tasks
 
     def apply(self, args=None, kwargs=None, **options):
@@ -2422,6 +2440,8 @@ class group(Signature):
         from_dict=Signature.from_dict,
         isinstance=isinstance,
         tuple=tuple,
+        *,
+        freeze=True,
     ):
         """Recursively unroll the group into a generator of its tasks.
 
@@ -2444,6 +2464,8 @@ class group(Signature):
             isinstance (fun): Function to check if an object is an instance
                 of a class.
             tuple (class): A tuple-like class.
+            freeze (bool): Freeze each task to get its result. When false,
+                the generator yields ``None`` in place of the result.
 
         Returns:
             generator: A generator for the unrolled group tasks.
@@ -2465,6 +2487,7 @@ class group(Signature):
                     group_id,
                     root_id,
                     app,
+                    freeze=freeze,
                 )
                 yield from unroll
             elif _is_empty_chain(task):
@@ -2472,7 +2495,8 @@ class group(Signature):
             else:
                 if partial_args and not task.immutable:
                     task.args = tuple(partial_args) + tuple(task.args)
-                yield task, task.freeze(group_id=group_id, root_id=root_id, group_index=index), group_id
+                result = task.freeze(group_id=group_id, root_id=root_id, group_index=index) if freeze else None
+                yield task, result, group_id
 
     def _apply_tasks(
         self,
@@ -3468,14 +3492,16 @@ def signature(varies, *args, **kwargs):
 subtask = signature  # XXX compat
 
 
-def _extend_eager_link(sig, link):
-    """Add a chain's link to ``sig``, a clone of the chain's last task, for apply()."""
+def _end_eager_chain(sig, link, task_id):
+    """Give ``sig``, a clone of the chain's last task, the link and the id of the chain, for apply()."""
     if isinstance(sig, _chord):
         # chord.apply() only applies the body and never reads the chord's own
-        # link. chord.link() would append to the first task of a group body.
-        sig.body.extend_list_option("link", link)
-    else:
+        # options. chord.link() would append to the first task of a group body.
+        sig = sig.body
+    if link:
         sig.extend_list_option("link", link)
+    if task_id:
+        sig.options.setdefault("task_id", task_id)
 
 
 def _link_error_to_body_tasks(sig, errback, runs_as_group=True):

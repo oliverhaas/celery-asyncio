@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import operator
@@ -647,6 +648,33 @@ class test_chunks(CanvasCase):
         for sent in send.call_args_list:
             assert sent.kwargs.items() >= expected.items()
 
+    @pytest.mark.parametrize("make_canvas", [lambda x, y: x | y, chain], ids=["or", "chain"])
+    @pytest.mark.parametrize("serialized", [False, True])
+    def test_a_task_after_chunks_gets_their_results(self, make_canvas, serialized):
+        canvas = make_canvas(self.add.chunks([(i, i) for i in range(3)], 2), self.xsum.s())
+        if serialized:
+            canvas = signature(json.loads(json.dumps(canvas)), app=self.app)
+
+        (sent,), _ = canvas.prepare_steps((), {}, canvas.tasks, app=self.app)
+
+        assert isinstance(sent, chord)
+        assert [task.task for task in sent.tasks.tasks] == ["celery.starmap", "celery.starmap"]
+        assert sent.body.task == self.xsum.name
+
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("end", ["step", "chain", "chord"])
+    async def test_an_eager_task_after_chunks_gets_their_results(self, end, use_async):
+        step = self.add.chunks([(i, i) for i in range(3)], 2)
+        if end == "chain":
+            step = _chain([self.add.s(1, 1), step, group()], app=self.app)
+        elif end == "chord":
+            step = _chord([self.add.s(1, 1)], step, app=self.app)
+        canvas = _chain([step, self.xsum.s()], app=self.app)
+
+        result = await canvas.aapply() if use_async else canvas.apply()
+
+        assert result.get() == 6
+
 
 class test_chain(CanvasCase):
     def test_clone_gives_the_arguments_to_the_first_task(self):
@@ -655,15 +683,45 @@ class test_chain(CanvasCase):
         assert [task.args for task in x.clone((1,)).tasks] == [(1, 2), (4,)]
         assert [task.args for task in x.tasks] == [(2,), (4,)]
 
-    @pytest.mark.parametrize("immutable", [False, True])
-    def test_from_dict_keeps_the_arguments_and_immutable(self, immutable):
-        x = _chain([self.add.s(2), self.add.s(4)], app=self.app)
-        x.args, x.immutable = (1,), immutable
+    @pytest.mark.parametrize(("immutable", "args"), [(False, (2,)), (True, (1, 2))])
+    async def test_from_dict_keeps_the_arguments_and_immutable(self, immutable, args):
+        x = _chain([self.add.s(), self.add.s(4)], app=self.app)
+        x.args, x.immutable = args, immutable
         rebuilt = signature(json.loads(json.dumps(x)), app=self.app)
 
         assert rebuilt.immutable is immutable
-        assert [tuple(task.args) for task in rebuilt.tasks] == [(1, 2), (4,)]
-        assert rebuilt.apply().get() == 7
+        for canvas in (x, rebuilt):
+            assert canvas.apply((1,)).get() == 7
+            assert (await canvas.aapply((1,))).get() == 7
+
+    async def test_eager_aapply_async_runs_on_the_running_loop(self):
+        self.app.conf.task_always_eager = True
+
+        @self.app.task(shared=False)
+        async def running_loop(*args):
+            return id(asyncio.get_running_loop())
+
+        result = await chain(running_loop.s(), running_loop.s()).aapply_async()
+
+        assert await result.aget() == id(asyncio.get_running_loop())
+
+    @pytest.mark.parametrize("ends_in_a_chord", [False, True])
+    @pytest.mark.parametrize("frozen", [False, True])
+    def test_eager_apply_gives_the_id_of_the_chain_to_its_last_task_only(self, frozen, ends_in_a_chord):
+        ran = []
+
+        @self.app.task(shared=False, bind=True)
+        def record(self, *args):
+            ran.append(self.request.id)
+
+        last = chord([record.s()], record.s()) if ends_in_a_chord else record.s()
+        steps = chain(record.s(), record.s(), last)
+        chain_id = steps.freeze().id if frozen else "chain-id"
+
+        result = steps.apply(task_id=chain_id)
+
+        assert result.id == ran[-1] == chain_id
+        assert len(set(ran)) == len(ran) == 3 + ends_in_a_chord
 
     @pytest.mark.parametrize(
         ("steps", "sent_first"),
@@ -1944,6 +2002,17 @@ class test_group(CanvasCase):
         x = group([self.add.s(4, 4), self.add.s(8, 8)])
         res = x.apply()
         assert res.get(), [8 == 16]
+
+    def test_eager_apply_of_a_chain_that_ends_in_a_group_skips_the_result_backend(self):
+        self.app.conf.task_always_eager = True
+        x = group(self.add.si(1, 1), chain(self.add.si(2, 2), group(self.add.si(3, 3), self.add.si(4, 4))))
+
+        with patch.object(self.app, "_backend_cache", Mock(name="backend")) as backend:
+            result = x.delay()
+
+        assert {name for name, _, _ in backend.mock_calls} == {"mark_as_done", "remove_pending_result"}
+        assert all(call.kwargs.get("store_result", call.args[-1]) is False for call in backend.mark_as_done.mock_calls)
+        assert result.get() == [2, [6, 8]]
 
     def test_apply_async(self):
         x = group([self.add.s(4, 4), self.add.s(8, 8)])
