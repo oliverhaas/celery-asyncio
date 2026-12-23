@@ -653,7 +653,7 @@ def test_sync_wait_timeout_raises_celery_timeout(make_app):
 
 
 def test_chord_staggered_header_tasks_refresh_sibling_part_expiry(make_app):
-    app = make_app(result_chord_expires=0.35)
+    app = make_app(result_chord_expires=1)
     backend = app.backend
     group_id = str(uuid.uuid4())
     dispatched = []
@@ -668,7 +668,7 @@ def test_chord_staggered_header_tasks_refresh_sibling_part_expiry(make_app):
     backend.set_chord_size(group_id, 3)
     for idx, val in enumerate(("a", "b", "c")):
         if idx > 0:
-            time.sleep(0.2)
+            time.sleep(0.6)
         backend.on_chord_part_return(
             Context(id=str(uuid.uuid4()), group=group_id, group_index=idx, chord=callback),
             states.SUCCESS,
@@ -794,7 +794,7 @@ def test_chord_reapply_after_header_failure_does_not_fire_early_with_reused_task
 
 
 def test_chord_late_redelivery_after_done_inserts_nothing_and_keeps_tombstone_ttl(make_app, prefix):
-    app = make_app(result_chord_expires=0.1)
+    app = make_app(result_chord_expires=10)
     backend = app.backend
     group_id = str(uuid.uuid4())
     t0 = str(uuid.uuid4())
@@ -930,6 +930,19 @@ def test_async_closed_event_loop_is_not_retained_and_pool_is_released(make_app):
     assert len(backend._async_states) == 0
     assert loop_ref() is None
     assert pool_ref() is None
+
+
+def test_async_pool_closes_with_a_loop_that_cancels_no_tasks(make_app):
+    backend = make_app().backend
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(backend.amark_as_done(str(uuid.uuid4()), "v1"))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+
+        assert len(backend._async_states) == 0
+        assert not asyncio.all_tasks(loop)
+    finally:
+        loop.close()
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")

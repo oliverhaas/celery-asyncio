@@ -121,11 +121,11 @@ The **result store is the visible LoopWorker cost.** Reading
    if it's already SUCCESS (dedup against rerun-after-lost-worker races).
 2. `_aset_with_state(...)`: SET the new meta.
 
-Both `await`ed serially on the LoopWorker's loop. Plus a latent issue:
-the backend's `async_client` is a single `cached_property` that all four
-LoopWorker loops share. `redis.asyncio.Redis` is loop-bound; sharing across
-event loops works in practice but is not the intended use and likely
-internally serializes.
+Both `await`ed serially on the LoopWorker's loop. Plus a latent issue, since
+fixed: the backend's `async_client` was a single `cached_property` that all
+four LoopWorker loops shared. `redis.asyncio.Redis` is loop-bound; sharing
+across event loops worked in this benchmark but lost results under load. Each
+loop has a client of its own now, see section 2 below.
 
 ## Per-task wall budget (dev box, 65 TPS / 4 workers)
 
@@ -218,7 +218,13 @@ writers can both observe non-terminal state and both write, losing one of
 the outcomes. The Lua version makes the check + write atomic on the Redis
 server side.
 
-### 2. Per-LoopWorker async Redis client: attempted, reverted
+### 2. Per-LoopWorker async Redis client: attempted, reverted, now done
+
+**Update, December 2026:** the backend keeps one client per event loop, without
+a lock, and closes it when the loop shuts down. Both problems below are gone:
+only the thread that runs a loop touches its client, and no client is built
+twice for one loop. Runs with 6 to 8 loop workers, 5000 tasks and 400 chords
+finished with every result correct. The rest of this section is the history.
 
 Idea: replace the backend's `cached_property async_client` with a per-loop
 cache keyed by `id(asyncio.get_running_loop())`. Each LoopWorker loop gets

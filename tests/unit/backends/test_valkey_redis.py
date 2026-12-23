@@ -979,11 +979,12 @@ class test_RedisBackend(basetest_RedisBackend):
     async def test_atask_result_exists(self, stored, exists):
         # Redis has a native async client, so this must not fall back to the
         # base backend's sync_to_async wrapper around the sync half.
-        self.b.async_client = AsyncMock(name="async_client")
-        self.b.async_client.get.return_value = stored
+        async_client = AsyncMock(name="async_client")
+        async_client.get.return_value = stored
+        self.b._create_async_client = Mock(return_value=async_client)
 
         assert await self.b.atask_result_exists("task-id") is exists
-        self.b.async_client.get.assert_awaited_once_with(self.b.get_key_for_task("task-id"))
+        async_client.get.assert_awaited_once_with(self.b.get_key_for_task("task-id"))
 
     def test_apply_chord(self, unlock="celery.chord_unlock"):
         self.app.tasks[unlock] = Mock()
@@ -1407,8 +1408,13 @@ class _AsyncPipeline:
 class _AsyncRedis:
     """Async Redis mock that shares its keyspace with a paired sync mock."""
 
+    closed = False
+
     def __init__(self, sync_client):
         self.sync_client = sync_client
+
+    async def aclose(self, close_connection_pool=None):
+        self.closed = True
 
     @property
     def keyspace(self):
@@ -1476,12 +1482,12 @@ class test_RedisBackend_async_client:
         b = self.get_backend("redis://localhost:6379/1")
         assert "connection_class" not in b._async_connparams()
 
-    def test_ssl_url_uses_the_async_ssl_connection(self):
+    async def test_ssl_url_uses_the_async_ssl_connection(self):
         b = self.get_backend("rediss://localhost:6379/1?ssl_cert_reqs=CERT_NONE")
         assert b.connparams["connection_class"] is b.connection_class_ssl
         assert b.async_client.connection_pool.connection_class is b._aiolib.SSLConnection
 
-    def test_unix_socket_url_uses_the_async_socket_connection(self):
+    async def test_unix_socket_url_uses_the_async_socket_connection(self):
         b = self.get_backend("socket:///tmp/does-not-need-to-exist.sock")
         assert b.connparams["connection_class"] is b.redis.UnixDomainSocketConnection
         assert b.async_client.connection_pool.connection_class is b._aiolib.UnixDomainSocketConnection
@@ -1496,7 +1502,7 @@ class test_RedisBackend_async_client:
         with pytest.raises(ImproperlyConfigured, match="NotInTheAsyncLibrary"):
             b._async_connparams()
 
-    def test_sentinel_async_client_talks_to_the_master(self):
+    async def test_sentinel_async_client_talks_to_the_master(self):
         pytest.importorskip("redis")
         from celery.backends.valkey_redis import SentinelBackend
 
@@ -1508,6 +1514,62 @@ class test_RedisBackend_async_client:
 
         assert isinstance(pool, b._aiolib.SentinelConnectionPool)
         assert pool.service_name == "mymaster"
+
+    def test_a_loop_that_shuts_down_closes_the_clients_of_the_sentinels_too(self):
+        pytest.importorskip("redis")
+        from celery.backends.valkey_redis import SentinelBackend
+
+        self.app.conf.result_backend_transport_options = {"master_name": "mymaster"}
+        b = SentinelBackend(app=self.app, url="sentinel://localhost:26379/1;sentinel://localhost:26380/1")
+
+        with patch.object(b._aiolib.Redis, "aclose", autospec=True) as aclose:
+            client = asyncio.run(_async_client_of(b))
+
+        sentinels = client.connection_pool.sentinel_manager.sentinels
+        assert len(sentinels) == 2
+        assert {id(c.args[0]) for c in aclose.await_args_list} == {id(c) for c in (client, *sentinels)}
+
+
+async def _async_client_of(backend):
+    return backend.async_client
+
+
+class test_RedisBackend_async_client_lifetime(basetest_RedisBackend):
+    """A client belongs to one event loop: its connections neither work on another nor outlive it."""
+
+    def setup_method(self):
+        self.b = self.get_backend()(app=self.app)
+        self.b._create_async_client = lambda **params: _AsyncRedis(self.b.client)
+
+    def test_each_loop_has_a_client_of_its_own_until_it_shuts_down(self):
+        with asyncio.Runner() as one, asyncio.Runner() as other:
+            first = one.run(_async_client_of(self.b))
+            second = other.run(_async_client_of(self.b))
+
+            assert second is not first
+            assert one.run(_async_client_of(self.b)) is first
+            assert not first.closed
+
+        assert first.closed
+        assert second.closed
+        assert not self.b._async_clients
+
+    def test_the_client_of_a_loop_closed_by_hand_is_dropped(self):
+        for _ in range(3):
+            loop = asyncio.new_event_loop()
+            loop.run_until_complete(_async_client_of(self.b))
+            loop.close()
+
+        assert list(self.b._async_clients) == [loop]
+
+    def test_a_loop_shuts_down_though_the_server_does_not_let_go(self):
+        with (
+            patch("celery.backends.valkey_redis.ASYNC_CLOSE_TIMEOUT", 0.01),
+            patch.object(_AsyncRedis, "aclose", lambda *args, **kwargs: asyncio.Event().wait()),
+        ):
+            asyncio.run(_async_client_of(self.b))
+
+        assert not self.b._async_clients
 
 
 class test_RedisBackend_store_result(basetest_RedisBackend):
@@ -1663,7 +1725,7 @@ class test_RedisBackend_astore_result:
 
     def _stub_script(self, return_value):
         script = AsyncMock(return_value=[return_value])
-        self.b.__dict__["_astore_result_script"] = script
+        self.Backend._astore_result_script = script
         return script
 
     async def test_success_is_the_only_state_the_lua_guards(self):
@@ -1780,7 +1842,7 @@ class test_RedisBackend_astore_batched:
 
     def _spy_script(self, **kwargs):
         script = AsyncMock(wraps=self.b._astore_result_script, **kwargs)
-        self.b.__dict__["_astore_result_script"] = script
+        type(self.b)._astore_result_script = script
         return script
 
     async def _result(self, task_id):

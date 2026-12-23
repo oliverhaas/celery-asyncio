@@ -7,6 +7,7 @@ import pytest
 
 from celery import states, uuid
 from celery.backends.valkey_redis import RedisBackend
+from celery.result import AsyncResult
 from celery.worker.control import UNSTARTED_STATES
 from kombu.transport._valkey_redis_compat import get_all_channel_errors
 
@@ -47,6 +48,13 @@ class test_store_result_script:
         assert replies == [[None], [None], [b"SUCCESS"]]
         assert "Dropped duplicate result write" in caplog.text
         assert backend.get_result(task_id) == 1
+
+    def test_every_asyncio_run_in_a_thread_stores_and_reads(self, backend, task_ids):
+        async def store_and_read(task_id):
+            await backend.astore_result(task_id, 1, states.SUCCESS)
+            return await AsyncResult(task_id, backend=backend).aget(timeout=5)
+
+        assert [asyncio.run(store_and_read(task_id)) for task_id in task_ids] == [1, 1, 1]
 
     async def test_a_key_of_another_type_fails_only_its_own_write(self, backend, task_ids):
         wrong, right, _ = task_ids

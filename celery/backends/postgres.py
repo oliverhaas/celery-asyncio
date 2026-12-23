@@ -8,7 +8,7 @@ import os
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, LiteralString
@@ -23,6 +23,7 @@ from celery.canvas import maybe_signature
 from celery.exceptions import ChordError, ImproperlyConfigured
 from celery.exceptions import TimeoutError as CeleryTimeoutError
 from celery.result import GroupResult, ResultSet, result_from_tuple
+from celery.utils.eventloop import close_with_loop
 from celery.utils.functional import _regen
 from celery.utils.log import get_logger
 
@@ -1597,7 +1598,7 @@ class _LoopState:
         self._lock = asyncio.Lock()
         self._waiters: dict[str, set[_Waiter]] = {}
         self._listener_task: asyncio.Task[None] | None = None
-        self._cleanup_task: asyncio.Task[None] | None = None
+        self._guard: AsyncGenerator[None] | None = None
         self.listening = False
         self.closing = False
 
@@ -1633,18 +1634,12 @@ class _LoopState:
                 await pool.close()
                 raise PoolClosed("The PostgreSQL result backend has been closed.")
             self._pool = pool
-            if self._cleanup_task is None or self._cleanup_task.done():
-                self._cleanup_task = asyncio.get_running_loop().create_task(self._watch_shutdown())
+            self._guard = close_with_loop(asyncio.get_running_loop(), self._close_at_shutdown)
             return pool
 
-    async def _watch_shutdown(self) -> None:
-        try:
-            await asyncio.get_running_loop().create_future()
-        except asyncio.CancelledError:
-            if not self.closing:
-                self._backend._drop_async_state(asyncio.get_running_loop(), self)
-                await self.close()
-            raise
+    async def _close_at_shutdown(self) -> None:
+        self._backend._drop_async_state(asyncio.get_running_loop(), self)
+        await self.close()
 
     def add_waiter(self, task_id: str, waiter: _Waiter) -> None:
         self._waiters.setdefault(task_id, set()).add(waiter)
@@ -1720,12 +1715,6 @@ class _LoopState:
     async def close(self) -> None:
         self.closing = True
         self._wake_all(catchup=False)
-        current = asyncio.current_task()
-        cleanup_task = self._cleanup_task
-        self._cleanup_task = None
-        if cleanup_task is not None and cleanup_task is not current:
-            cleanup_task.cancel()
-            await asyncio.gather(cleanup_task, return_exceptions=True)
         listener_task = self._listener_task
         self._listener_task = None
         if listener_task is not None:
@@ -1737,6 +1726,8 @@ class _LoopState:
             self._pool = None
         if pool is not None:
             await pool.close()
+        # Last, so that a close that is cancelled is made up for when the loop shuts down.
+        self._guard = None
 
 
 class _Statements:

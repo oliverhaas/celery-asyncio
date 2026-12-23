@@ -10,6 +10,7 @@ the preferred library (with automatic fallback if only one is installed):
 
 import asyncio
 import warnings
+import weakref
 from collections.abc import Iterable
 from functools import partial
 from importlib import import_module
@@ -70,6 +71,7 @@ from celery.backends.base import _create_chord_error_with_cause
 from celery.canvas import maybe_signature
 from celery.exceptions import BackendStoreError, ChordError, ImproperlyConfigured, TimeoutError
 from celery.result import GroupResult, result_from_tuple
+from celery.utils.eventloop import close_with_loop, drop_closed_loops
 from celery.utils.functional import _regen, dictfilter
 from celery.utils.log import get_logger
 from celery.utils.time import humanize_seconds
@@ -136,6 +138,10 @@ logger = get_logger(__name__)
 #: on its own, as every result did before they were batched.
 MAX_STORE_BATCH = 100
 MAX_STORE_BATCH_SIZE = 1 << 20
+
+#: Seconds an event loop that shuts down waits for its connections to close.
+#: The loop workers of a worker stop one after another, so the waits add up.
+ASYNC_CLOSE_TIMEOUT = 1.0
 
 #: Shortest lease, in seconds, on the dispatch of a chord's body. The lease is
 #: twice result_chord_join_timeout, so the join fits in it.
@@ -302,6 +308,9 @@ return 1
         # sending the batches that are on their way.
         self._store_batches = {}
         self._store_flushes = set()
+        # One async client per event loop, with the guard that closes it when
+        # the loop shuts down.
+        self._async_clients = {}
 
         # Resolve client library from URL scheme (unless subclass pre-set it)
         _resolve_url = url or ""
@@ -1014,11 +1023,14 @@ return 1
                         keys = [ckey]
                     await self._arelease_chord_claim(gid, keys, claim)
 
-    @cached_property
+    # The async scripts are not cached: they belong to the client of one event
+    # loop, and registering one only hashes it.
+
+    @property
     def _achord_claim_extend_script(self):
         return self.async_client.register_script(self._CHORD_CLAIM_EXTEND_LUA)
 
-    @cached_property
+    @property
     def _achord_release_script(self):
         return self.async_client.register_script(self._CHORD_RELEASE_LUA)
 
@@ -1098,10 +1110,37 @@ return 1
         params["connection_class"] = async_class
         return params
 
-    @cached_property
+    @property
     def async_client(self):
-        """Return an async Redis client for native asyncio operations."""
-        return self._create_async_client(**self._async_connparams())
+        """The async Redis client of the running event loop; its connections work on no other."""
+        loop = asyncio.get_running_loop()
+        # No lock: only the thread that runs a loop adds or closes its client.
+        cached = self._async_clients.get(loop)
+        if cached is not None:
+            return cached[0]
+        drop_closed_loops(self._async_clients)
+        client = self._create_async_client(**self._async_connparams())
+        aclose_client = self._aclose_client
+        # Weak, so that a dropped backend is freed at once and its client closed
+        # before the finalizers of the connections run.
+        backend_ref = weakref.ref(self)
+
+        async def close():
+            if (backend := backend_ref()) is not None:
+                backend._async_clients.pop(loop, None)
+            await aclose_client(client)
+
+        self._async_clients[loop] = client, close_with_loop(loop, close)
+        return client
+
+    @classmethod
+    async def _aclose_client(cls, client):
+        """Close an async client, not waiting long for a server that is gone."""
+        try:
+            async with asyncio.timeout(ASYNC_CLOSE_TIMEOUT):
+                await client.aclose(close_connection_pool=True)
+        except Exception:
+            logger.debug("Async result client not closed cleanly", exc_info=True)
 
     async def aget(self, key):
         """Async version of get."""
@@ -1127,7 +1166,7 @@ return 1
         else:
             await self.async_client.set(key, value)
 
-    @cached_property
+    @property
     def _astore_result_script(self):
         """Registered Lua script for atomic _astore_result (JSON path)."""
         return self.async_client.register_script(self._STORE_RESULTS_LUA)
@@ -1567,6 +1606,12 @@ class SentinelBackend(RedisBackend):
 
     def _get_async_pool(self, **params):
         return self._master_for(self._get_async_sentinel_instance(**params), self._get_async_client_class(), params)
+
+    @classmethod
+    async def _aclose_client(cls, client):
+        # The pool asks the sentinels for the master through clients of its own.
+        aclose = super()._aclose_client
+        await asyncio.gather(*map(aclose, [client, *client.connection_pool.sentinel_manager.sentinels]))
 
     def _master_for(self, sentinel_instance, redis_class, params):
         # The sentinel's own credentials do not carry over to the master, so
