@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -12,7 +13,10 @@ from kombu.transport import memory
 
 from celery import platforms, signals
 from celery.apps.worker import (
+    REVOKED_HANDOVER,
     Worker,
+    _hand_over_revoked,
+    _take_over_revoked,
     during_soft_shutdown,
     install_worker_int_handler,
     install_worker_term_hard_handler,
@@ -21,6 +25,7 @@ from celery.apps.worker import (
 )
 from celery.exceptions import WorkerTerminate
 from celery.platforms import EX_FAILURE, EX_OK, current_process
+from celery.utils.collections import LimitedSet
 from celery.worker import components, state
 from celery.worker.components import stop_pool
 
@@ -354,3 +359,52 @@ class test_restart:
         done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False)
 
         assert done.stdout.split()[-2:] == ["saved", "exec"], done.stdout + done.stderr
+
+    @pytest.mark.parametrize(
+        ("before", "revoked"),
+        [
+            ("pass", [[f"id-{n}" for n in range(20_000)], {"customer": [7]}]),
+            ("del os.memfd_create", [[f"id-{n}" for n in range(20_000)], {"customer": [7]}]),
+            ("state.revoked_stamps['not to pickle'] = [lambda: None]", [[], {}]),
+        ],
+        ids=["memfd", "temporary-file", "failure"],
+    )
+    def test_the_new_process_knows_what_was_revoked(self, tmp_path, before, revoked):
+        script = tmp_path / "restart.py"
+        script.write_text(
+            textwrap.dedent(
+                f"""
+                import json
+                import os
+
+                from celery import Celery
+                from celery.apps.worker import Worker, _reload_current_worker
+                from celery.worker import state
+
+                if os.environ.get("RESTARTED"):
+                    Worker(app=Celery(broker="memory://"), hostname="worker@example.com", quiet=True)
+                    print(json.dumps([list(state.revoked), state.revoked_stamps]))
+                else:
+                    os.environ["RESTARTED"] = "1"
+                    state.revoked.update(f"id-{{n}}" for n in range(20_000))
+                    state.revoked_stamps["customer"] = [7]
+                    {before}
+                    _reload_current_worker()
+                """
+            )
+        )
+
+        done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False)
+
+        assert done.stdout, done.stderr
+        assert json.loads(done.stdout) == revoked
+
+    def test_a_child_process_does_not_take_over_what_was_revoked(self, monkeypatch):
+        monkeypatch.setattr(state, "revoked", LimitedSet(data=["id"]))
+        with _hand_over_revoked():
+            state.revoked.clear()
+            monkeypatch.setattr(os, "getpid", lambda pid=os.getpid(): pid + 1)
+            _take_over_revoked()
+
+        assert not state.revoked
+        assert REVOKED_HANDOVER not in os.environ

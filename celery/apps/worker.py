@@ -14,9 +14,11 @@ import logging
 import os
 import platform as _platform
 import sys
+import tempfile
 from datetime import datetime
 from functools import partial
 
+from kombu.serialization import pickle
 from kombu.utils.encoding import safe_str
 from kombu.utils.eventloop import current_loop
 
@@ -41,6 +43,9 @@ from celery.worker.components import stop_pool
 __all__ = ("Worker",)
 
 logger = get_logger(__name__)
+
+#: Set by a worker that restarts itself: its pid, and the file descriptor of what is revoked.
+REVOKED_HANDOVER = "_CELERY_REVOKED_HANDOVER"
 
 ARTLINES = [
     " --------------",
@@ -118,6 +123,7 @@ class Worker(WorkController):
         # apply task execution optimizations
         # -- This will finalize the app!
         trace.setup_worker_optimizations(self.app, self.hostname)
+        _take_over_revoked()
 
     async def on_start(self):
         app = self.app
@@ -484,18 +490,55 @@ install_worker_int_handler = partial(
 )
 
 
+def _hand_over_revoked():
+    """Return an unnamed file with what is revoked, for the process this one is about to become."""
+    from celery.worker import state
+
+    with state._lock:
+        revoked = list(state.revoked), dict(state.revoked_stamps)
+    # Up to 50,000 ids are too many for the environment. Unnamed, the file is
+    # private to this process and gone if the restart fails.
+    if hasattr(os, "memfd_create"):
+        file = os.fdopen(os.memfd_create("celery-revoked"), "w+b")
+    else:
+        file = tempfile.TemporaryFile()
+    pickle.dump(revoked, file)
+    file.seek(0)
+    os.set_inheritable(file.fileno(), True)
+    # The pid stays over an exec. A child process with this variable has another one.
+    os.environ[REVOKED_HANDOVER] = f"{os.getpid()}:{file.fileno()}"
+    return file
+
+
+def _take_over_revoked():
+    """Revoke again what was revoked in this worker before it restarted itself."""
+    from celery.worker import state
+
+    pid, _, fd = os.environ.pop(REVOKED_HANDOVER, "").partition(":")
+    if pid != str(os.getpid()):
+        return
+    try:
+        with open(int(fd), "rb") as file:
+            task_ids, stamps = pickle.load(file)
+    except Exception:
+        logger.exception("Cannot read what was revoked before the restart")
+        return
+    state.merge_revoked(task_ids)
+    with state._lock:
+        state.revoked_stamps.update(stamps)
+
+
 def _reload_current_worker():
+    keep = [sys.__stdin__, sys.__stdout__, sys.__stderr__]
+    try:
+        keep.append(_hand_over_revoked())
+    except Exception:
+        logger.exception("The restarted worker will not know what was revoked")
     # atexit runs the newest handler first, so the ones registered before this
     # one, such as the statedb save, would never run past the exec.
     atexit.unregister(_reload_current_worker)
     atexit._run_exitfuncs()
-    platforms.close_open_fds(
-        [
-            sys.__stdin__,
-            sys.__stdout__,
-            sys.__stderr__,
-        ]
-    )
+    platforms.close_open_fds(keep)
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 

@@ -112,6 +112,24 @@ class test_EventDispatcher:
             assert producer.has_event(ev)
         assert not eventer._outbound_buffer
 
+    async def test_flush_sends_only_the_newest_worker_offline(self):
+        producer = MockProducer()
+        producer.connection = self.app.connection_for_write()
+        connection = Mock(driver_type="amqp")
+        eventer = self.app.events.Dispatcher(connection, enabled=False, buffer_while_offline=True)
+        eventer.producer = producer
+        eventer.enabled = True
+        eventer.producer.raise_on_publish = True
+        for type_, number in [("worker-offline", 1), ("worker-online", 2), ("worker-offline", 3), ("task-sent", 4)]:
+            eventer.send(type_, number=number)
+        await settle()
+
+        eventer.producer.raise_on_publish = False
+        eventer.flush()
+        await settle()
+
+        assert [event["number"] for event in producer.sent] == [2, 3, 4]
+
     async def test_send_buffers_what_the_publish_task_failed_to_deliver(self, caplog):
         producer = MockProducer()
         producer.raise_on_publish = True

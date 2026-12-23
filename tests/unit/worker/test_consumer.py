@@ -58,7 +58,7 @@ class ConsumerTestCase:
             init_callback=Mock(),
             pool=Mock(),
             app=self.app,
-            timer=Mock(),
+            timer=Mock(queue=[]),
             controller=Mock(),
             hub=None if no_hub else Mock(),
             **kwargs,
@@ -487,11 +487,103 @@ class test_Consumer(ConsumerTestCase):
             with pytest.raises(ChannelError):
                 await c.start()
 
-    def test_on_close_clears_timer_and_reqs(self):
+    @pytest.mark.parametrize(("lifetime", "pauses"), [(0, 1), (60, 0)])
+    async def test_only_a_connection_that_is_lost_at_once_is_replaced_after_a_pause(self, lifetime, pauses):
+        c = self.get_consumer()
+        c.app.conf["broker_connection_retry_on_startup"] = True
+        c.blueprint.state = bootsteps.RUN
+        c.connection_for_read = AsyncMock(name="connection_for_read")
+        c.connection_for_read.return_value.close = AsyncMock(name="close")
+
+        async def start(parent):
+            c.connection = await c.connect()
+            c._connected_at -= lifetime
+            raise ConnectionError("not writable")
+
+        c.blueprint.start = start
+        c.blueprint.restart.side_effect = self._closer(c)
+
+        with patch("celery.worker.consumer.consumer.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await c.start()
+
+        assert sleep.await_count == pauses
+
+    @pytest.mark.parametrize("lost_in", ["step", "loop"])
+    async def test_a_lost_connection_cancels_its_own_timers_and_no_others(self, lost_in):
+        c = self.get_consumer()
+        c.app.conf["broker_connection_retry_on_startup"] = True
+        c.steps = []
+        c.loop_args = tuple
+        c.timer = Timer()
+        kept = [c.timer.call_repeatedly(30, Mock(name="worker step"))]
+        cancelled = []
+
+        async def start(parent):
+            cancelled.append(c.timer.call_repeatedly(30, Mock(name="consumer step")))
+            if lost_in == "loop":
+                await Evloop(c).start(c)
+            raise ConnectionError
+
+        async def loop():
+            kept.append(c.timer.call_after(30, Mock(name="worker step")))
+            cancelled.append(c.timer.call_after(30, c.apply_eta_task, (Mock(spec=Request, id="eta"),)))
+            raise ConnectionError
+
+        c.loop = loop
+        c.blueprint.state = bootsteps.RUN
+        c.blueprint.start = start
+        c.blueprint.restart.side_effect = self._closer(c)
+
+        await c.start()
+
+        assert sorted(c.timer.queue) == kept
+        assert [entry.cancelled for entry in kept + cancelled] == [False] * len(kept) + [True] * len(cancelled)
+
+    async def test_a_lost_connection_ends_the_timers_that_arm_themselves_again(self):
+        c = self.get_consumer()
+        c.app.conf["broker_connection_retry_on_startup"] = True
+        c.steps = []
+        c.loop_args = tuple
+        c.timer = Timer()
+
+        def tick(name):
+            c.timer.call_after(30, tick, (name,))
+
+        async def tick_later():
+            tick("coroutine of a consumer step")
+
+        entry = Timer.Entry(0, fun=lambda: c.timer.enter_after(30, entry), args=())
+        tick("worker step")
+
+        async def start(parent):
+            tick("consumer step")
+            c.timer.call_after(30, lambda: background.spawn(tick_later()))
+            c.timer.enter_after(30, entry)
+            await Evloop(c).start(c)
+
+        async def loop():
+            entries = tuple(c.timer.queue)
+            c.timer.clear()
+            for due in entries:
+                c.timer.apply_entry(due)
+            tick("control command")
+            await asyncio.sleep(0)
+            assert len(c.timer) == 5
+            raise ConnectionError
+
+        c.loop = loop
+        c.blueprint.state = bootsteps.RUN
+        c.blueprint.start = start
+        c.blueprint.restart.side_effect = self._closer(c)
+
+        await c.start()
+
+        assert {entry.args for entry in c.timer.queue} == {("worker step",), ("control command",)}
+
+    def test_on_close_clears_the_requests(self):
         with patch("celery.worker.consumer.consumer.reserved_requests") as res:
             c = self.get_consumer()
             c.on_close()
-            c.timer.clear.assert_called_with()
             res.clear.assert_called_with()
             c.pool.flush.assert_called_with()
 
@@ -993,6 +1085,18 @@ class test_Events:
         assert self.c.event_dispatcher is not previous
         self.c.event_dispatcher.extend_buffer.assert_called_once_with(previous)
         self.c.event_dispatcher.flush.assert_called_once_with()
+
+    @pytest.mark.parametrize("previous_start", ["succeeded", "failed"])
+    async def test_a_task_still_running_after_a_reconnect_sends_its_events(self, previous_start):
+        step = Events(self.c)
+        request = Mock(name="request", eventer=self.previous_dispatcher(step))
+        if previous_start == "failed":
+            self.c.event_dispatcher = None
+
+        with patch("celery.worker.consumer.events.active_requests", {request}):
+            await step.start(self.c)
+
+        assert request.eventer is self.c.event_dispatcher
 
     async def test_shutdown_closes_the_dispatcher(self):
         step = Events(self.c)

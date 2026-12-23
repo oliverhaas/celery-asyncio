@@ -34,10 +34,12 @@ from celery.utils.functional import noop
 from celery.utils.log import get_logger
 from celery.utils.nodenames import gethostname
 from celery.utils.objects import Bunch
+from celery.utils.scheduling import entry_owner
 from celery.utils.text import truncate
 from celery.utils.time import humanize_seconds, rate
 from celery.worker import loops, state
 from celery.worker.background import call_blocking, spawn, spawn_threadsafe
+from celery.worker.request import Request
 from celery.worker.state import (
     active_requests,
     maybe_shutdown,
@@ -49,6 +51,11 @@ from celery.worker.state import (
 )
 
 __all__ = ("Consumer", "Evloop", "dump_body")
+
+#: Seconds the worker waits before it replaces a connection that did not even last
+#: this long. A broker that accepts connections and refuses to write, as Redis does
+#: during a failover, passes the retries of the connection itself.
+RECONNECT_PAUSE = 1.0
 
 CLOSE = bootsteps.CLOSE
 TERMINATE = bootsteps.TERMINATE
@@ -253,6 +260,7 @@ class Consumer:
         self.connection_errors = self.conninfo.connection_errors
         self.channel_errors = self.conninfo.channel_errors
         self._restart_state = restart_state(maxR=5, maxT=1)
+        self._connected_at = 0.0
 
         self._does_info = logger.isEnabledFor(logging.INFO)
         self._limit_order = 0
@@ -347,6 +355,7 @@ class Consumer:
                 recoverable_errors = self.connection_errors + self.channel_errors
             else:
                 recoverable_errors = self.connection_errors
+            entry_owner.set(self)
             try:
                 await blueprint.start(self)
             except recoverable_errors as exc:
@@ -366,12 +375,15 @@ class Consumer:
                     raise WorkerTerminate(1) from exc
                 maybe_shutdown()
                 if blueprint.state not in STOP_CONDITIONS:
+                    pause = self.connection and time.monotonic() - self._connected_at < RECONNECT_PAUSE
                     if self.connection:
                         await self.on_connection_error_after_connected(exc)
                     else:
                         self.on_connection_error_before_connected(exc)
                     self.on_close()
                     await blueprint.restart(self)
+                    if pause:
+                        await asyncio.sleep(RECONNECT_PAUSE)
 
     def _get_connection_retry_type(self, is_connection_loss_on_startup):
         return (
@@ -490,14 +502,30 @@ class Consumer:
         )
         spawn(message.ack())
 
+    def _cancel_connection_timers(self):
+        """Cancel the timer entries of the lost connection and leave the worker's own.
+
+        A worker bootstep starts once, so nothing would arm its timer again.
+        """
+        self.timer.discard(
+            [
+                *self._limit_timers.values(),
+                *(
+                    entry
+                    for entry in tuple(self.timer.queue)
+                    if entry.owner is self or (entry.args and isinstance(entry.args[0], Request))
+                ),
+            ]
+        )
+
     def on_close(self):
         # Clear internal queues to get rid of old messages.
         if self.timer:
-            self.timer.clear()
+            self._cancel_connection_timers()
         for bucket in self.task_buckets.values():
             if bucket:
                 bucket.clear_pending()
-        # The buckets are empty and their timers are gone with the timer above, so
+        # The buckets are empty and their timers are cancelled above, so
         # a bucket that waits on the next connection must get a timer again.
         self._limit_timers.clear()
         with state._lock:
@@ -510,8 +538,8 @@ class Consumer:
                     requests.pop(request.id, None)
             reserved_requests.clear()
             reserved_requests.update(tuple(active_requests))
-            # Their timer entries went with the timer above, so none of them
-            # runs here and the broker delivers them again.
+            # Their timer entries are cancelled above, so none of them runs here
+            # and the broker delivers them again.
             for request in tuple(scheduled_requests):
                 requests.pop(request.id, None)
             scheduled_requests.clear()
@@ -521,6 +549,7 @@ class Consumer:
     async def connect(self):
         """Establish the broker connection used for consuming tasks."""
         conn = await self.connection_for_read(heartbeat=self.amqheartbeat)
+        self._connected_at = time.monotonic()
         return conn
 
     async def connection_for_read(self, heartbeat=None):
@@ -897,6 +926,8 @@ class Evloop(bootsteps.StartStopStep):
     last = True
 
     async def start(self, c):
+        # The steps have started: what comes on the timer from now on is not theirs.
+        entry_owner.set(None)
         # Read from here and not from the steps' own start(): a callback may
         # use what a later step sets up, and must not run on a dead connection.
         readers = [

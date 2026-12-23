@@ -311,8 +311,11 @@ class EventDispatcher:
                 # the entry back, and clearing afterwards threw that away again
                 # (upstream 10f24ce07).
                 self._outbound_buffer.clear()
-                for event, routing_key in buf:
-                    self._publish(event, self.producer, routing_key)
+                # Each reconnect that fails adds a worker.offline, and one says it all.
+                offline = [entry for entry in buf if entry[1] == "worker.offline"]
+                for entry in buf:
+                    if entry[1] != "worker.offline" or entry is offline[-1]:
+                        self._publish(entry[0], self.producer, entry[1])
         if groups:
             with self.mutex:
                 if self._closed:

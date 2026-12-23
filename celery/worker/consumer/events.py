@@ -6,7 +6,9 @@ import asyncio
 
 from celery import bootsteps
 from celery.utils.log import get_logger
+from celery.worker import state
 from celery.worker.background import is_silent, wait_for_broker
+from celery.worker.state import active_requests
 
 from .connection import Connection
 
@@ -49,6 +51,12 @@ class Events(bootsteps.StartStopStep):
         if prev:
             dis.extend_buffer(prev)
             dis.flush()
+        # The tasks that still run came with an earlier connection, and the
+        # dispatcher they hold is disabled.
+        with state._lock:
+            running = tuple(active_requests)
+        for request in running:
+            request.eventer = dis
 
     def stop(self, c):
         pass

@@ -7,7 +7,8 @@ import heapq
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,10 @@ __all__ = (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Recorded in each new entry. What an entry schedules as it runs, also from a coroutine it
+#: starts, has the same owner.
+entry_owner: ContextVar[Any] = ContextVar("timer_entry_owner", default=None)
 
 
 class DummyLock:
@@ -72,6 +77,7 @@ class Entry:
     args: tuple[Any, ...] = field(compare=False, default_factory=tuple)
     kwargs: dict[str, Any] = field(compare=False, default_factory=dict)
     cancelled: bool = field(compare=False, default=False)
+    owner: Any = field(compare=False, repr=False, default_factory=entry_owner.get)
 
     def __call__(self) -> Any:
         if not self.cancelled:
@@ -140,6 +146,7 @@ class Timer:
     ) -> _Entry:
         """Enter entry at a specific wall-clock time."""
         entry.eta = _monotonic_at(eta)
+        entry.owner = entry_owner.get()
         if priority is not None:
             entry.priority = priority
         with self._lock:
@@ -155,6 +162,7 @@ class Timer:
         """Enter entry after delay."""
         entry.eta = time.monotonic() + secs
         entry.priority = priority
+        entry.owner = entry_owner.get()
         with self._lock:
             heapq.heappush(self._queue, entry)
         return entry
@@ -209,10 +217,19 @@ class Timer:
         """Cancel a scheduled entry."""
         entry.cancel()
 
+    def discard(self, entries: Iterable[_Entry]) -> None:
+        """Cancel entries and take them off the queue, where :meth:`cancel` leaves them until they are due."""
+        with self._lock:
+            for entry in entries:
+                entry.cancel()
+            self._queue[:] = [entry for entry in self._queue if not entry.cancelled]
+            heapq.heapify(self._queue)
+
     def apply_entry(self, entry: _Entry) -> float | None:
         """Apply scheduled entry."""
         if entry.cancelled:
             return None
+        token = entry_owner.set(entry.owner)
         try:
             entry()
         except Exception as exc:
@@ -220,6 +237,8 @@ class Timer:
                 self.on_error(exc)
             else:
                 logger.error("Timer error: %r", exc, exc_info=True)
+        finally:
+            entry_owner.reset(token)
         return None
 
     def empty(self) -> bool:
