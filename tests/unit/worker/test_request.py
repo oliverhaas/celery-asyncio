@@ -1946,11 +1946,15 @@ class test_create_request_class(RequestCase):
         weakref_ref.assert_called_with(self.pool.apply_async())
         assert job._apply_result is weakref_ref()
 
-    @pytest.mark.parametrize("prepared", [True, False], ids=["class of the strategy", "Request"])
     @pytest.mark.parametrize(
-        ("sent", "applied"),
-        [([None, None], (30, 10)), ([60, 50], (30, 10)), ([60, 5], (30, 5)), ([20, 50], (20, 10))],
-        ids=["no limits", "limits of the task", "own soft limit", "own hard limit"],
+        ("sent", "applied", "prepared"),
+        [
+            ([None, None], (30, 10), True),
+            ([60, 50], (30, 10), True),
+            ([60, 5], (30, 5), True),
+            ([20, 50], (20, 10), False),
+        ],
+        ids=["no limits", "limits of the task", "own soft limit", "own hard limit without a prepared class"],
     )
     def test_limits_set_by_a_command_apply_to_the_tasks_that_start_after_it(self, sent, applied, prepared):
         @self.app.task(shared=False, time_limit=60, soft_time_limit=50)

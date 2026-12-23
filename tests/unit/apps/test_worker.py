@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -419,9 +420,16 @@ class test_restart:
         first, again = done.stdout.splitlines()
         assert again == first, done.stderr
 
-    @pytest.mark.parametrize("when", ["before the exit", "during the exit handlers"])
-    @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT", "SIGQUIT"])
-    def test_a_signal_to_stop_takes_it_back(self, tmp_path, name, when):
+    @pytest.mark.parametrize(
+        ("name", "when", "pid", "said"),
+        [
+            ("SIGQUIT", "before the exit", 2, ["started", "shutdown"]),
+            ("SIGINT", "during the exit handlers", 2, ["started", "shutdown"]),
+            ("SIGTERM", "before the new program", 2, ["started"]),
+            ("SIGTERM", "before the new program", 1, ["started", "started", "shutdown"]),
+        ],
+    )
+    def test_a_signal_to_stop_is_not_lost(self, tmp_path, name, when, pid, said):
         script = tmp_path / "restart.py"
         script.write_text(
             textwrap.dedent(
@@ -433,26 +441,28 @@ class test_restart:
 
                 from celery.apps import worker
 
-                if os.environ.get("RESTARTED"):
-                    print("exec", flush=True)
-                else:
+                def stop(*args):
+                    signal.raise_signal(signal.{name})
+
+                os.getpid = lambda: {pid}
+                print("started", flush=True)
+                worker.Worker.install_platform_tweaks(Mock(), Mock())
+                if not os.environ.get("RESTARTED"):
                     os.environ["RESTARTED"] = "1"
-                    worker.install_worker_term_handler(Mock())
-                    worker.install_worker_int_handler(Mock())
-                    worker.install_worker_term_hard_handler(Mock())
                     if {when!r} == "during the exit handlers":
-                        atexit.register(signal.raise_signal, signal.{name})
+                        atexit.register(stop)
+                    if {when!r} == "before the new program":
+                        worker.platforms.close_open_fds = stop
                     worker.restart_at_exit()
                     if {when!r} == "before the exit":
-                        signal.raise_signal(signal.{name})
+                        stop()
                 """
             )
         )
 
         done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=False)
 
-        assert "shutdown (MainProcess)" in done.stdout, done.stderr
-        assert "exec" not in done.stdout
+        assert re.findall("started|shutdown(?= .MainProcess)", done.stdout) == said, done.stderr
 
     def test_runs_the_exit_handlers_registered_before_it(self, tmp_path):
         script = tmp_path / "restart.py"

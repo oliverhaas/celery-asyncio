@@ -155,6 +155,13 @@ def test_a_setting_after_the_options_reaches_the_worker(setting, attribute, cli_
     assert getattr(run_worker(cli_runner, ["--", f"{setting}=7"]), attribute) == 7
 
 
+@pytest.mark.usefixtures("logging_already_set_up")
+def test_an_empty_option_leaves_the_setting_after_the_options(cli_runner: CliRunner, restore_app_conf):
+    worker = run_worker(cli_runner, ["--schedule", "", "--", "beat_schedule_filename=beat.db"])
+
+    assert worker.schedule_filename == "beat.db"
+
+
 @pytest.mark.parametrize("option", ["--concurrency", "--loop-workers", "--loop-concurrency", "--sync-workers"])
 def test_a_negative_size_is_a_usage_error(option, cli_runner: CliRunner):
     res = cli_runner.invoke(celery, ["-A", "tests.unit.bin.proj.app", "worker", option, "-1"])

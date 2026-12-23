@@ -207,41 +207,6 @@ class test_Signals:
 
 
 @tests.skip.if_win32
-@pytest.mark.parametrize("name", platforms.STOP_SIGNALS)
-class test_release_stop_signals:
-    def run(self, name, pid, then):
-        script = f"""
-import os, signal
-from celery import platforms
-os.getpid = lambda: {pid}
-platforms.signals["{name}"] = lambda signum, frame: print("lost with this program", flush=True)
-platforms.release_stop_signals()
-signal.raise_signal(signal.{name})
-{then}
-"""
-        return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False)
-
-    def test_one_that_comes_now_ends_the_process(self, name):
-        done = self.run(name, pid=2, then="print('still here')")
-
-        assert done.returncode == -getattr(signal, name), done.stderr
-        assert not done.stdout
-
-    def test_pid_1_keeps_it_for_the_next_program(self, name):
-        next_program = f"""
-import os, signal
-from celery import platforms
-os.getpid = lambda: 1
-signal.signal(signal.{name}, lambda signum, frame: print("received"))
-platforms.unblock_stop_signals()
-"""
-
-        done = self.run(name, pid=1, then=f"os.execv({sys.executable!r}, [{sys.executable!r}, '-c', {next_program!r}])")
-
-        assert done.stdout.split() == ["received"], done.stderr
-
-
-@tests.skip.if_win32
 class test_get_fdmax:
     @patch("celery.platforms.resource")
     def test_when_infinity(self, mock_resource):
