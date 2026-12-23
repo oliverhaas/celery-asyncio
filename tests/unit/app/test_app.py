@@ -2245,6 +2245,15 @@ class test_first_use_by_several_threads:
         assert first is second is app.tasks[lazy.name]
 
 
+def test_close_closes_the_result_backend():
+    app = Celery(set_as_current=False, backend="cache+memory://")
+    backend = app.backend
+    with patch.object(backend, "close", create=True) as close:
+        app.close()
+    close.assert_called_once_with()
+    assert app.backend is not backend
+
+
 class test_defaults:
     def test_strtobool(self):
         for s in ("false", "no", "0"):

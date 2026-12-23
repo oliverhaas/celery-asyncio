@@ -5,8 +5,10 @@ import atexit
 import concurrent.futures
 import contextvars
 import os
+import selectors
 import threading
 from collections.abc import AsyncGenerator, Callable, Coroutine, MutableMapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
 __all__ = ("LoopRunner", "close_with_loop", "current_loop", "default_loop_runner", "drop_closed_loops")
@@ -81,6 +83,23 @@ def _cancel_all_tasks(loop: asyncio.AbstractEventLoop) -> None:
             )
 
 
+class _Executor(ThreadPoolExecutor):
+    """The default executor of a loop, which also works while the interpreter shuts down."""
+
+    # A thread that outlives the main one, or an atexit handler, may be the first to connect.
+    # Python refuses to hand work to a thread pool by then, and asyncio looks up host names in one.
+    def submit(self, fn: Callable[..., _R], /, *args: Any, **kwargs: Any) -> concurrent.futures.Future[_R]:
+        try:
+            return super().submit(fn, *args, **kwargs)
+        except RuntimeError:
+            future: concurrent.futures.Future[_R] = concurrent.futures.Future()
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+
 class LoopRunner:
     """Runs coroutines on one event loop kept alive in a daemon thread."""
 
@@ -111,6 +130,7 @@ class LoopRunner:
             # through fork(): the thread running it did not come with us, so it
             # is not ours to stop and there is nothing left to drive it.
             self._loop = loop = asyncio.new_event_loop()
+            loop.set_default_executor(_Executor(thread_name_prefix="asyncio"))
             self._pid = pid
             self._thread = threading.Thread(target=self._run, args=(loop,), name=self.name, daemon=True)
             self._thread.start()
@@ -213,6 +233,15 @@ class LoopRunner:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5)
 
+    def _abandon_in_child(self) -> None:
+        """Give up the loop inherited through a fork."""
+        loop, self._loop, self._lock = self._loop, None, threading.RLock()
+        if loop is not None:
+            # On Linux both processes use one epoll instance. What this one frees of the
+            # inherited connections would take the sockets of the parent off that instance:
+            # the parent then waits for an answer that has arrived.
+            loop._selector = selectors.SelectSelector()  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+
 
 _default_runner: LoopRunner | None = None
 _default_runner_lock = threading.RLock()
@@ -229,3 +258,14 @@ def default_loop_runner() -> LoopRunner:
             # for the interpreter to shoot down on the way out.
             atexit.register(_default_runner.stop)
         return _default_runner
+
+
+def _after_fork_in_child() -> None:
+    global _default_runner_lock
+    _default_runner_lock = threading.RLock()
+    if _default_runner is not None:
+        _default_runner._abandon_in_child()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)

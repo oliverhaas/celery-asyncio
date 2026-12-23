@@ -691,6 +691,7 @@ class Celery:
             ...         pass
         """
         self._close_async_connections()
+        self._close_backend()
         _deregister_app(self)
 
     def _close_async_connections(self):
@@ -721,6 +722,12 @@ class Celery:
                 # is nothing else this side can do about the socket.
                 pass
         self._async_connections.clear()
+
+    def _close_backend(self):
+        # Dropped as well: that closes the clients of the Redis backend, and the next use makes a new one.
+        backend, self._backend = self._backend, None
+        if hasattr(backend, "close"):
+            backend.close()
 
     def start(self, argv=None):
         """Run :program:`celery` using `argv`.

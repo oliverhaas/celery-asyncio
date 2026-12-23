@@ -1,5 +1,8 @@
 import asyncio
 import contextvars
+import os
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -175,3 +178,46 @@ class test_run_from_any_thread:
             assert runner.run_from_any_thread(from_the_runners_own_loop()) == "refused"
         finally:
             runner.stop()
+
+
+def _output_of(script):
+    return subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False
+    ).stdout.strip()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_that_exits_leaves_the_sockets_of_the_parent_alone():
+    script = """
+import asyncio, os, socket, sys
+from kombu.utils.eventloop import default_loop_runner
+
+here, there = socket.socketpair()
+
+async def connect():
+    return await asyncio.open_connection(sock=here)
+
+async def read():
+    return await asyncio.wait_for(reader.read(1), 5)
+
+reader, writer = default_loop_runner().run(connect())
+if not (pid := os.fork()):
+    sys.exit()
+os.waitpid(pid, 0)
+there.send(b"x")
+print(default_loop_runner().run(read()))
+"""
+    assert _output_of(script) == "b'x'"
+
+
+def test_a_host_name_is_looked_up_in_an_atexit_handler():
+    script = """
+import asyncio, atexit
+from kombu.utils.eventloop import default_loop_runner
+
+async def look_up():
+    return await asyncio.get_running_loop().getaddrinfo("localhost", 80)
+
+atexit.register(lambda: print(bool(default_loop_runner().run(look_up()))))
+"""
+    assert _output_of(script) == "True"
