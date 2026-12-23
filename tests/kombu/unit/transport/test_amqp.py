@@ -817,6 +817,21 @@ class TestChannelConsume:
 
         assert "noack-tag" in channel.no_ack_consumers
 
+    @pytest.mark.parametrize("taking_over", [False, True])
+    async def test_basic_consume_passes_the_arguments_on(self, channel, aio_channel, taking_over):
+        aio_channel.get_queue.return_value = aio_queue = _make_aio_queue("q1")
+        aio_channel.declare_queue.return_value = aio_queue
+        await channel.basic_qos(prefetch_count=1)
+        await channel.declare_queue(Queue("q1", queue_arguments={"x-single-active-consumer": taking_over}))
+        await channel.basic_consume("q1", MagicMock(), arguments={"x-priority": 5, "x-other": "a"})
+        await aio_queue.consume.await_args.kwargs["callback"](_make_incoming_message())
+
+        await channel.basic_qos(prefetch_count=2)
+
+        first, second = [call.kwargs["arguments"] for call in aio_queue.consume.await_args_list]
+        assert first == {"x-priority": 5, "x-other": "a"}
+        assert second == {"x-priority": 5 + taking_over, "x-other": "a"}
+
     async def test_basic_consume_auto_tag(self, channel):
         aio_q = _make_aio_queue("q1")
         channel._aio_channel.get_queue.return_value = aio_q
@@ -1249,6 +1264,21 @@ class TestChannelAckReject:
         await channel.basic_recover(requeue=requeue)
 
         underlay.basic_recover.assert_awaited_once_with(requeue=requeue)
+
+    async def test_basic_recover_forgets_what_the_broker_sends_again(self, channel, aio_channel):
+        aio_channel.get_queue.return_value = aio_queue = _make_aio_queue("q1")
+        aio_channel.get_underlay_channel.return_value.basic_recover = AsyncMock()
+        received = []
+        await channel.basic_consume("q1", lambda body, message: received.append(message))
+        for tag in (1, 2):
+            await aio_queue.consume.await_args.kwargs["callback"](_make_incoming_message(delivery_tag=tag))
+        await channel.drain_events(timeout=1)
+
+        await channel.basic_recover()
+
+        assert await channel.drain_events(timeout=0) is False
+        await received[0].ack()
+        assert channel._delivery_tag_map == {}
 
     async def test_basic_recover_reports_a_channel_that_is_not_open(self, channel, aio_channel):
         aio_channel.get_underlay_channel = AsyncMock(
@@ -1845,33 +1875,31 @@ class TestTransport:
         assert opened == [t._connection]
 
     @patch("kombu.transport.amqp.aio_pika")
-    async def test_connect_with_heartbeat(self, mock_aio_pika):
-        mock_aio_pika.connect = AsyncMock(return_value=_make_aio_connection())
-        mock_aio_pika.Message = aio_pika.Message
-        mock_aio_pika.DeliveryMode = aio_pika.DeliveryMode
-        mock_aio_pika.ExchangeType = aio_pika.ExchangeType
-
-        t = Transport(url="amqp://localhost/", heartbeat=60)
-        await t.connect()
-
-        mock_aio_pika.connect.assert_awaited_once_with("amqp://localhost/?heartbeat=60")
-
-    @patch("kombu.transport.amqp.aio_pika")
-    async def test_connect_with_a_connection_timeout(self, mock_aio_pika):
+    @pytest.mark.parametrize(
+        ("options", "url", "arguments"),
+        [
+            ({"heartbeat": 60}, "amqp://localhost/?heartbeat=60", {}),
+            ({"heartbeat": 10.5}, "amqp://localhost/?heartbeat=11", {}),
+            ({"heartbeat": None, "connection_timeout": None}, "amqp://localhost/", {}),
+            ({"connection_timeout": 5}, "amqp://localhost/?timeout=5", {"timeout": 5.0}),
+            ({"ssl": True}, "amqps://localhost/", {}),
+        ],
+    )
+    async def test_connect_with_an_option(self, mock_aio_pika, options, url, arguments):
         mock_aio_pika.connect = AsyncMock(return_value=_make_aio_connection())
 
-        t = Transport(url="amqp://localhost/", connection_timeout=5)
-        await t.connect()
+        await Transport(url="amqp://localhost/", **options).connect()
 
-        mock_aio_pika.connect.assert_awaited_once_with("amqp://localhost/?timeout=5", timeout=5.0)
+        mock_aio_pika.connect.assert_awaited_once_with(url, **arguments)
 
     @patch("kombu.transport.amqp.aio_pika")
-    async def test_connect_with_tls_files(self, mock_aio_pika):
+    @pytest.mark.parametrize("cert_reqs", [ssl.CERT_NONE, "none", "CERT_NONE"])
+    async def test_connect_with_tls_files(self, mock_aio_pika, cert_reqs):
         mock_aio_pika.connect = AsyncMock(return_value=_make_aio_connection())
 
         t = Transport(
             url="amqp://localhost/",
-            ssl={"ca_certs": "/ca.pem", "certfile": "/c.pem", "keyfile": "/k.pem", "cert_reqs": ssl.CERT_NONE},
+            ssl={"ca_certs": "/ca.pem", "certfile": "/c.pem", "keyfile": "/k.pem", "cert_reqs": cert_reqs},
         )
         await t.connect()
 
@@ -1883,6 +1911,10 @@ class TestTransport:
             "keyfile": "/k.pem",
             "no_verify_ssl": "1",
         }
+
+    async def test_a_tls_option_that_would_have_no_effect_is_refused(self):
+        with pytest.raises(ValueError, match="ciphers, server_hostname"):
+            await Transport(url="amqps://localhost/", ssl={"server_hostname": "rabbit", "ciphers": "HIGH"}).connect()
 
     @patch("kombu.transport.amqp.aio_pika")
     async def test_connect_with_an_ssl_context(self, mock_aio_pika):

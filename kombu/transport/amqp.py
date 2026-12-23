@@ -18,16 +18,17 @@ Transport Options
   backpressure AMQP offers a consumer: RabbitMQ answers ``channel.flow`` with
   NOT_IMPLEMENTED, so a consumer that sets no prefetch is sent the whole queue.
 * ``publisher_confirms``: Enable publisher confirms (default: True)
-* ``heartbeat``: AMQP heartbeat interval in seconds
+* ``heartbeat``: AMQP heartbeat interval in seconds, 0 for none
 * ``connection_timeout``: seconds to wait for the connection and for the
   broker's answers to it
-* ``ssl``: an :class:`ssl.SSLContext`, or a mapping of ``ca_certs``,
-  ``certfile``, ``keyfile`` and ``cert_reqs`` as kombu spells them. Either one
+* ``ssl``: True, an :class:`ssl.SSLContext`, or a mapping of ``ca_certs``,
+  ``certfile``, ``keyfile`` and ``cert_reqs`` as kombu spells them. Each
   makes the connection TLS, whichever scheme the URL names.
 """
 
 import asyncio
 import base64
+import math
 import ssl
 import time
 import uuid
@@ -140,12 +141,17 @@ _SSL_QUERY_PARAMETERS = {
 
 def _ssl_query(options: Mapping[str, Any]) -> dict[str, str]:
     """Translate kombu's ``ssl`` mapping into URL query parameters."""
-    query = {
-        _SSL_QUERY_PARAMETERS[name]: str(value)
-        for name, value in options.items()
-        if name in _SSL_QUERY_PARAMETERS and value is not None
-    }
-    if options.get("cert_reqs") == ssl.CERT_NONE:
+    options = {name: value for name, value in options.items() if value is not None}
+    cert_reqs = options.pop("cert_reqs", ssl.CERT_REQUIRED)
+    if isinstance(cert_reqs, str):
+        cert_reqs = ssl.VerifyMode[f"CERT_{cert_reqs.upper().removeprefix('CERT_')}"]
+    if unknown := options.keys() - _SSL_QUERY_PARAMETERS.keys():
+        raise ValueError(
+            f"The AMQP transport does not know the TLS options {', '.join(sorted(unknown))}. "
+            "Pass an ssl.SSLContext that has them as `ssl`.",
+        )
+    query = {_SSL_QUERY_PARAMETERS[name]: str(value) for name, value in options.items()}
+    if cert_reqs == ssl.CERT_NONE:
         query["no_verify_ssl"] = "1"
     return query
 
@@ -1017,6 +1023,8 @@ class Channel:
             queue, _callback, no_ack = self._consumers[consumer_tag]
             windows = self._windows[consumer_tag] = _Windows(consumer_tag, queue, no_ack)
         live = windows.live
+        if live and "x-stream-offset" in self._consumer_arguments.get(consumer_tag, ()):
+            return  # each consumer of a stream gets all of it
         limit = self._prefetch_count
         if windows.no_ack or not limit:
             if 0 not in live.values():
@@ -1364,8 +1372,15 @@ class Channel:
                 are redelivered to this consumer.
         """
         await self._ensure_open()
+        # The broker sends all of them again, under other tags.
+        self._drop_buffered_redeliveries()
+        self._delivery_tag_map.clear()
+        for windows in self._windows.values():
+            windows.strays.clear()
+            windows.excess = 0
         underlay = await self._aio_channel.get_underlay_channel()
         await underlay.basic_recover(requeue=requeue)
+        self._refit_soon()
 
     # ---- message conversion ------------------------------------------------
 
@@ -1532,9 +1547,10 @@ class Transport(BaseTransport):
         scheme = url.scheme
         kwargs: dict[str, Any] = {}
 
-        if "heartbeat" in self._options:
-            query.setdefault("heartbeat", str(self._options["heartbeat"]))
-        if "connection_timeout" in self._options:
+        if self._options.get("heartbeat") is not None:
+            # aiormq takes a number with a fraction for none at all.
+            query.setdefault("heartbeat", str(math.ceil(self._options["heartbeat"])))
+        if self._options.get("connection_timeout") is not None:
             query.setdefault("timeout", str(self._options["connection_timeout"]))
             kwargs["timeout"] = float(query["timeout"])
 
@@ -1543,7 +1559,7 @@ class Transport(BaseTransport):
             scheme = "amqps"
             if isinstance(ssl_options, ssl.SSLContext):
                 kwargs["ssl_context"] = ssl_options
-            else:
+            elif ssl_options is not True:
                 query.update(_ssl_query(ssl_options))
 
         return urlunsplit(url._replace(scheme=scheme, query=urlencode(query))), kwargs
