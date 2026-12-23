@@ -631,7 +631,7 @@ def test_cleanup_deletes_expired_rows_and_keeps_fresh_and_permanent(make_app, pr
     long_app.backend.mark_as_done(fresh_id, "fresh")
     permanent_app.backend.mark_as_done(permanent_id, "forever")
 
-    time.sleep(0.25)
+    time.sleep(0.5)
 
     assert short_app.backend.get_state(expiring_id) == states.PENDING
     assert _table_count(prefix, "result") == 4
