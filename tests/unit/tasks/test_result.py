@@ -399,15 +399,15 @@ class test_AsyncResult:
             res.get(timeout=0.001)
 
         pending_res = self.app.AsyncResult(uuid())
-        with patch("celery.result.time") as _time, pytest.raises(TimeoutError):
-            pending_res.get(timeout=0.001, interval=0.001)
-            _time.sleep.assert_called_with(0.001)
+        with patch("celery.backends.base.time", wraps=time) as _time, pytest.raises(TimeoutError):
+            pending_res.get(timeout=0.01, interval=60)
+        assert 0 < _time.sleep.call_args.args[0] <= 0.01
 
     def test_get_timeout_longer(self):
         res = self.app.AsyncResult(self.task4["id"])  # has RETRY state
-        with patch("celery.result.time") as _time, pytest.raises(TimeoutError):
-            res.get(timeout=1, interval=1)
-            _time.sleep.assert_called_with(1)
+        with patch("celery.backends.base.time.sleep") as sleep, pytest.raises(TimeoutError):
+            res.get(timeout=1, interval=0.4)
+        assert [round(slept.args[0], 1) for slept in sleep.call_args_list] == [0.4, 0.4, 0.2]
 
     def test_ready(self):
         oks = (
@@ -1129,6 +1129,12 @@ class test_EagerResult:
         assert res.state == states.RETRY
         assert res.status == states.RETRY
 
+    async def test_exists(self):
+        res = EagerResult("x", 42, states.SUCCESS)
+
+        assert res.exists() is True
+        assert await res.aexists() is True
+
     @pytest.mark.parametrize("state", [states.IGNORED, states.REJECTED])
     async def test_aget_agrees_with_get_for_a_task_that_produced_no_result(self, state):
         # EagerResult overrides get() but inherited aget() from AsyncResult,
@@ -1194,14 +1200,9 @@ class test_EagerResult:
         with pytest.raises(TaskRevokedError):
             await res.aget()
 
-    @patch("celery.result.task_join_will_block")
-    def test_get_sync_subtask_option(self, task_join_will_block):
-        task_join_will_block.return_value = True
-        tid = uuid()
-        res_subtask_async = EagerResult(tid, "x", "x", states.SUCCESS)
-        with pytest.raises(RuntimeError):
-            res_subtask_async.get()
-        res_subtask_async.get(disable_sync_subtasks=False)
+    @patch("celery.result.task_join_will_block", return_value=True)
+    def test_get_is_allowed_inside_a_task(self, task_join_will_block):
+        assert EagerResult(uuid(), "x", states.SUCCESS).get() == "x"
 
     def test_populate_name(self):
         res = EagerResult("x", "x", states.SUCCESS, None, "test_task")

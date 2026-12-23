@@ -5,6 +5,7 @@ import tempfile
 import warnings
 from contextlib import contextmanager
 from datetime import datetime
+from typing import TYPE_CHECKING
 from unittest.mock import ANY, MagicMock, Mock, patch, sentinel
 
 import pytest
@@ -452,6 +453,18 @@ class test_task_retries(TasksCase):
 
         result = task.apply(args=(1, 2), propagate=True)
         assert result.get() == (1, 3)
+
+    def test_retry_with_a_type_hint_for_the_type_checker_only(self):
+        if TYPE_CHECKING:
+            from decimal import Decimal
+
+        @self.app.task(bind=True, shared=False)
+        def task(self_, foo, bar: Decimal = 0):
+            if not self_.request.retries:
+                raise self_.retry(kwargs={"bar": 3}, countdown=0)
+            return foo, bar
+
+        assert task.apply(args=(1,)).get() == (1, 3)
 
     def test_retry_preserves_non_conflicting_request_kwargs(self):
         @self.app.task(bind=True, shared=False)
@@ -1107,8 +1120,11 @@ class test_tasks(TasksCase):
         add.delay(1, kw=2)
         add.delay(1, 2, foobar=3)
 
-    def test_typing__disabled_by_app(self):
-        with self.Celery(set_as_current=False, strict_typing=False) as app:
+    @pytest.mark.parametrize("by", ["argument", "setting"])
+    def test_typing__disabled_by_app(self, by):
+        with self.Celery(set_as_current=False, strict_typing=by != "argument") as app:
+            if by == "setting":
+                app.conf.strict_typing = False
 
             @app.task()
             def add(x, y, kw=1):

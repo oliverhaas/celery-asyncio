@@ -5,6 +5,11 @@ notifications when actions occur elsewhere.
 
 ## Task signals
 
+A `task_prerun` receiver can stop the task: when it raises `Ignore`, `Reject` or
+`Retry`, the body does not run, and the task ends as if the body had raised it.
+A `task.retry()` there fails the task when it has no retries left. Any other
+error is logged, and the task runs.
+
 ::: celery.signals
     options:
       members:

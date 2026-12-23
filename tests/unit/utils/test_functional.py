@@ -22,6 +22,7 @@ from celery.utils.functional import (
     seq_concat_item,
     seq_concat_seq,
 )
+from celery.utils.imports import instantiate
 
 
 def test_DummyContext():
@@ -66,6 +67,10 @@ class test_firstmethod:
 
         with pytest.raises(AttributeError, match="missing_attribute"):
             firstmethod("m")([A()])
+
+    def test_propagates_the_error_of_a_class_path_that_does_not_exist(self):
+        with pytest.raises(AttributeError, match="Missing"):
+            firstmethod("annotate")([mlazy(instantiate, "celery.app.annotations.Missing")])
 
 
 def test_first():
@@ -407,6 +412,17 @@ class test_head_from_fun:
             g(1)
         g(1, 2)
         g(1, 2, kwarg=3)
+
+    def test_from_fun_keeps_positional_only_arguments(self):
+        def f(x, y=1, /, z=2, *, kw=3):
+            pass
+
+        g = head_from_fun(f)
+        g(1, 2, z=3, kw=4)
+        with pytest.raises(TypeError):
+            g(x=1)
+        with pytest.raises(TypeError):
+            g(1, y=2)
 
     def test_regression_3678(self):
         local = {}

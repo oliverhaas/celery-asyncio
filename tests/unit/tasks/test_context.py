@@ -112,6 +112,12 @@ class test_Context:
         ctx = Context(retries=2, stamped_headers=["team"], stamps={"team": "payments", "retries": 99})
         assert ctx.as_execution_options()["retries"] == 2
 
+    def test_as_execution_options_leaves_out_the_dead_letter_headers(self):
+        dead_letter = {"x-death": [{"queue": "delayed"}], "x-first-death-queue": "q", "x-last-death-reason": "expired"}
+        ctx = Context({"id": "x", "team": "a", **dead_letter})
+        assert ctx.as_execution_options()["headers"] == {"team": "a"}
+        assert ctx.headers == {"team": "a", **dead_letter}
+
     def test_dont_override_headers(self):
         # Should not override headers if defined in the request
         request = {

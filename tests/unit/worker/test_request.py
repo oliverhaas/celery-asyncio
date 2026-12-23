@@ -1395,6 +1395,24 @@ class test_Request(RequestCase):
         assert unset.acks_on_failure is True
         assert unset.acks_on_timeout is True
 
+    @pytest.mark.parametrize(
+        ("name", "acks_on_failure", "acks_on_timeout"),
+        [
+            ("acks_on_failure_or_timeout", False, False),
+            ("acks_on_failure", False, True),
+            ("acks_on_timeout", True, False),
+        ],
+    )
+    def test_bind_takes_the_ack_flags_from_task_annotations(self, name, acks_on_failure, acks_on_timeout):
+        self.app.conf.task_annotations = {"*": {name: False}}
+
+        @self.app.task(shared=False)
+        def annotated():
+            pass
+
+        assert annotated.acks_on_failure is acks_on_failure
+        assert annotated.acks_on_timeout is acks_on_timeout
+
     def test_on_hard_timeout_during_cold_shutdown(self, patching):
         # A cold shutdown terminates running tasks on purpose and the broker
         # redelivers them, so a FAILURE here reports something that never

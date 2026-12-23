@@ -5,7 +5,7 @@
 import annotationlib
 import inspect
 import operator
-from collections import UserList
+from collections import UserList, namedtuple
 from collections.abc import Callable
 from functools import partial
 from itertools import islice, tee, zip_longest
@@ -115,8 +115,9 @@ def firstmethod(method, on_call=None):
 
     def _matcher(it, *args, **kwargs):
         for obj in it:
+            obj = maybe_evaluate(obj)
             try:
-                meth = getattr(maybe_evaluate(obj), method)
+                meth = getattr(obj, method)
             except AttributeError:
                 continue
             reply = on_call(meth, *args, **kwargs) if on_call else meth(*args, **kwargs)
@@ -349,6 +350,10 @@ class _regen(UserList, list):  # type: ignore[misc]
         )
 
 
+#: :class:`inspect.FullArgSpec` without the annotations, and with the number of positional-only ``args``.
+_ArgSpec = namedtuple("_ArgSpec", ("args", "posonly", "varargs", "varkw", "defaults", "kwonlyargs", "kwonlydefaults"))
+
+
 def _argsfromspec(spec, replace_defaults=True):
     if spec.defaults:
         split = len(spec.defaults)
@@ -357,6 +362,9 @@ def _argsfromspec(spec, replace_defaults=True):
         optional = list(zip(spec.args[-split:], defaults, strict=False))
     else:
         positional, optional = spec.args, []
+    positional = [*positional, *(f"{k}={v}" for k, v in optional)]
+    if spec.posonly:
+        positional.insert(spec.posonly, "/")
 
     varargs = spec.varargs
     varkw = spec.varkw
@@ -374,7 +382,6 @@ def _argsfromspec(spec, replace_defaults=True):
             None,
             [
                 ", ".join(positional),
-                ", ".join(f"{k}={v}" for k, v in optional),
                 f"*{varargs}" if varargs else None,
                 "*" if (kwonlyargs or kwonlyargs_optional) and not varargs else None,
                 ", ".join(kwonlyargs) if kwonlyargs else None,
@@ -408,11 +415,12 @@ def _getfullargspec(fun):
     """
     target = getattr(fun, "__func__", fun)
     sig = inspect.signature(target, follow_wrapped=False, annotation_format=annotationlib.Format.STRING)
-    args, varargs, varkw, defaults, kwonlyargs, kwonlydefaults = [], None, None, [], [], {}
+    args, posonly, varargs, varkw, defaults, kwonlyargs, kwonlydefaults = [], 0, None, None, [], [], {}
     for name, param in sig.parameters.items():
         kind = param.kind
         if kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
             args.append(name)
+            posonly += kind is param.POSITIONAL_ONLY
             if param.default is not param.empty:
                 defaults.append(param.default)
         elif kind == param.VAR_POSITIONAL:
@@ -423,14 +431,14 @@ def _getfullargspec(fun):
                 kwonlydefaults[name] = param.default
         elif kind == param.VAR_KEYWORD:
             varkw = name
-    return inspect.FullArgSpec(
+    return _ArgSpec(
         args=args,
+        posonly=posonly,
         varargs=varargs,
         varkw=varkw,
         defaults=tuple(defaults) or None,
         kwonlyargs=kwonlyargs,
         kwonlydefaults=kwonlydefaults or None,
-        annotations={},
     )
 
 

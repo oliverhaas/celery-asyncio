@@ -2,6 +2,7 @@
 # https://github.com/celery/celery
 """Task implementation: request context and the task base class."""
 
+import annotationlib
 import inspect
 import sys
 import types
@@ -46,6 +47,18 @@ _UNSET = object()
 #: without touching task code, and it does not silently lose to a route on the
 #: call. These warn on bind (upstream 571efe812).
 _DEPRECATED_ROUTING_ATTRS = ("queue", "exchange", "exchange_type", "routing_key", "delivery_mode", "priority")
+
+#: What RabbitMQ writes into a message that it dead-letters. Sent back with a retry, they
+#: make it drop the message as a cycle at its next dead-lettering (upstream #10095).
+_DEAD_LETTER_HEADERS = {
+    "x-death",
+    "x-first-death-exchange",
+    "x-first-death-queue",
+    "x-first-death-reason",
+    "x-last-death-exchange",
+    "x-last-death-queue",
+    "x-last-death-reason",
+}
 
 #: extracts attributes related to publishing a message from an object.
 extract_exec_options = mattrgetter(
@@ -148,6 +161,7 @@ class Context:
     _children = None  # see property
     _eager_chord_added = None  # see Task.add_to_chord
     _protected = 0
+    _retries_used_up = False  # see Task.retry
     args = None
     callbacks = None
     called_directly = True
@@ -230,6 +244,7 @@ class Context:
 
     def as_execution_options(self):
         limit_hard, limit_soft = self.timelimit or (None, None)
+        headers = self.headers and {k: v for k, v in self.headers.items() if k not in _DEAD_LETTER_HEADERS}
         execution_options = {
             "task_id": self.id,
             "root_id": self.root_id,
@@ -244,7 +259,7 @@ class Context:
             "expires": self.expires,
             "soft_time_limit": limit_soft,
             "time_limit": limit_hard,
-            "headers": self.headers,
+            "headers": headers,
             "retries": self.retries,
             "reply_to": self.reply_to,
             "replaced_task_nesting": self.replaced_task_nesting,
@@ -508,18 +523,11 @@ class Task:
                     )
 
         if cls.typing is None:
-            cls.typing = app.strict_typing
+            cls.typing = conf.get("strict_typing", app.strict_typing)
 
         for attr_name, config_name in cls.from_config:
             if getattr(cls, attr_name, None) is None:
                 setattr(cls, attr_name, conf[config_name])
-
-        # Neither of the new flags was set anywhere, so inherit whatever the
-        # one they replace says (upstream 40c234919).
-        if cls.acks_on_failure is None:
-            cls.acks_on_failure = cls.acks_on_failure_or_timeout if cls.acks_on_failure_or_timeout is not None else True
-        if cls.acks_on_timeout is None:
-            cls.acks_on_timeout = cls.acks_on_failure_or_timeout if cls.acks_on_failure_or_timeout is not None else True
 
         # decorate with annotations from config.
         if not was_bound:
@@ -528,6 +536,14 @@ class Task:
             from celery.utils.threads import LocalStack
 
             cls.request_stack = LocalStack()
+
+        # Neither of the new flags was set anywhere, so inherit whatever the
+        # one they replace says (upstream 40c234919). After annotate(), which
+        # can set that one.
+        if cls.acks_on_failure is None:
+            cls.acks_on_failure = cls.acks_on_failure_or_timeout if cls.acks_on_failure_or_timeout is not None else True
+        if cls.acks_on_timeout is None:
+            cls.acks_on_timeout = cls.acks_on_failure_or_timeout if cls.acks_on_failure_or_timeout is not None else True
 
         # PeriodicTask uses this to add itself to the PeriodicTask schedule.
         cls.on_bound(app)
@@ -712,7 +728,8 @@ class Task:
 
             exchange (str, kombu.Exchange): Named custom exchange to send the
                 task to.  Usually not used in combination with the ``queue``
-                argument.
+                argument.  A direct exchange needs a ``routing_key`` too,
+                otherwise the task goes to the queue.
 
             routing_key (str): Custom routing key used to route the task to a
                 worker server.  If in combination with a ``queue`` argument
@@ -829,8 +846,6 @@ class Task:
             args, kwargs = self._dump_pydantic_arguments(args, kwargs)
 
         options.setdefault("ignore_result", self.ignore_result)
-        if self.priority:
-            options.setdefault("priority", self.priority)
 
         app = self._get_app()
         return args, kwargs, shadow, options, app
@@ -1093,7 +1108,8 @@ class Task:
             kwargs is not None and args is None and request.args
         ):
             try:
-                run_signature = inspect.signature(self.run)
+                # FORWARDREF: a type hint may exist for the type checker only.
+                run_signature = inspect.signature(self.run, annotation_format=annotationlib.Format.FORWARDREF)
             except TypeError, ValueError:
                 pass  # Left to the task's argument check.
             else:
@@ -1128,6 +1144,8 @@ class Task:
         S = self.signature_from_request(request, args, kwargs, countdown=countdown, eta=eta, retries=retries, **options)
 
         if max_retries is not None and retries > max_retries:
+            # A `task_prerun` receiver can get here as well, and then the task must not run.
+            request._retries_used_up = True
             if exc:
                 # On Py3: will augment any current exception with
                 # the exc' argument provided (raise exc from orig)

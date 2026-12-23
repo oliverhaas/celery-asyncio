@@ -1,3 +1,4 @@
+import asyncio
 import gc
 from unittest.mock import ANY, AsyncMock, Mock, PropertyMock, patch
 from uuid import uuid4
@@ -34,7 +35,15 @@ from celery.app.trace import (
 )
 from celery.backends.base import BaseBackend
 from celery.backends.cache import CacheBackend
-from celery.exceptions import BackendGetMetaError, ExceptionInfo, Ignore, InvalidTaskError, Reject, Retry
+from celery.exceptions import (
+    BackendGetMetaError,
+    ExceptionInfo,
+    Ignore,
+    InvalidTaskError,
+    MaxRetriesExceededError,
+    Reject,
+    Retry,
+)
 from celery.states import PENDING
 from celery.worker.state import successful_requests
 
@@ -1517,6 +1526,89 @@ class test_async_trace(TraceCase):
             )
 
         assert retval == 4
+
+
+@pytest.mark.parametrize("build", [build_tracer, build_async_tracer], ids=["sync", "async"])
+class test_both_tracers(TraceCase):
+    def trace(self, build, task, args=(), request=None, **opts):
+        ret = build(task.name, task, app=self.app, **opts)("id-1", args, {}, request)
+        return asyncio.run(ret) if asyncio.iscoroutine(ret) else ret
+
+    @pytest.fixture
+    def body(self):
+        return Mock()
+
+    @pytest.fixture
+    def guarded(self, body):
+        @self.app.task(shared=False, track_started=True, max_retries=0)
+        def guarded():
+            body()
+
+        guarded.backend = Mock(astore_result=AsyncMock(), amark_as_retry=AsyncMock(), amark_as_failure=AsyncMock())
+        return guarded
+
+    @pytest.mark.parametrize(
+        "refusal, state",
+        [(Reject(), states.REJECTED), (Ignore(), states.IGNORED), (Retry("later"), states.RETRY)],
+    )
+    def test_a_prerun_receiver_can_stop_the_task(self, build, guarded, body, refusal, state):
+        postrun = Mock()
+
+        def refuse(**kwargs):
+            raise refusal
+
+        signals.task_prerun.connect(refuse, sender=guarded)
+        signals.task_postrun.connect(postrun, sender=guarded)
+        try:
+            info = self.trace(build, guarded).info
+        finally:
+            signals.task_prerun.disconnect(refuse, sender=guarded)
+            signals.task_postrun.disconnect(postrun, sender=guarded)
+
+        assert info.state == state
+        assert info.retval is refusal
+        assert postrun.call_args.kwargs["state"] == state
+        body.assert_not_called()
+        guarded.backend.store_result.assert_not_called()
+        guarded.backend.astore_result.assert_not_called()
+
+    @pytest.mark.parametrize("exc, expected", [(None, MaxRetriesExceededError), (KeyError("foo"), KeyError)])
+    def test_a_retry_in_a_prerun_receiver_fails_a_task_with_no_retries_left(self, build, guarded, body, exc, expected):
+        def retry(task, **kwargs):
+            raise task.retry(exc=exc)
+
+        signals.task_prerun.connect(retry, sender=guarded)
+        try:
+            info = self.trace(build, guarded).info
+        finally:
+            signals.task_prerun.disconnect(retry, sender=guarded)
+
+        assert info.state == states.FAILURE
+        assert isinstance(info.retval, expected)
+        body.assert_not_called()
+
+    def test_propagate_runs_the_failure_hooks(self, build):
+        exc = KeyError("foo")
+        self.raises.on_failure = Mock()
+        self.raises.after_return = Mock()
+
+        with pytest.raises(KeyError):
+            self.trace(
+                build, self.raises, (exc,), {"id": "id-1", "args": (exc,), "kwargs": {}}, eager=True, propagate=True
+            )
+
+        self.raises.on_failure.assert_called_once_with(exc, "id-1", (exc,), {}, ANY)
+        self.raises.after_return.assert_called_once_with(states.FAILURE, exc, "id-1", (exc,), {}, None)
+
+    def test_propagate_keeps_the_error_of_the_task_when_the_hooks_raise(self, build):
+        self.raises.on_failure = Mock(side_effect=RuntimeError("on_failure"))
+        self.raises.after_return = Mock(side_effect=RuntimeError("after_return"))
+
+        with pytest.raises(KeyError):
+            self.trace(build, self.raises, (KeyError("foo"),), eager=True, propagate=True)
+
+        self.raises.on_failure.assert_called_once()
+        self.raises.after_return.assert_called_once()
 
 
 class test_async_body_under_the_sync_tracer(TraceCase):

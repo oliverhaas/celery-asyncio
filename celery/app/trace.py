@@ -40,6 +40,7 @@ from celery.exceptions import (
     InvalidTaskError,
     Reject,
     Retry,
+    TaskPredicate,
 )
 from celery.result import AsyncResult
 from celery.utils.eventloop import current_loop
@@ -223,6 +224,30 @@ def get_task_name(request, default):
     # request.shadow could be None or an empty string.
     # If so, we should use default.
     return getattr(request, "shadow", None) or default
+
+
+def prerun_refusal(responses, req):
+    """Return what a ``task_prerun`` receiver raised to stop the task, if anything.
+
+    That is ``Reject``, ``Ignore``, ``Retry``, or the error of a retry with no retries left.
+    """
+    for _, response in responses:
+        if isinstance(response, TaskPredicate) or (req._retries_used_up and isinstance(response, Exception)):
+            return response
+    return None
+
+
+def run_failure_hooks(task, req, exc):
+    """Run the hooks of a failed eager task whose exception goes to the caller."""
+    for name, args in (
+        ("on_failure", (exc, req.id, req.args, req.kwargs, ExceptionInfo())),
+        ("after_return", (FAILURE, exc, req.id, req.args, req.kwargs, None)),
+    ):
+        try:
+            getattr(task, name)(*args)
+        except Exception as hook_exc:
+            # The caller has to get the error of the task, not this one.
+            logger.exception("Task %s[%s] %s handler raised: %r", get_task_name(req, task.name), req.id, name, hook_exc)
 
 
 class TraceInfo:
@@ -593,6 +618,8 @@ def build_tracer(
 
     def on_error(request, exc, state=FAILURE, call_errbacks=True):
         if propagate:
+            if state == FAILURE:
+                run_failure_hooks(task, request, exc)
             raise
         I = Info(state, exc)
         R = I.handle_error_state(
@@ -746,10 +773,13 @@ def build_tracer(
             push_request(task_request)
             try:
                 # -*- PRE -*-
+                refusal = None
                 if prerun_receivers:
-                    send_prerun(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs)
+                    refusal = prerun_refusal(
+                        send_prerun(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs), task_request
+                    )
                 loader_task_init(uuid, task)
-                if track_started:
+                if track_started and refusal is None:
                     try:
                         task.backend.store_result(
                             uuid,
@@ -781,6 +811,8 @@ def build_tracer(
                     try:
                         if body_window is not None:
                             body_window.open()
+                        if refusal is not None:
+                            raise refusal
                         if task_before_start:
                             task_before_start(uuid, args, kwargs)
 
@@ -1038,6 +1070,8 @@ def build_async_tracer(
 
     async def on_error(request, exc, state=FAILURE, call_errbacks=True):
         if propagate:
+            if state == FAILURE:
+                run_failure_hooks(task, request, exc)
             raise
         I = Info(state, exc)
         R = await I.ahandle_error_state(
@@ -1177,10 +1211,13 @@ def build_async_tracer(
             push_request(task_request)
             try:
                 # -*- PRE -*-
+                refusal = None
                 if prerun_receivers:
-                    send_prerun(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs)
+                    refusal = prerun_refusal(
+                        send_prerun(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs), task_request
+                    )
                 loader_task_init(uuid, task)
-                if track_started:
+                if track_started and refusal is None:
                     try:
                         await task.backend.astore_result(
                             uuid,
@@ -1210,6 +1247,8 @@ def build_async_tracer(
                     body_token = _store_retry.set(None)
                     body_publish_token = _callback_publish_retry.set(False)
                     try:
+                        if refusal is not None:
+                            raise refusal
                         if task_before_start:
                             task_before_start(uuid, args, kwargs)
 

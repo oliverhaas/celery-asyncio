@@ -491,11 +491,9 @@ class AsyncResult(ResultBase):
     def exists(self):
         """Return :const:`True` if the backend holds a result for this task.
 
-        This tells a task that is truly pending -- submitted and waiting to
-        run -- apart from a task id that was never submitted at all, or whose
-        result has since been forgotten or expired. All of those report
-        :state:`PENDING` as their state, so the state alone cannot
-        distinguish them.
+        A task that waits in the queue has none yet, so :const:`False` does not
+        tell it apart from a task id that was never submitted, or whose result
+        has since been forgotten or expired.
 
         Returns:
             bool: :const:`True` if the backend has a result stored for
@@ -1426,10 +1424,16 @@ class EagerResult(AsyncResult):
     def ready(self):
         return True
 
-    def get(self, timeout=None, propagate=True, disable_sync_subtasks=True, **kwargs):
-        if disable_sync_subtasks:
-            assert_will_not_block()
+    def exists(self):
+        """Return :const:`True`: the result is held in memory."""
+        return True
 
+    async def aexists(self):
+        """Async version of :meth:`exists`."""
+        return True
+
+    def get(self, timeout=None, propagate=True, disable_sync_subtasks=True, **kwargs):
+        # The task has run already: get() cannot block, so it is allowed inside a task.
         if self.successful():
             return self.result
         elif self.state in states.PROPAGATE_STATES:
