@@ -3,9 +3,13 @@
 """Task implementation: request context and the task base class."""
 
 import annotationlib
+import asyncio
+import functools
 import inspect
 import sys
 import types
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from asgiref.sync import sync_to_async
 from kombu import serialization
@@ -32,6 +36,7 @@ from celery.utils.functional import mattrgetter, maybe_list
 from celery.utils.imports import instantiate
 from celery.utils.nodenames import gethostname
 from celery.utils.serialization import raise_with_context
+from celery.utils.threads import call_in_own_thread
 
 from .annotations import resolve_all as resolve_all_annotations
 from .registry import _unpickle_task_v2
@@ -281,6 +286,60 @@ class Context:
         if self._children is None:
             self._children = []
         return self._children
+
+
+#: Set in an `apply_async` that runs in a thread for `aapply_async`: the loop that waits for it.
+_aapply_async_loop: ContextVar[asyncio.AbstractEventLoop | None] = ContextVar("aapply_async_loop", default=None)
+
+#: Set in an override of `apply_async`: the name of its task.
+_overriding_task: ContextVar[str | None] = ContextVar("overriding_task", default=None)
+
+
+@contextmanager
+def _in_override(task_name):
+    token = _overriding_task.set(task_name)
+    try:
+        yield
+    finally:
+        _overriding_task.reset(token)
+
+
+def _mark_override(apply_async):
+    """Return `apply_async`, an override of :meth:`Task.apply_async`, so that `aapply_async` can tell its own calls."""
+    if inspect.iscoroutinefunction(apply_async):
+
+        @functools.wraps(apply_async)
+        async def marked(self, *args, **kwargs):
+            with _in_override(self.name):
+                return await apply_async(self, *args, **kwargs)
+
+    else:
+
+        @functools.wraps(apply_async)
+        def marked(self, *args, **kwargs):
+            with _in_override(self.name):
+                return apply_async(self, *args, **kwargs)
+
+    return marked
+
+
+async def _aapply_async_with_apply_async(self, *args, **kwargs):
+    """:meth:`Task.aapply_async` of a task class that only overrides :meth:`Task.apply_async`."""
+    if _overriding_task.get() == self.name:
+        # The override itself calls it, to send the task.
+        return await Task.aapply_async(self, *args, **kwargs)
+    if inspect.iscoroutinefunction(self.apply_async):
+        return await self.apply_async(*args, **kwargs)
+    token = _aapply_async_loop.set(asyncio.get_running_loop())
+    try:
+        return await call_in_own_thread(functools.partial(self.apply_async, *args, **kwargs))
+    finally:
+        _aapply_async_loop.reset(token)
+
+
+async def _run_with_arun(self, *args, **kwargs):
+    """:meth:`Task.run` of a task class that only overrides :meth:`Task.arun`."""
+    return await self.arun(*args, **kwargs)
 
 
 class EagerReplaced(Replaced):
@@ -605,6 +664,20 @@ class Task:
         meth.__wrapped__ = orig
         setattr(cls, attr, meth)
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+        def depth(method):
+            return next(depth for depth, base in enumerate(cls.__mro__) if method in vars(base))
+
+        if cls.run is Task.run and cls.arun is not Task.arun:
+            # The worker looks at `run` to tell an async task.
+            cls.run = _run_with_arun
+        if depth("apply_async") < depth("aapply_async"):
+            # The override counts for a task that an async caller sends, too.
+            cls.apply_async = _mark_override(cls.apply_async)
+            cls.aapply_async = _aapply_async_with_apply_async
+
     def __call__(self, *args, **kwargs):
         if inspect.iscoroutinefunction(self.run):
             # The body runs after this returns, so the request has to stay
@@ -646,9 +719,9 @@ class Task:
     async def arun(self, *args, **kwargs):
         """Async version of the task body.
 
-        Override this method to define an async task. If not overridden,
-        this will delegate to :meth:`run` - calling it directly if it's
-        async, or wrapping with sync_to_async if it's sync.
+        Override this method and not :meth:`run` to define an async task. If
+        not overridden, this will delegate to :meth:`run` - calling it directly
+        if it's async, or wrapping with sync_to_async if it's sync.
 
         Example:
             .. code-block:: python
@@ -660,7 +733,9 @@ class Task:
         """
         if inspect.iscoroutinefunction(self.run):
             return await self.run(*args, **kwargs)
-        return await sync_to_async(self.run, thread_sensitive=False)(*args, **kwargs)
+        result = await sync_to_async(self.run, thread_sensitive=False)(*args, **kwargs)
+        # A decorator can hide an async function.
+        return await result if asyncio.iscoroutine(result) else result
 
     def start_strategy(self, app, consumer, **kwargs):
         return instantiate(self.Strategy, self, app, consumer, **kwargs)
@@ -873,6 +948,19 @@ class Task:
 
         Separated to allow async version to share preparation logic.
         """
+        loop = _aapply_async_loop.get()
+        if loop is not None and loop.is_running():
+            return self._apply_async_on(
+                loop,
+                args,
+                kwargs,
+                task_id=task_id,
+                producer=producer,
+                link=link,
+                link_error=link_error,
+                shadow=shadow,
+                **options,
+            )
         args, kwargs, shadow, options, app = self._prepare_apply_async(
             args=args, kwargs=kwargs, shadow=shadow, **options
         )
@@ -885,7 +973,8 @@ class Task:
                 serializer,
             )
             args, kwargs = serialization.loads(data, content_type, content_encoding, accept=[content_type])
-            with denied_join_result():
+            # The body may send its own task again.
+            with denied_join_result(), _in_override(None):
                 return self.apply(args, kwargs, task_id=task_id or uuid(), link=link, link_error=link_error, **options)
         else:
             return app.send_task(
@@ -901,6 +990,14 @@ class Task:
                 task_type=self,
                 **options,
             )
+
+    def _apply_async_on(self, loop, args, kwargs, **options):
+        """Do what :meth:`aapply_async` does, on the loop that waits for this thread."""
+        token = _aapply_async_loop.set(None)
+        try:
+            return asyncio.run_coroutine_threadsafe(Task.aapply_async(self, args, kwargs, **options), loop).result()
+        finally:
+            _aapply_async_loop.reset(token)
 
     async def aapply_async(
         self, args=None, kwargs=None, task_id=None, producer=None, link=None, link_error=None, shadow=None, **options
@@ -928,7 +1025,8 @@ class Task:
                 serializer,
             )
             eager_args, eager_kwargs = serialization.loads(data, content_type, content_encoding, accept=[content_type])
-            with denied_join_result():
+            # The body may send its own task again.
+            with denied_join_result(), _in_override(None):
                 # Use aapply() which uses the async tracer - this properly handles
                 # async task functions without blocking the event loop
                 return await self.aapply(
@@ -1230,11 +1328,8 @@ class Task:
         """Prepare for apply without performing task execution.
 
         Returns:
-            tuple: (task, args, kwargs, task_id, retries, throw, request, tracer)
+            tuple: (task, args, kwargs, task_id, retries, throw, request)
         """
-        # trace imports Task, so need to import inline.
-        from celery.app.trace import build_tracer
-
         app = self._get_app()
         args = args or ()
         kwargs = kwargs or {}
@@ -1285,15 +1380,7 @@ class Task:
             request["stamps"] = {header: maybe_list(options.get(header, [])) for header in request["stamped_headers"]}
         if "_eager_chord_added" in options:
             request["_eager_chord_added"] = options["_eager_chord_added"]
-
-        tracer = build_tracer(
-            task.name,
-            task,
-            eager=True,
-            propagate=throw,
-            app=self._get_app(),
-        )
-        return task, args, kwargs, task_id, retries, throw, request, tracer
+        return task, args, kwargs, task_id, retries, throw, request
 
     @staticmethod
     def _eager_retry_options(retries, options):
@@ -1346,7 +1433,10 @@ class Task:
         Returns:
             celery.result.EagerResult: pre-evaluated result.
         """
-        task, args, kwargs, task_id, retries, throw, request, tracer = self._prepare_apply(
+        # trace imports Task, so need to import inline.
+        from celery.app.trace import build_tracer
+
+        task, args, kwargs, task_id, retries, throw, request = self._prepare_apply(
             args=args,
             kwargs=kwargs,
             link=link,
@@ -1360,6 +1450,7 @@ class Task:
             **options,
         )
 
+        tracer = build_tracer(task.name, task, eager=True, propagate=throw, app=self._get_app())
         ret = tracer(task_id, args, kwargs, request)
         retval, tb, state, retry_sig = self._process_apply_result(ret, retries, task_id)
 
@@ -1391,7 +1482,7 @@ class Task:
         # trace imports Task, so need to import inline.
         from celery.app.trace import build_async_tracer
 
-        task, args, kwargs, task_id, retries, throw, request, _ = self._prepare_apply(
+        task, args, kwargs, task_id, retries, throw, request = self._prepare_apply(
             args=args,
             kwargs=kwargs,
             link=link,

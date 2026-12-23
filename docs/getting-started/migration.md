@@ -359,11 +359,15 @@ results that workers of the other version store.
   sends, unless the class overrides `asend_task()` too. It then runs in a
   thread. A `send_task` that is patched into an app or a class that exists
   counts only for the sync calls
+- An override of `Task.apply_async()` also counts for `adelay()` and
+  `aapply_async()`, unless the class overrides `aapply_async()` too. It then
+  runs in a thread, or on the event loop if it is an `async def`
 - `self.replace()` always ends the task, also in an eager one. In Celery an
   eager `raise self.replace(...)` fails with a `TypeError`, and without `return`
   the body goes on
 - `self.retry()` works in the calls of `map()`, `starmap()` and `chunks()`. It
-  sends that call and those after it again
+  sends that call and those after it again. A Celery worker that gets this
+  message runs all calls again
 - `self.retry(max_retries=...)` does not change the limit of later runs of a
   task with `autoretry_for`
 - A task with positional-only arguments refuses them as keywords when it is

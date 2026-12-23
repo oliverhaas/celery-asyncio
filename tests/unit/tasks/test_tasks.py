@@ -4,6 +4,7 @@ import socket
 import tempfile
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from unittest.mock import ANY, MagicMock, Mock, patch, sentinel
@@ -1720,6 +1721,34 @@ class test_apply_task(TasksCase):
         result = await task.aapply(**options)
         assert self.app.AsyncResult(result.id).state == expected_state
 
+    async def test_a_hidden_async_function_gives_its_result(self):
+        async def double(x):
+            await asyncio.sleep(0)
+            return x * 2
+
+        @self.app.task(shared=False)
+        def hiding(x):
+            return double(x)
+
+        result = await hiding.aapply((2,))
+
+        assert result.get() == 4
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    async def test_a_task_class_that_overrides_only_arun(self, variant):
+        class ArunTask(Task):
+            name = "test_a_task_class_that_overrides_only_arun"
+
+            async def arun(self, x):
+                await asyncio.sleep(0)
+                return x * 2
+
+        task = self.app.register_task(ArunTask())
+
+        result = task.apply((2,)) if variant == "sync" else await task.aapply((2,))
+
+        assert result.get() == 4
+
     def test_apply_eager_populates_request_task(self):
         task_to_apply = self.task_check_request_context
         with patch.object(
@@ -1953,6 +1982,84 @@ class test_apply_async(TasksCase):
             expected_args, expected_kwargs = self.common_send_task_arguments()
             expected_kwargs["ignore_result"] = True
             send_task.assert_called_once_with(*expected_args, **expected_kwargs)
+
+    @pytest.mark.parametrize("always_eager", [False, True])
+    async def test_an_override_of_apply_async_counts_for_adelay(self, always_eager):
+        self.app.conf.task_always_eager = always_eager
+        calls = []
+
+        class OnceTask(Task):
+            def apply_async(self, args=None, kwargs=None, **options):
+                calls.append(args)
+                if args in calls[:-1]:
+                    return None
+                return super().apply_async(args, kwargs, **options)
+
+        @self.app.task(base=OnceTask, shared=False)
+        async def once(x):
+            return x
+
+        with collect_published() as published:
+            sent = await once.adelay(1)
+            skipped = await once.adelay(1)
+
+        assert calls == [(1,), (1,)]
+        assert skipped is None
+        assert [headers["id"] for headers in published] == ([] if always_eager else [sent.id])
+        if always_eager:
+            assert sent.get() == 1
+
+    async def test_more_overridden_sends_at_once_than_the_loop_has_threads(self):
+        class OverridingTask(Task):
+            def apply_async(self, *args, **kwargs):
+                return super().apply_async(*args, **kwargs)
+
+        async def send(*args, **kwargs):
+            await asyncio.wait_for(loop.run_in_executor(None, socket.getaddrinfo, "127.0.0.1", 0), 5)
+            return "sent"
+
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(1))
+        task = self.app.task(return_True, base=OverridingTask, shared=False)
+
+        with patch.object(self.app, "asend_task", side_effect=send):
+            assert await asyncio.gather(task.adelay(), task.adelay()) == ["sent", "sent"]
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    async def test_an_override_of_apply_async_can_send_with_aapply_async(self, variant):
+        calls = []
+
+        class SyncTask(Task):
+            def apply_async(self, *args, **kwargs):
+                assert not calls
+                calls.append("sync")
+                return asyncio.run(self.aapply_async(*args, **kwargs))
+
+        class AsyncTask(Task):
+            async def apply_async(self, *args, **kwargs):
+                assert not calls
+                calls.append("async")
+                return await self.aapply_async(*args, **kwargs)
+
+        task = self.app.task(return_True, base=SyncTask if variant == "sync" else AsyncTask, shared=False)
+
+        with collect_published() as published:
+            sent = await task.adelay()
+
+        assert calls == [variant]
+        assert [headers["id"] for headers in published] == [sent.id]
+
+    async def test_an_override_of_aapply_async_is_not_bypassed(self):
+        class BothTask(Task):
+            def apply_async(self, *args, **kwargs):
+                return "sync"
+
+            async def aapply_async(self, *args, **kwargs):
+                return "async"
+
+        both = self.app.task(return_True, base=BothTask, shared=False)
+
+        assert (both.delay(), await both.adelay()) == ("sync", "async")
 
     def test_apply_async_without_options_leaves_send_task_to_the_task_default(self):
         task = self.task_with_ignored_result
