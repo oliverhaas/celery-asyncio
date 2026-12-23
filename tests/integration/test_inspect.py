@@ -11,12 +11,7 @@ from celery import beat, uuid
 
 from .tasks import add, sleeping
 
-_flaky = pytest.mark.flaky(reruns=5, reruns_delay=2)
-_timeout = pytest.mark.timeout(timeout=300)
-
-
-def flaky(fn):
-    return _timeout(_flaky(fn))
+pytestmark = pytest.mark.timeout(300)
 
 
 @pytest.fixture
@@ -37,21 +32,18 @@ def _get_nodename(ret):
 class test_Inspect:
     """Integration tests to app.control.inspect() API"""
 
-    @flaky
     def test_ping(self, inspect):
         """Tests pinging the worker"""
         ret = inspect.ping()
         nodename = _get_nodename(ret)
         assert ret[nodename] == {"ok": "pong"}
 
-    @flaky
     def test_clock(self, inspect):
         """Tests getting clock information from worker"""
         ret = inspect.clock()
         nodename = _get_nodename(ret)
         assert ret[nodename]["clock"] > 0
 
-    @flaky
     def test_registered(self, inspect):
         """Tests listing registered tasks"""
         ret = inspect.registered()
@@ -66,7 +58,6 @@ class test_Inspect:
             # task_info is in form 'TASK_NAME [name=TASK_NAME]'
             assert re.fullmatch(r"\S+ \[name=\S+\]", task_info)
 
-    @flaky
     def test_active_queues(self, inspect):
         """Tests listing active queues"""
         ret = inspect.active_queues()
@@ -82,7 +73,6 @@ class test_Inspect:
         assert q["exchange"]["name"] == "celery"
         assert q["exchange"]["type"] == "direct"
 
-    @flaky
     def test_active(self, inspect):
         """Tests listing active tasks"""
         res = sleeping.delay(5)
@@ -100,7 +90,6 @@ class test_Inspect:
         assert task["time_start"] is not None
         assert task["delivery_info"]["routing_key"] == "celery"
 
-    @flaky
     def test_scheduled(self, inspect):
         """Tests listing scheduled tasks"""
         exec_time = datetime.now(UTC) + timedelta(seconds=5)
@@ -118,7 +107,6 @@ class test_Inspect:
         assert entry["request"]["acknowledged"] is False
         assert entry["request"]["time_start"] is None
 
-    @flaky
     def test_query_task(self, inspect):
         """Task that does not exist or is finished"""
         ret = inspect.query_task("d08b257e-a7f1-4b92-9fea-be911441cb2a")
@@ -138,7 +126,6 @@ class test_Inspect:
         assert info["name"] == "tests.integration.tasks.sleeping"
         assert info["acknowledged"] is True
 
-    @flaky
     def test_stats(self, inspect):
         """tests fetching statistics"""
         ret = inspect.stats()
@@ -149,14 +136,12 @@ class test_Inspect:
         # worker is running in the same process as separate thread
         assert stats["pid"] == os.getpid()
 
-    @flaky
     def test_report(self, inspect):
         """Tests fetching report"""
         ret = inspect.report()
         nodename = _get_nodename(ret)
         assert ret[nodename] == {"ok": ANY}
 
-    @flaky
     def test_revoked(self, inspect):
         """Testing revoking of task"""
         # Fill the queue with tasks to fill the queue
@@ -169,7 +154,6 @@ class test_Inspect:
         nodename = _get_nodename(ret)
         assert result.task_id in ret[nodename]
 
-    @flaky
     def test_conf(self, inspect):
         """Tests getting configuration"""
         ret = inspect.conf()
@@ -187,7 +171,6 @@ class test_Inspect:
 
 
 class test_BeatRemoteControl:
-    @flaky
     def test_beat_answers_ping(self, manager):
         app = manager.app
         nodename = f"celerybeat@{uuid()}"

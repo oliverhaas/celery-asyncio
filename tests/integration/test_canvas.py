@@ -59,21 +59,9 @@ from .tasks import (
     xsum,
 )
 
-RETRYABLE_EXCEPTIONS = (OSError, ConnectionError, TimeoutError)
-
-
-def is_retryable_exception(exc):
-    return isinstance(exc, RETRYABLE_EXCEPTIONS)
-
-
 TIMEOUT = 60
 
-_flaky = pytest.mark.flaky(reruns=5, reruns_delay=1, cause=is_retryable_exception)
-_timeout = pytest.mark.timeout(timeout=300)
-
-
-def flaky(fn):
-    return _timeout(_flaky(fn))
+pytestmark = pytest.mark.timeout(300)
 
 
 def await_redis_echo(expected_msgs, redis_key="redis-echo", timeout=TIMEOUT):
@@ -158,33 +146,28 @@ def compare_group_ids_in_redis(redis_key="redis-group-ids"):
 
 
 class test_link_error:
-    @flaky
     def test_link_error_eager(self):
         exception = ExpectedException("Task expected to fail", "test")
         result = fail.apply(args=("test",), link_error=return_exception.s())
         actual = result.get(timeout=TIMEOUT, propagate=False)
         assert actual == exception
 
-    @flaky
     def test_link_error(self):
         exception = ExpectedException("Task expected to fail", "test")
         result = fail.apply(args=("test",), link_error=return_exception.s())
         actual = result.get(timeout=TIMEOUT, propagate=False)
         assert actual == exception
 
-    @flaky
     def test_link_error_callback_error_callback_retries_eager(self):
         exception = ExpectedException("Task expected to fail", "test")
         result = fail.apply(args=("test",), link_error=retry_once.s(countdown=None))
         assert result.get(timeout=TIMEOUT, propagate=False) == exception
 
-    @flaky
     def test_link_error_callback_retries(self, manager):
         exception = ExpectedException("Task expected to fail", "test")
         result = fail.apply_async(args=("test",), link_error=retry_once.s(countdown=None))
         assert result.get(timeout=TIMEOUT / 10, propagate=False) == exception
 
-    @flaky
     def test_link_error_using_signature_eager(self):
         fail = signature("tests.integration.tasks.fail", args=("test",))
         return_exception = signature("tests.integration.tasks.return_exception")
@@ -214,17 +197,14 @@ class test_link_error:
 
 
 class test_chain:
-    @flaky
     def test_simple_chain(self, manager):
         c = add.s(4, 4) | add.s(8) | add.s(16)
         assert c().get(timeout=TIMEOUT) == 32
 
-    @flaky
     def test_single_chain(self, manager):
         c = chain(add.s(3, 4))()
         assert c.get(timeout=TIMEOUT) == 7
 
-    @flaky
     def test_complex_chain(self, manager):
         g = group(add.s(i) for i in range(4))
         c = add.s(2, 2) | (add.s(4) | add_replaced.s(8) | add.s(16) | add.s(32)) | g
@@ -262,13 +242,11 @@ class test_chain:
         with pytest.raises(ExpectedException):
             res.parent.get(propagate=True)
 
-    @flaky
     def test_chain_inside_group_receives_arguments(self, manager):
         c = add.s(5, 6) | group((add.s(1) | add.s(2), add.s(3)))
         res = c()
         assert res.get(timeout=TIMEOUT) == [14, 14]
 
-    @flaky
     def test_eager_chain_inside_task(self, manager):
         from .tasks import chain_add
 
@@ -279,7 +257,6 @@ class test_chain:
 
         chain_add.app.conf.task_always_eager = prev
 
-    @flaky
     def test_group_chord_group_chain(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -300,7 +277,6 @@ class test_chain:
         assert set(redis_messages[4:]) == after_items
         redis_connection.delete("redis-echo")
 
-    @flaky
     def test_group_result_not_has_cache(self, manager):
         t1 = identity.si(1)
         t2 = identity.si(2)
@@ -310,7 +286,6 @@ class test_chain:
         result = task.delay()
         assert result.get(timeout=TIMEOUT) == [1, 2, [3, 4]]
 
-    @flaky
     def test_second_order_replace(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -325,7 +300,6 @@ class test_chain:
         expected_messages = [b"In A", b"In B", b"In/Out C", b"Out B", b"Out A"]
         assert redis_messages == expected_messages
 
-    @flaky
     def test_parent_ids(self, manager, num=10):
         assert_ping(manager)
 
@@ -395,7 +369,6 @@ class test_chain:
         result = c.get()
         assert result == 10
 
-    @flaky
     def test_groupresult_serialization(self, manager):
         """Test GroupResult is correctly serialized
         to save in the result backend"""
@@ -409,7 +382,6 @@ class test_chain:
         assert len(result) == 2
         assert isinstance(result[0][1], list)
 
-    @flaky
     def test_chain_of_task_a_group_and_a_chord(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -424,7 +396,6 @@ class test_chain:
         res = c()
         assert res.get(timeout=TIMEOUT) == 8
 
-    @flaky
     def test_chain_of_chords_as_groups_chained_to_a_task_with_two_tasks(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -441,7 +412,6 @@ class test_chain:
         res = c()
         assert res.get(timeout=TIMEOUT) == 12
 
-    @flaky
     def test_chain_of_chords_with_two_tasks(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -457,7 +427,6 @@ class test_chain:
         res = c()
         assert res.get(timeout=TIMEOUT) == 12
 
-    @flaky
     def test_chain_of_a_chord_and_a_group_with_two_tasks(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -473,7 +442,6 @@ class test_chain:
         res = c()
         assert res.get(timeout=TIMEOUT) == [6, 6]
 
-    @flaky
     def test_chain_of_a_chord_and_a_task_and_a_group(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -488,7 +456,6 @@ class test_chain:
         res = c()
         assert res.get(timeout=TIMEOUT) == [6, 6]
 
-    @flaky
     def test_chain_of_a_chord_and_two_tasks_and_a_group(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -504,7 +471,6 @@ class test_chain:
         res = c()
         assert res.get(timeout=TIMEOUT) == [7, 7]
 
-    @flaky
     def test_chain_of_a_chord_and_three_tasks_and_a_group(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -1167,14 +1133,12 @@ class test_chain:
 
 
 class test_result_set:
-    @flaky
     def test_result_set(self, manager):
         assert_ping(manager)
 
         rs = ResultSet([add.delay(1, 1), add.delay(2, 2)])
         assert rs.get(timeout=TIMEOUT) == [2, 4]
 
-    @flaky
     def test_result_set_error(self, manager):
         assert_ping(manager)
 
@@ -1186,7 +1150,6 @@ class test_result_set:
 
 
 class test_group:
-    @flaky
     def test_ready_with_exception(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -1196,7 +1159,6 @@ class test_group:
         while not result.ready():
             pass
 
-    @flaky
     def test_empty_group_result(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -1208,7 +1170,6 @@ class test_group:
         task = GroupResult.restore(result.id)
         assert task.results == []
 
-    @flaky
     def test_parent_ids(self, manager):
         assert_ping(manager)
 
@@ -1224,7 +1185,6 @@ class test_group:
             assert parent_id == expected_parent_id
             assert value == i + 2
 
-    @flaky
     def test_nested_group(self, manager):
         assert_ping(manager)
 
@@ -1242,7 +1202,6 @@ class test_group:
 
         assert res.get(timeout=TIMEOUT) == [11, 101, 1001, 2001]
 
-    @flaky
     def test_large_group(self, manager):
         assert_ping(manager)
 
@@ -1615,7 +1574,6 @@ def assert_ping(manager):
 
 
 class test_chord:
-    @flaky
     def test_simple_chord_with_a_delay_in_group_save(self, manager, monkeypatch):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -1650,7 +1608,6 @@ class test_chord:
         result = c()
         assert result.get() == inputs
 
-    @flaky
     def test_replaced_nested_chord(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -1675,7 +1632,6 @@ class test_chord:
         res1 = c1()
         assert res1.get(timeout=TIMEOUT) == [29, 38]
 
-    @flaky
     def test_add_to_chord(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -1684,7 +1640,6 @@ class test_chord:
         res = c()
         assert sorted(res.get()) == [0, 5, 6, 7]
 
-    @flaky
     def test_add_chord_to_chord(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -1693,7 +1648,6 @@ class test_chord:
         res = c()
         assert sorted(res.get()) == [0, 5 + 6 + 7]
 
-    @flaky
     def test_eager_chord_inside_task(self, manager):
         from .tasks import chord_add
 
@@ -1760,7 +1714,6 @@ class test_chord:
         res = c()
         assert res.get(timeout=TIMEOUT) == 11
 
-    @flaky
     def test_single_task_header(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -1789,7 +1742,6 @@ class test_chord:
         res2 = c2()
         assert res2.get(timeout=TIMEOUT) == []
 
-    @flaky
     def test_nested_chord(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -1816,7 +1768,6 @@ class test_chord:
         res = c()
         assert res.get(timeout=TIMEOUT) == [[[[3, 3], 4], 5], 6]
 
-    @flaky
     def test_parent_ids(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -1832,7 +1783,6 @@ class test_chord:
         )
         self.assert_parentids_chord(g(), expected_root_id)
 
-    @flaky
     def test_parent_ids__OR(self, manager):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
             raise pytest.skip("Requires redis or postgresql result backend.")
@@ -1920,7 +1870,6 @@ class test_chord:
 
         assert len([cr for cr in chord_results if cr[2] != states.SUCCESS]) == 1
 
-    @flaky
     @pytest.mark.parametrize("size", [3, 4, 5, 6, 7, 8, 9])
     def test_generator(self, manager, size):
         if not manager.app.conf.result_backend.startswith(("redis", "postgresql")):
@@ -1941,7 +1890,6 @@ class test_chord:
             c = chord(assert_generator(file_name), tsum.s())
             assert c().get(timeout=TIMEOUT) == size * (size - 1) // 2
 
-    @flaky
     def test_parallel_chords(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -1955,7 +1903,6 @@ class test_chord:
 
         assert r.get(timeout=TIMEOUT) == [10, 10]
 
-    @flaky
     def test_chord_in_chords_with_chains(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -1988,7 +1935,6 @@ class test_chord:
 
         assert r.get(timeout=TIMEOUT) == 4
 
-    @flaky
     def test_chain_chord_chain_chord(self, manager):
         # test for #2573
         try:
@@ -2041,7 +1987,6 @@ class test_chord:
         res1 = c1.apply(args=(1,))
         assert res1.get(timeout=TIMEOUT) == 1
 
-    @flaky
     def test_large_header(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -2052,7 +1997,6 @@ class test_chord:
         res = c.delay()
         assert res.get(timeout=TIMEOUT) == 499500
 
-    @flaky
     def test_chain_to_a_chord_with_large_header(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -2063,12 +2007,10 @@ class test_chord:
         res = c.delay()
         assert res.get(timeout=TIMEOUT) == 1000
 
-    @flaky
     def test_priority(self, manager):
         c = chain(return_priority.signature(priority=3))()
         assert c.get(timeout=TIMEOUT) == "Priority: 3"
 
-    @flaky
     def test_priority_chain(self, manager):
         c = return_priority.signature(priority=3) | return_priority.signature(priority=5)
         assert c().get(timeout=TIMEOUT) == "Priority: 5"
@@ -2455,7 +2397,6 @@ class test_chord:
             await_redis_echo({errback_msg}, redis_key=redis_key)
         redis_connection.delete(redis_key)
 
-    @flaky
     @pytest.mark.parametrize(
         "errback_task",
         [errback_old_style, errback_new_style],
@@ -3052,7 +2993,6 @@ class test_chord:
 
         redis_connection.delete(errback_key, body_key)
 
-    @flaky
     @pytest.mark.parametrize(
         "input_body",
         [
@@ -3655,7 +3595,6 @@ class test_stamping_mechanism:
             stamped_fail_sig.apply_async().get()
         assert assertion_result
 
-    @flaky
     def test_stamps_remain_on_task_retry(self, manager):
         @task_received.connect
         def task_received_handler(request, **kwargs):

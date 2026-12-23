@@ -38,16 +38,10 @@ from .tasks import (
 
 TIMEOUT = 10
 
-_flaky = pytest.mark.flaky(reruns=5, reruns_delay=2)
-_timeout = pytest.mark.timeout(timeout=300)
-
-
-def flaky(fn):
-    return _timeout(_flaky(fn))
+pytestmark = pytest.mark.timeout(300)
 
 
 class test_class_based_tasks:
-    @flaky
     def test_class_based_task_retried(self, celery_session_app, celery_session_worker):
         task = ClassBasedAutoRetryTask()
         celery_session_app.register_task(task)
@@ -75,7 +69,6 @@ class test_tasks:
         assert add(1, 1) == 2
         assert add(1, 1, z=1) == 3
 
-    @flaky
     def test_basic_task(self, manager):
         """Tests basic task call"""
         results = []
@@ -100,7 +93,6 @@ class test_tasks:
             assert result.ready() is True
             assert result.successful() is True
 
-    @flaky
     def test_ignore_result(self, manager):
         """Testing calling task with ignoring results."""
         result = add.apply_async((1, 2), ignore_result=True)
@@ -110,7 +102,6 @@ class test_tasks:
         time.sleep(1)
         assert result.result is None
 
-    @flaky
     def test_pydantic_annotations(self, manager):
         """Tests task call with Pydantic model serialization."""
         results = []
@@ -124,7 +115,6 @@ class test_tasks:
             assert result.ready() is True
             assert result.successful() is True
 
-    @flaky
     def test_pydantic_string_annotations(self, manager):
         """Tests task call with string-annotated Pydantic model."""
         results = []
@@ -138,7 +128,6 @@ class test_tasks:
             assert result.ready() is True
             assert result.successful() is True
 
-    @flaky
     def test_pydantic_model_arguments(self, manager):
         """A caller can pass the models a pydantic task takes."""
         results = [
@@ -150,7 +139,6 @@ class test_tasks:
         for expected, result in results:
             assert result.get(timeout=10) == {"result": expected}
 
-    @flaky
     def test_timeout(self, manager):
         """Testing timeout of getting results from tasks."""
         result = sleeping.delay(10)
@@ -158,7 +146,6 @@ class test_tasks:
             result.get(timeout=5)
 
     @pytest.mark.timeout(60)
-    @flaky
     def test_expired(self, manager):
         """Testing expiration of task."""
         # Fill the queue with tasks which took > 1 sec to process
@@ -185,7 +172,6 @@ class test_tasks:
         assert result.failed() is False
         assert result.successful() is False
 
-    @flaky
     def test_eta(self, manager):
         """Tests tasks scheduled at some point in future."""
         start = time.perf_counter()
@@ -214,7 +200,6 @@ class test_tasks:
         # Difference between calling the task and result must be bigger than 3 secs
         assert (end - start) > 3
 
-    @flaky
     def test_fail(self, manager):
         """Tests that the failing task propagates back correct exception."""
         result = fail.delay()
@@ -225,7 +210,6 @@ class test_tasks:
         assert result.failed() is True
         assert result.successful() is False
 
-    @flaky
     def test_revoked(self, manager):
         """Testing revoking of task"""
         # Fill the queue with tasks to fill the queue
@@ -326,7 +310,6 @@ class test_tasks:
                     assert result.successful() is False
             worker_state.revoked_stamps.clear()
 
-    @flaky
     def test_revoke_by_stamped_headers_no_match(self, manager):
         response = manager.app.control.revoke_by_stamped_headers(
             {"myheader": ["myvalue"]},
@@ -337,7 +320,6 @@ class test_tasks:
         expected_response = "headers {'myheader': ['myvalue']} flagged as revoked, but not terminated"
         assert response[0][list(response[0].keys())[0]]["ok"] == expected_response
 
-    @flaky
     def test_wrong_arguments(self, manager):
         """Tests that proper exceptions are raised when task is called with wrong arguments."""
         with pytest.raises(TypeError):
@@ -471,29 +453,24 @@ class test_tasks:
         sleeping.delay(sleep)
         manager.assert_accepted([r1.id])
 
-    @flaky
     def test_task_retried_once(self, manager):
         res = retry_once.delay()
         assert res.get(timeout=TIMEOUT) == 1  # retried once
 
-    @flaky
     def test_task_retried_once_with_expires(self, manager):
         res = retry_once.delay(expires=60)
         assert res.get(timeout=TIMEOUT) == 1  # retried once
 
-    @flaky
     def test_task_retried_priority(self, manager):
         res = retry_once_priority.apply_async(priority=7)
         assert res.get(timeout=TIMEOUT) == 7  # retried once with priority 7
 
-    @flaky
     def test_task_retried_headers(self, manager):
         res = retry_once_headers.apply_async(headers={"x-test-header": "test-value"})
         headers = res.get(timeout=TIMEOUT)
         assert headers is not None  # retried once with headers
         assert "x-test-header" in headers  # retry keeps custom headers
 
-    @flaky
     def test_unicode_task(self, manager):
         manager.join(
             group(print_unicode.s() for _ in range(5))(),
@@ -501,12 +478,10 @@ class test_tasks:
             propagate=True,
         )
 
-    @flaky
     def test_properties(self, celery_session_worker):
         res = return_properties.apply_async(app_id="1234")
         assert res.get(timeout=TIMEOUT)["app_id"] == "1234"
 
-    @flaky
     def test_soft_time_limit_exceeding_time_limit(self):
 
         with pytest.raises(ValueError, match="soft_time_limit must be less than or equal to time_limit"):
@@ -621,7 +596,6 @@ class test_trace_log_arguments:
     def call_task_with_reprs(self, task):
         return task.set(argsrepr=self.args, kwargsrepr=self.kwargs).delay()
 
-    @flaky
     def test_task_success(self, caplog):
         result = self.call_task_with_reprs(add.s(2, 2))
         value = result.get()
@@ -645,7 +619,6 @@ class test_trace_log_arguments:
             ],
         )
 
-    @flaky
     def test_task_failed(self, caplog):
         result = self.call_task_with_reprs(fail.s(2, 2))
         with pytest.raises(ExpectedException):
@@ -688,7 +661,6 @@ class test_task_redis_result_backend:
         new_channels = [channel for channel in get_active_redis_channels() if channel not in channels_before_test]
         assert new_channels == []
 
-    @flaky
     @pytest.mark.global_pubsub
     def test_asyncresult_forget_no_pubsub(self, manager):
         """With polling-based results, forget() should not create PUBSUB channels."""
@@ -701,7 +673,6 @@ class test_task_redis_result_backend:
         new_channels = [channel for channel in get_active_redis_channels() if channel not in channels_before_test]
         assert new_channels == []
 
-    @flaky
     @pytest.mark.global_pubsub
     def test_asyncresult_get_no_pubsub(self, manager):
         """With polling-based results, get() should not create PUBSUB channels."""
