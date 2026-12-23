@@ -124,6 +124,46 @@ async def test_async_store_aget_and_aforget(make_app):
         await backend.aclose()
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_dropped_idle_connections_are_replaced(make_app, prefix, monkeypatch, is_async):
+    monkeypatch.setenv("PGAPPNAME", prefix)
+    backend = make_app(transport_options={"pool_min_size": 8}).backend
+    if is_async:
+        await (await backend._get_async_pool()).wait()
+    else:
+        backend._get_sync_pool().wait()
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
+        dropped = conn.execute(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
+            "WHERE application_name = %s AND pid <> pg_backend_pid()",
+            (prefix,),
+        ).fetchone()
+    assert dropped == (8,)
+    task_id = str(uuid.uuid4())
+
+    async with asyncio.timeout(15):
+        if is_async:
+            await backend.aforget(task_id)
+            await backend.aclose()
+        else:
+            await asyncio.to_thread(backend.forget, task_id)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_group_with_uuid_objects_as_task_ids(make_app, is_async):
+    app = make_app()
+    ids = [uuid.uuid4(), str(uuid.uuid4()), uuid.uuid4()]
+    for value, task_id in enumerate(ids):
+        app.backend.mark_as_done(task_id, value)
+    result = GroupResult(str(uuid.uuid4()), [AsyncResult(task_id, app=app) for task_id in ids], app=app)
+
+    if is_async:
+        assert await result.aget(timeout=5) == [0, 1, 2]
+        await app.backend.aclose()
+    else:
+        assert result.get(timeout=5) == [0, 1, 2]
+
+
 def test_states_not_to_overwrite_and_overwrite_only(make_app):
     app = make_app()
     backend = app.backend

@@ -1,4 +1,5 @@
 import asyncio
+import builtins
 import copy
 import re
 import time
@@ -13,6 +14,7 @@ from kombu.utils.encoding import bytes_to_str, ensure_bytes
 
 import celery
 from celery import chain, chord, group, signals, signature, states, uuid
+from celery.app import backends
 from celery.app.task import Context, Task
 from celery.app.trace import build_async_tracer, build_tracer
 from celery.backends.base import (
@@ -1757,6 +1759,7 @@ class test_KeyValueStoreBackend:
             list(self.b.get_many([uuid() for _ in range(2)], timeout=0, interval=0.01))
 
     def test_get_many_returns_every_ready_result_on_a_spent_budget(self):
+        self.patching("time.monotonic", lambda: 0.0)
         ids = {uuid(): i for i in range(3)}
 
         def results_arrive():
@@ -2383,6 +2386,96 @@ class test_backend_retries:
             _store_retry.reset(token)
 
         b._sleep.assert_not_called()
+
+    @pytest.mark.parametrize("prefix", ["", "a"])
+    @pytest.mark.parametrize("operation", ["get_task_meta", "forget", "save_group", "restore_group", "delete_group"])
+    @pytest.mark.parametrize("scheme", ["redis", "postgresql"])
+    async def test_client_operations_outlive_a_lost_connection(self, scheme, operation, prefix):
+        if scheme == "postgresql":
+            pytest.importorskip("psycopg_pool")
+        self.app.conf.result_backend_always_retry = True
+        cls, url = backends.by_url(f"{scheme}://localhost/0", self.app.loader)
+        b = cls(app=self.app, url=url)
+        b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        b._sleep = Mock()
+        request = (AsyncMock if prefix else Mock)(side_effect=[ConnectionError(), None])
+        for name in ("get", "set", "delete"):
+            setattr(b, prefix + name, request)
+        args = ("gid", self.app.GroupResult("gid", [])) if operation == "save_group" else ("gid",)
+
+        result = getattr(b, prefix + operation)(*args)
+        if prefix:
+            await result
+
+        assert request.call_count == 2
+
+    def test_a_state_read_never_waits_out_an_outage_for_the_tracer(self):
+        b = BaseBackend(app=self.app)
+        b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+        b._sleep = Mock()
+        b._get_task_meta_for = Mock(side_effect=ConnectionError())
+
+        token = _store_retry.set((10.0, None))
+        try:
+            with pytest.raises(ConnectionError):
+                b.get_task_meta(sentinel.task_id)
+        finally:
+            _store_retry.reset(token)
+
+        b._sleep.assert_not_called()
+
+    def get_async_backend(self, scheme):
+        if scheme == "postgresql":
+            pytest.importorskip("psycopg_pool")
+        cls, url = backends.by_url(f"{scheme}://localhost/0", self.app.loader)
+        return cls(app=self.app, url=url)
+
+    @pytest.mark.parametrize("outage", ["refused", "no answer"])
+    @pytest.mark.parametrize("scheme", ["redis", "postgresql"])
+    async def test_an_async_wait_ends_at_its_timeout_during_an_outage(self, scheme, outage, monkeypatch):
+        monkeypatch.setattr("celery.backends.base._LAST_READ_TIMEOUT", 0.01)
+        self.app.conf.result_backend_always_retry = True
+        b = self.get_async_backend(scheme)
+        b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
+
+        async def read(_key):
+            if outage == "refused":
+                raise ConnectionError
+            await asyncio.Event().wait()
+
+        b.aget = read
+
+        async with asyncio.timeout(10):
+            with pytest.raises(TimeoutError):
+                await b.await_for("task", timeout=0.05)
+
+    @pytest.mark.parametrize("scheme", ["redis", "postgresql"])
+    async def test_an_async_group_wait_ends_at_its_timeout_without_an_answer(self, scheme, monkeypatch):
+        monkeypatch.setattr("celery.backends.base._LAST_READ_TIMEOUT", 0.01)
+        b = self.get_async_backend(scheme)
+        b.amget = lambda _keys: asyncio.Event().wait()
+
+        async with asyncio.timeout(10):
+            with pytest.raises(TimeoutError):
+                await b.aget_many(["task"], timeout=0.05)
+
+    async def test_an_async_wait_raises_the_timeout_of_a_socket_as_it_is(self):
+        b = self.get_async_backend("redis")
+        b.aget = AsyncMock(side_effect=builtins.TimeoutError("socket"))
+
+        with pytest.raises(builtins.TimeoutError, match="socket"):
+            await b.await_for("task", timeout=5)
+
+    async def test_an_async_wait_without_time_still_reads_the_result(self):
+        b = self.get_async_backend("redis")
+
+        async def read(_key):
+            await asyncio.sleep(0.01)
+            return b.encode({"status": states.SUCCESS, "result": 1})
+
+        b.aget = read
+
+        assert (await b.await_for("task", timeout=0))["result"] == 1
 
     def test_result_backend_thread_safe(self):
         # Should identify the backend as thread safe

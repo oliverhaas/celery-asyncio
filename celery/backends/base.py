@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import builtins
 import math
 import sys
 import time
@@ -75,6 +76,9 @@ _store_retry: ContextVar[tuple[float, float | None] | None] = ContextVar("store_
 
 #: The longest sleep between store tries while :data:`_store_retry` is set.
 _STORE_RETRY_MAX_SLEEP = 1.0
+
+#: Seconds that a read at the end of a wait still gets: it may find a result that has just come.
+_LAST_READ_TIMEOUT = 1.0
 
 #: Seconds that a chord which is sent again waits for the end of its last run.
 _CHORD_END_TIMEOUT = 1.0
@@ -898,19 +902,21 @@ class Backend:
             raise
         return result
 
-    def _with_store_retry(self, fn, safe_to_retry=None):
-        """Return ``fn()``, called again as long as a store may be retried after its error.
+    def _with_store_retry(self, fn):
+        """Return ``fn()``, called again as long as a backend call may be retried after its error."""
+        return self._with_retry(fn, self._store_retry_deadline())
 
-        ``safe_to_retry(exc)`` replaces :meth:`exception_safe_to_retry`.
+    def _with_retry(self, fn, deadline=None):
+        """:meth:`_with_store_retry` without the time a worker gives a task's stores.
+
+        For reads of a state, which the worker also does on its event loop.
         """
-        safe_to_retry = safe_to_retry or self.exception_safe_to_retry
-        deadline = self._store_retry_deadline()
         retries = 0
         while True:
             try:
                 return fn()
             except Exception as exc:
-                if not safe_to_retry(exc):
+                if not self.exception_safe_to_retry(exc):
                     raise
                 sleep_amount = self._store_retry_sleep(exc, retries, deadline)
                 if sleep_amount is None:
@@ -920,7 +926,10 @@ class Backend:
 
     async def _awith_store_retry(self, fn):
         """Async version of _with_store_retry."""
-        deadline = self._store_retry_deadline()
+        return await self._awith_retry(fn, self._store_retry_deadline())
+
+    async def _awith_retry(self, fn, deadline=None):
+        """Async version of _with_retry."""
         retries = 0
         while True:
             try:
@@ -934,6 +943,20 @@ class Backend:
                 retries += 1
                 await asyncio.sleep(sleep_amount)
 
+    async def _aread_until(self, deadline, read):
+        """Return ``await read()``, or raise TimeoutError when the backend has not answered by ``deadline``."""
+        if deadline is None:
+            return await read()
+        limit = asyncio.timeout(max(deadline - time.monotonic(), _LAST_READ_TIMEOUT))
+        try:
+            async with limit:
+                return await read()
+        except builtins.TimeoutError as exc:
+            # That of a socket is an error of the backend.
+            if not limit.expired():
+                raise
+            raise TimeoutError("The operation timed out.") from exc
+
     def _store_retry_deadline(self):
         """Return the :func:`time.monotonic` time to stop retrying a store by, or None."""
         retry = _store_retry.get()
@@ -944,7 +967,7 @@ class Backend:
         return deadline if not_after is None else min(deadline, not_after)
 
     def _store_retry_sleep(self, exc, retries, deadline):
-        """Return the seconds to wait before the next store try, or None when no try is left.
+        """Return the seconds to wait before the next try, or None when no try is left.
 
         ``result_backend_always_retry`` allows ``result_backend_max_retries`` tries, and a
         ``deadline`` allows tries until that time too. Neither allows one past a time limit
@@ -970,7 +993,7 @@ class Backend:
             if remaining > 0:
                 sleep_amount = min(sleep_amount, _STORE_RETRY_MAX_SLEEP, remaining)
             sleep_amount = min(sleep_amount, until_limit)
-            logger.warning("Failed to store a task state: %r. Retrying in %.2fs.", exc, sleep_amount)
+            logger.warning("Result backend call failed: %r. Retrying in %.2fs.", exc, sleep_amount)
         return sleep_amount
 
     def _store_error_safe_to_retry(self, exc):
@@ -981,7 +1004,7 @@ class Backend:
 
     def forget(self, task_id):
         self._cache.pop(task_id, None)
-        self._forget(task_id)
+        self._with_store_retry(partial(self._forget, task_id))
 
     def _forget(self, task_id):
         raise NotImplementedError("backend does not implement forget.")
@@ -1036,31 +1059,14 @@ class Backend:
                 return self._cache[task_id]
             except KeyError:
                 pass
-        retries = 0
-        while True:
-            try:
-                meta = self._get_task_meta_for(task_id)
-                break
-            except Exception as exc:
-                if self.always_retry and self.exception_safe_to_retry(exc):
-                    if retries < self.max_retries:
-                        retries += 1
-
-                        # get_exponential_backoff_interval computes integers
-                        # and time.sleep accept floats for sub second sleep
-                        sleep_amount = (
-                            get_exponential_backoff_interval(
-                                self.base_sleep_between_retries_ms, retries, self.max_sleep_between_retries_ms, True
-                            )
-                            / 1000
-                        )
-                        self._sleep(sleep_amount)
-                    else:
-                        raise_with_context(
-                            BackendGetMetaError("failed to get meta", task_id=task_id),
-                        )
-                else:
-                    raise
+        try:
+            meta = self._with_retry(partial(self._get_task_meta_for, task_id))
+        except Exception as exc:
+            if self.always_retry and self.exception_safe_to_retry(exc):
+                raise_with_context(
+                    BackendGetMetaError("failed to get meta", task_id=task_id),
+                )
+            raise
 
         if cache and meta.get("status") == states.SUCCESS:
             self._cache[task_id] = meta
@@ -1081,7 +1087,7 @@ class Backend:
             bool: :const:`True` if the backend has a result for the task,
                 :const:`False` otherwise.
         """
-        return self._get_task_meta_for(task_id)["status"] != states.PENDING
+        return self._with_retry(partial(self._get_task_meta_for, task_id))["status"] != states.PENDING
 
     def reload_group_result(self, group_id):
         """Reload group result, even if it has been previously fetched."""
@@ -1095,7 +1101,7 @@ class Backend:
             except KeyError:
                 pass
 
-        meta = self._restore_group(group_id)
+        meta = self._with_store_retry(partial(self._restore_group, group_id))
         if cache and meta is not None:
             self._cache[group_id] = meta
         return meta
@@ -1108,11 +1114,11 @@ class Backend:
 
     def save_group(self, group_id, result):
         """Store the result of an executed group."""
-        return self._save_group(group_id, result)
+        return self._with_store_retry(partial(self._save_group, group_id, result))
 
     def delete_group(self, group_id):
         self._cache.pop(group_id, None)
-        return self._delete_group(group_id)
+        return self._with_store_retry(partial(self._delete_group, group_id))
 
     # --- Async methods ---
     # These default implementations use sync_to_async to wrap sync methods.
@@ -1754,6 +1760,24 @@ class BaseKeyValueStoreBackend(Backend):
         """Async version of set. Default uses sync_to_async."""
         return await sync_to_async(self.set, thread_sensitive=False)(key, value)
 
+    async def aget_task_meta(self, task_id, cache=True):
+        """Async version of get_task_meta."""
+        self._ensure_not_eager()
+        if cache:
+            try:
+                return self._cache[task_id]
+            except KeyError:
+                pass
+        try:
+            meta = await self._awith_retry(partial(self._aget_task_meta_for, task_id))
+        except Exception as exc:
+            if self.always_retry and self.exception_safe_to_retry(exc):
+                raise_with_context(BackendGetMetaError("failed to get meta", task_id=task_id))
+            raise
+        if cache and meta.get("status") == states.SUCCESS:
+            self._cache[task_id] = meta
+        return meta
+
     async def _aget_task_meta_for(self, task_id):
         """Async version of _get_task_meta_for. Default uses sync_to_async."""
         return await sync_to_async(self._get_task_meta_for, thread_sensitive=False)(task_id)
@@ -1781,7 +1805,7 @@ class BaseKeyValueStoreBackend(Backend):
         from the status: a result that was stored *as* :state:`PENDING` is
         still a stored result, and the base check would miss it.
         """
-        return bool(self.get(self.get_key_for_task(task_id)))
+        return bool(self._with_retry(partial(self.get, self.get_key_for_task(task_id))))
 
     def _restore_group(self, group_id):
         """Get task meta-data for a task by id."""

@@ -2091,7 +2091,10 @@ class test_RedisBackend_aget_many:
             for i, tid in enumerate(ids):
                 self.b.store_result(tid, i, states.SUCCESS)
 
-        assert len(await self.b.aget_many(ids, timeout=0.01, interval=0.01, on_interval=results_arrive)) == 3
+        with patch("celery.backends.valkey_redis.monotonic", return_value=0.0):
+            results = await self.b.aget_many(ids, timeout=0.01, interval=0.01, on_interval=results_arrive)
+
+        assert len(results) == 3
 
     async def test_counts_the_backend_request_against_the_timeout(self):
         clock = [0.0]

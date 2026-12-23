@@ -1265,22 +1265,9 @@ return 1
         """Async version of expire."""
         return await self.async_client.expire(key, value)
 
-    async def aget_task_meta(self, task_id, cache=True):
-        """Async version of get_task_meta."""
-        self._ensure_not_eager()
-        if cache:
-            try:
-                return self._cache[task_id]
-            except KeyError:
-                pass
-        meta = await self._aget_task_meta_for(task_id)
-        if cache and meta.get("status") == states.SUCCESS:
-            self._cache[task_id] = meta
-        return meta
-
     async def atask_result_exists(self, task_id):
         """Async version of task_result_exists, using the native async client."""
-        return bool(await self.aget(self.get_key_for_task(task_id)))
+        return bool(await self._awith_retry(partial(self.aget, self.get_key_for_task(task_id))))
 
     async def _aget_task_meta_for(self, task_id):
         """Async version of _get_task_meta_for."""
@@ -1325,7 +1312,7 @@ return 1
         deadline = None if timeout is None else monotonic() + timeout
 
         while True:
-            meta = await self.aget_task_meta(task_id)
+            meta = await self._aread_until(deadline, partial(self.aget_task_meta, task_id))
             if on_message is not None:
                 on_message(meta)
             if meta["status"] in states.READY_STATES:
@@ -1343,21 +1330,18 @@ return 1
     async def aforget(self, task_id):
         """Async version of forget."""
         self._cache.pop(task_id, None)
-        key = self.get_key_for_task(task_id)
-        await self.adelete(key)
+        await self._awith_store_retry(partial(self.adelete, self.get_key_for_task(task_id)))
 
     async def asave_group(self, group_id, result):
         """Async version of save_group."""
-        await self.aset(
-            self.get_key_for_group(group_id),
-            self.encode({"result": result.as_tuple()}),
-        )
+        encoded = self.encode({"result": result.as_tuple()})
+        await self._awith_store_retry(partial(self.aset, self.get_key_for_group(group_id), encoded))
         return result
 
     async def adelete_group(self, group_id):
         """Async version of delete_group."""
         self._cache.pop(group_id, None)
-        await self.adelete(self.get_key_for_group(group_id))
+        await self._awith_store_retry(partial(self.adelete, self.get_key_for_group(group_id)))
 
     async def arestore_group(self, group_id, cache=True):
         """Async version of restore_group.
@@ -1367,7 +1351,7 @@ return 1
         """
         meta = self._cache.get(group_id) if cache else None
         if meta is None:
-            raw = await self.aget(self.get_key_for_group(group_id))
+            raw = await self._awith_store_retry(partial(self.aget, self.get_key_for_group(group_id)))
             if not raw:
                 return None
             meta = self.decode(raw)
@@ -1412,7 +1396,8 @@ return 1
         while ids:
             keys = list(ids)
             started = monotonic()
-            values = await self.amget([self.get_key_for_task(k) for k in keys])
+            deadline = None if timeout is None else started + timeout - time_elapsed
+            values = await self._aread_until(deadline, partial(self.amget, [self.get_key_for_task(k) for k in keys]))
             r = self._mget_to_results(values, keys, READY_STATES)
             cache.update(r)
             ids.difference_update({bytes_to_str(v) for v in r})

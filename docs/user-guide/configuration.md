@@ -149,6 +149,12 @@ Workers that only write results open no `LISTEN` connection. Run any connection
 pooler in session mode rather than transaction mode if callers rely on
 `LISTEN/NOTIFY`.
 
+Each connection is checked when it leaves the pool, so one that the server
+closed in the meantime is replaced. While the server is down, a call waits up
+to 30 seconds for a connection and then raises `psycopg_pool.PoolTimeout`. A
+sync call inside a running event loop, such as `result.state` in an async view,
+blocks the loop for that time, so use `await result.aget()` there.
+
 ### Expiry
 
 | Setting | Default | Description |
@@ -171,6 +177,71 @@ also hold a `GroupResult` saved with `save()`.
 The Valkey/Redis and PostgreSQL backends read `result_failure_expires` and
 `result_chord_expires`. Other backends ignore `result_failure_expires` and
 warn when they are built.
+
+### Chord join timeout
+
+`result_chord_join_timeout` (default 3 seconds) limits how long the task that
+completes a chord waits for the results of the header. It applies to the cache
+and filesystem backends, where that task or `celery.chord_unlock` reads each
+result again. Valkey/Redis and PostgreSQL keep what the header tasks returned
+and read it in one step, so the setting does not limit that step.
+
+There it only sets the lease on the start of the body: twice the setting, at
+least 5 seconds. When the worker that starts the body dies, another copy of a
+header task can start it after the lease.
+
+### Retries during an outage
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `result_backend_always_retry` | `False` | Retry a call that fails because the backend cannot be reached |
+| `result_backend_max_retries` | no limit | Retries of one call before it raises |
+| `result_backend_base_sleep_between_retries_ms` | 10 | Milliseconds from which the wait between two retries grows |
+| `result_backend_max_sleep_between_retries_ms` | 10000 | Longest wait between two retries in milliseconds |
+
+The Valkey/Redis and PostgreSQL backends read these settings. With
+`result_backend_always_retry` and no limit, these calls wait as long as the
+backend is down:
+
+- Reading a task's state or result, with `state`, `ready()`, `get()` or
+  `await aget()`
+- `get(timeout=...)`, as its timeout only counts while the backend answers
+- `join()`, `ready()` and the other state methods of a group
+- Storing a result, and `forget()`
+- `save()`, `restore()` and `delete()` of a group
+- Sending a chord and counting its header tasks
+
+`await aget(timeout=...)` ends at its timeout, or up to a second later. A
+PostgreSQL server that accepts a query and never answers it can add 10 seconds.
+`get()` and `aget()` of a group do not retry and raise the error of the
+connection. Set `result_backend_max_retries` where a call must not wait without
+end.
+
+### TLS
+
+`rediss://` and `valkeys://` connect with TLS:
+
+```python
+app.config_from_object({
+    "result_backend": (
+        "valkeys://cache:6379/1"
+        "?ssl_cert_reqs=required&ssl_check_hostname=true&ssl_ca_certs=/etc/ssl/ca.pem"
+    ),
+})
+```
+
+| Parameter | Description |
+|-----------|-------------|
+| `ssl_cert_reqs` | `required`, `optional` or `none`. A `rediss://` URL must have it. `valkeys://` uses `required` without it |
+| `ssl_check_hostname` | Refuse a certificate that belongs to another host |
+| `ssl_ca_certs`, `ssl_certfile`, `ssl_keyfile` | Paths of the CA certificates, the client certificate and its key |
+
+Set `ssl_check_hostname=true` for `valkeys://`. valkey-py does not check the
+host name by default, so it accepts a valid certificate of another host, even
+with `ssl_cert_reqs=required`. `rediss://` uses redis-py, which checks it by
+default, but valkey-py where redis-py is not installed.
+
+The parameters also work as keys of `redis_backend_use_ssl`, a dict.
 
 ### Your own backend class
 

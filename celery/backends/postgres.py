@@ -266,12 +266,23 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             self._abandon_inherited_sync_pool_locked()
             if self._sync_pool is not None:
                 return self._sync_pool
+
+            def check(conn: Any) -> None:
+                try:
+                    ConnectionPool.check_connection(conn)
+                except Exception:
+                    # Replace all dead connections at once: the pool sleeps longer
+                    # before each next one and times out at the sixth.
+                    pool.check()
+                    raise
+
             pool = ConnectionPool(
                 self.url,
                 min_size=self._pool_min_size,
                 max_size=self._pool_max_size,
                 kwargs={"autocommit": True},
                 configure=_make_sync_configure(self._synchronous_commit),
+                check=check,
                 open=False,
                 name="celery-result",
             )
@@ -457,6 +468,9 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 conn.execute(self._sql.expire, {"key": key_str, "expires": seconds or 0.0})
 
     def task_result_exists(self, task_id: Any) -> bool:
+        return self._with_retry(partial(self._task_result_exists, task_id))
+
+    def _task_result_exists(self, task_id: Any) -> bool:
         with self._get_sync_pool().connection() as conn:
             row = conn.execute(self._sql.exists, (_id_to_str(self.get_key_for_task(task_id)),)).fetchone()
         return bool(row and row[0])
@@ -543,18 +557,6 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             else:
                 await conn.execute(self._sql.expire, {"key": key_str, "expires": seconds or 0.0})
 
-    async def aget_task_meta(self, task_id: Any, cache: bool = True) -> dict[str, Any]:
-        self._ensure_not_eager()
-        if cache:
-            try:
-                return self._cache[task_id]
-            except KeyError:
-                pass
-        meta = await self._aget_task_meta_for(task_id)
-        if cache and meta.get("status") == states.SUCCESS:
-            self._cache[task_id] = meta
-        return meta
-
     async def _aget_task_meta_for(self, task_id: Any) -> dict[str, Any]:
         meta = await self.aget(self.get_key_for_task(task_id))
         if not meta:
@@ -562,6 +564,9 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         return self.decode_result(meta)
 
     async def atask_result_exists(self, task_id: Any) -> bool:
+        return await self._awith_retry(partial(self._atask_result_exists, task_id))
+
+    async def _atask_result_exists(self, task_id: Any) -> bool:
         pool = await self._get_async_pool()
         async with pool.connection() as conn:
             cursor = await conn.execute(self._sql.exists, (_id_to_str(self.get_key_for_task(task_id)),))
@@ -570,23 +575,21 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
     async def aforget(self, task_id: Any) -> None:
         self._cache.pop(task_id, None)
-        await self.adelete(self.get_key_for_task(task_id))
+        await self._awith_store_retry(partial(self.adelete, self.get_key_for_task(task_id)))
 
     async def asave_group(self, group_id: Any, result: Any) -> Any:
-        await self.aset(
-            self.get_key_for_group(group_id),
-            self.encode({"result": result.as_tuple()}),
-        )
+        encoded = self.encode({"result": result.as_tuple()})
+        await self._awith_store_retry(partial(self.aset, self.get_key_for_group(group_id), encoded))
         return result
 
     async def adelete_group(self, group_id: Any) -> None:
         self._cache.pop(group_id, None)
-        await self.adelete(self.get_key_for_group(group_id))
+        await self._awith_store_retry(partial(self.adelete, self.get_key_for_group(group_id)))
 
     async def arestore_group(self, group_id: Any, cache: bool = True) -> Any:
         meta = self._cache.get(group_id) if cache else None
         if meta is None:
-            raw = await self.aget(self.get_key_for_group(group_id))
+            raw = await self._awith_store_retry(partial(self.aget, self.get_key_for_group(group_id)))
             if not raw:
                 return None
             meta = self.decode(raw)
@@ -868,10 +871,10 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             on_message=on_message,
             on_interval=on_interval,
         ):
-            res = remaining.pop(task_id, None)
-            if res is not None:
-                res._maybe_set_cache(meta)
-            yield task_id, meta
+            res = remaining.pop(task_id)
+            res._maybe_set_cache(meta)
+            # The id as the caller gave it, which can be a uuid.UUID.
+            yield res.id, meta
 
     # ---- waiting via LISTEN/NOTIFY with polling fallback (async) ----------
 
@@ -915,7 +918,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         deadline = None if timeout is None else time.monotonic() + timeout
         poll = self._poll_interval(timeout, interval)
 
-        meta = await self.aget_task_meta(task_id_str)
+        read = partial(self.aget_task_meta, task_id_str)
+        meta = await self._aread_until(deadline, read)
         if on_message is not None:
             on_message(meta)
         if meta["status"] in states.READY_STATES:
@@ -932,7 +936,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             state.ensure_listener()
             if state.listening:
                 waiter.reset()
-                post_meta = await self.aget_task_meta(task_id_str)
+                post_meta = await self._aread_until(deadline, read)
                 if post_meta != meta:
                     meta = post_meta
                     if on_message is not None:
@@ -960,7 +964,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 waiter.reset()
                 if not timed_out and not notified:
                     if catchup:
-                        post_meta = await self.aget_task_meta(task_id_str)
+                        post_meta = await self._aread_until(deadline, read)
                         if post_meta != meta:
                             meta = post_meta
                             if on_message is not None:
@@ -968,7 +972,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                             if meta["status"] in states.READY_STATES:
                                 return meta
                     continue
-                meta = await self.aget_task_meta(task_id_str)
+                meta = await self._aread_until(deadline, read)
                 if on_message is not None:
                     on_message(meta)
                 if meta["status"] in states.READY_STATES:
@@ -1011,7 +1015,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
         deadline = None if timeout is None else time.monotonic() + timeout
         keys = list(ids)
-        ready = self._mget_to_results(await self.amget([self.get_key_for_task(k) for k in keys]), keys, READY_STATES)
+        values = await self._aread_until(deadline, partial(self.amget, [self.get_key_for_task(k) for k in keys]))
+        ready = self._mget_to_results(values, keys, READY_STATES)
         cache.update(ready)
         ids.difference_update({_id_to_str(v) for v in ready})
         for key, value in ready.items():
@@ -1038,9 +1043,10 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
         async def _collect_ready() -> None:
             poll_keys = list(ids)
-            found = self._mget_to_results(
-                await self.amget([self.get_key_for_task(k) for k in poll_keys]), poll_keys, READY_STATES
+            values = await self._aread_until(
+                deadline, partial(self.amget, [self.get_key_for_task(k) for k in poll_keys])
             )
+            found = self._mget_to_results(values, poll_keys, READY_STATES)
             cache.update(found)
             for key, value in found.items():
                 key_str = _id_to_str(key)
@@ -1138,10 +1144,9 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 on_interval=on_interval,
             )
             for task_id, meta in many_results:
-                res = remaining.get(task_id)
-                if res is not None:
-                    res._maybe_set_cache(meta)
-                all_results.append((task_id, meta))
+                res = remaining.pop(task_id)
+                res._maybe_set_cache(meta)
+                all_results.append((res.id, meta))
 
         return all_results
 
@@ -1588,12 +1593,22 @@ class _LoopState:
                 raise PoolClosed("The PostgreSQL result backend has been closed.")
             if self._pool is not None:
                 return self._pool
+
+            async def check(conn: Any) -> None:
+                try:
+                    await AsyncConnectionPool.check_connection(conn)
+                except Exception:
+                    # All dead connections at once, as in _get_sync_pool.
+                    await pool.check()
+                    raise
+
             pool = AsyncConnectionPool(
                 self._backend.url,
                 min_size=self._backend._pool_min_size,
                 max_size=self._backend._pool_max_size,
                 kwargs={"autocommit": True},
                 configure=_make_async_configure(self._backend._synchronous_commit),
+                check=check,
                 open=False,
                 name="celery-result",
             )
