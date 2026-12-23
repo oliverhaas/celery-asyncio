@@ -724,8 +724,9 @@ class test_crontab_from_string:
     def test_every_minute_on_sunday(self):
         assert crontab.from_string("* * * * SUN") == crontab(day_of_week="SUN")
 
-    def test_once_per_month(self):
-        assert crontab.from_string("0 8 5 * *") == crontab(minute=0, hour=8, day_of_month=5)
+    @pytest.mark.parametrize("expression", ["0 8 5 * *", " 0  8\t5 * * "])
+    def test_once_per_month(self, expression):
+        assert crontab.from_string(expression) == crontab(minute=0, hour=8, day_of_month=5)
 
     def test_invalid_crontab_string(self):
         with pytest.raises(ValueError):
