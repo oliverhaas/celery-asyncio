@@ -25,16 +25,14 @@ class Mingle(bootsteps.StartStopStep):
 
     label = "Mingle"
     requires = (Events,)
-    compatible_transports = {"amqp", "redis", "gcpubsub"}
+    compatible_transports = {"amqp", "redis", "gcpubsub", "postgresql"}
 
     def __init__(self, c, without_mingle=False, **kwargs):
         self.enabled = not without_mingle and self.compatible_transport(c.app)
         super().__init__(c, without_mingle=without_mingle, **kwargs)
 
     def compatible_transport(self, app):
-        conninfo = app.connection_for_read()
-        driver_type = conninfo.transport.driver_type if conninfo.transport else conninfo._scheme
-        return driver_type in self.compatible_transports
+        return app.connection_for_read().driver_type in self.compatible_transports
 
     async def start(self, c):
         await self.sync(c)

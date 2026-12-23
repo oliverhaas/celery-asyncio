@@ -220,7 +220,7 @@ run in parallel.
 
 `worker_concurrency` and `-c` are accepted for compatibility with upstream Celery
 and size the prefetch count, but the asyncio pool does not read them for capacity.
-Left unset, the concurrency is the pool's slots,
+Left unset, or set to `"auto"`, the concurrency is the pool's slots,
 `worker_loop_workers × worker_loop_concurrency + worker_sync_workers`.
 
 ## Worker settings

@@ -10,6 +10,7 @@ from kombu import Exchange
 __all__ = (
     "Event",
     "event_exchange",
+    "get_driver_type",
     "get_exchange",
     "group_from",
     "worker_exchange",
@@ -50,6 +51,11 @@ def group_from(type):
     return type.split("-", 1)[0]
 
 
+def get_driver_type(conn):
+    """Get the kind of broker of a connection, or of an object that only has its ``transport``."""
+    return getattr(conn.transport, "driver_type", None) or conn.driver_type
+
+
 def get_exchange(conn, name=EVENT_EXCHANGE_NAME):
     """Get exchange used for sending events.
 
@@ -62,8 +68,7 @@ def get_exchange(conn, name=EVENT_EXCHANGE_NAME):
         (from topic -> fanout).
     """
     ex = copy(event_exchange)
-    driver_type = conn.transport.driver_type if conn.transport else getattr(conn, "_scheme", "")
-    if driver_type in {"redis", "gcpubsub"}:
+    if get_driver_type(conn) in {"redis", "gcpubsub"}:
         # quick hack for Issue #436
         ex.type = "fanout"
     if name != ex.name:

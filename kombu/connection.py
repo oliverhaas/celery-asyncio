@@ -486,6 +486,11 @@ class Connection:
         return _get_transport_class(self._scheme)
 
     @property
+    def driver_type(self) -> str:
+        """The kind of broker, the same for all its URL schemes and known before connecting."""
+        return getattr(self._transport_cls, "driver_type", self._scheme)
+
+    @property
     def connection_errors(self) -> tuple[type[Exception], ...]:
         """Tuple of connection exceptions.
 

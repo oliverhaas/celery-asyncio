@@ -8,7 +8,7 @@ from uuid import uuid4
 from collections import deque
 from contextlib import suppress
 from functools import partial
-from time import monotonic
+from time import monotonic, time
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
@@ -30,6 +30,7 @@ from celery.contrib.testing.mocks import ContextMock
 from celery.exceptions import RestartFreqExceeded, WorkerShutdown, WorkerTerminate
 from celery.utils.collections import LimitedSet
 from celery.utils.scheduling import Timer
+from celery.utils.time import utcoffset
 from celery.worker import background, loops
 from celery.worker import state as worker_state
 from celery.worker.consumer.connection import Connection
@@ -1227,8 +1228,23 @@ class test_Evloop:
 def _amqp_connection():
     connection = ContextMock(name="Connection")
     connection.return_value = ContextMock(name="connection")
-    connection.return_value.transport.driver_type = "amqp"
+    connection.return_value.driver_type = "amqp"
     return connection
+
+
+@pytest.mark.parametrize(
+    ("url", "with_gossip"),
+    [
+        *((f"{scheme}://", True) for scheme in ("amqp", "amqps", "redis", "rediss", "valkey", "valkeys")),
+        *((f"{scheme}://", False) for scheme in ("postgres", "postgresql", "postgresql+psycopg")),
+    ],
+)
+def test_mingle_and_gossip_run_on_every_url_of_their_brokers(url, with_gossip):
+    c = Mock(hostname="worker@example.com")
+    c.app.connection_for_read.return_value = KombuConnection(url)
+
+    assert Mingle(c).enabled
+    assert Gossip(c).enabled is with_gossip
 
 
 class test_Gossip:
@@ -1524,6 +1540,33 @@ class test_Gossip:
         g = deliver_from_fanout(event)
 
         g.event_handlers[type_.replace("-", ".")].assert_called_once_with(event)
+
+    async def test_the_clock_of_a_worker_in_another_time_zone_is_not_taken_for_wrong(self):
+        c = self.Consumer(hostname="me@x.com")
+        c.app.connection_for_read = _amqp_connection()
+        c.app.events = self.app.events
+        g = Gossip(c)
+        [consumer] = g.get_consumers(Mock(name="channel"))
+        sent_at = time()
+        message = Message(
+            body=json.dumps(
+                {
+                    "type": "worker-heartbeat",
+                    "hostname": "other@x.com",
+                    "timestamp": sent_at,
+                    "utcoffset": utcoffset() + 9,
+                }
+            ),
+            content_type="application/json",
+            content_encoding="utf-8",
+            delivery_info={"exchange": "celeryev", "routing_key": "worker.heartbeat"},
+            headers={"hostname": "other@x.com"},
+            accept={"json"},
+        )
+
+        await consumer._on_message(None, message)
+
+        assert g.state.workers["other@x.com"].timestamp == sent_at
 
     async def test_with_a_fanout_exchange_gossip_gets_the_worker_events_and_a_monitor_each_event_once(
         self, monkeypatch

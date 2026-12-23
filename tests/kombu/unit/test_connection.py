@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from kombu import Connection
+from kombu.connection import TRANSPORT_REGISTRY
 from kombu.exceptions import ConnectionError
 from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.eventloop import default_loop_runner
@@ -251,6 +252,12 @@ class test_Connection:
             info = conn.info()
             assert info["is_connected"] is True
             assert info["driver_type"] == "memory"
+
+    @pytest.mark.parametrize(("transport", "driver_type"), [(MemoryTransport, "memory"), (object, "custom")])
+    def test_driver_type_is_known_before_connecting(self, monkeypatch, transport, driver_type):
+        monkeypatch.setitem(TRANSPORT_REGISTRY, "custom", transport)
+
+        assert Connection("custom://").driver_type == driver_type
 
 
 class test_sync_context_manager:

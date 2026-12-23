@@ -5,6 +5,7 @@ import time
 from unittest.mock import Mock, call
 
 import pytest
+from kombu import Connection
 from kombu.utils.eventloop import default_loop_runner
 
 from celery.events import Event
@@ -614,6 +615,13 @@ def test_get_exchange_redis_type():
     ex = event.get_exchange(conn)
     assert ex.type == "fanout"
     assert ex.name == event.EVENT_EXCHANGE_NAME
+
+
+@pytest.mark.parametrize("scheme", ["redis", "rediss", "valkey", "valkeys"])
+def test_get_exchange_of_each_redis_scheme(scheme):
+    from celery.events import event
+
+    assert event.get_exchange(Connection(f"{scheme}://")).type == "fanout"
 
 
 def test_get_exchange_custom_name():

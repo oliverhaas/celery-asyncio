@@ -80,11 +80,7 @@ class Gossip(bootsteps.ConsumerStep):
         super().__init__(c, **kwargs)
 
     def compatible_transport(self, app):
-        # Check transport compatibility without connecting.
-        # Use the connection info's scheme to determine transport type.
-        conninfo = app.connection_for_read()
-        driver_type = conninfo.transport.driver_type if conninfo.transport else conninfo._scheme
-        return driver_type in self.compatible_transports
+        return app.connection_for_read().driver_type in self.compatible_transports
 
     def election(self, id, topic, action=None):
         self.consensus_replies[id] = []
@@ -191,7 +187,7 @@ class Gossip(bootsteps.ConsumerStep):
             Consumer(
                 channel,
                 queues=[ev.queue],
-                on_message=partial(self.on_message, ev.event_from_message),
+                on_message=partial(self.on_message, partial(ev.event_from_message, localize=False)),
                 accept=ev.accept,
                 no_ack=True,
             )

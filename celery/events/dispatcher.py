@@ -17,7 +17,7 @@ from celery.utils.log import get_logger
 from celery.utils.nodenames import anon_nodename
 from celery.utils.time import utcoffset
 
-from .event import Event, get_exchange, group_from, worker_exchange
+from .event import Event, get_driver_type, get_exchange, group_from, worker_exchange
 
 __all__ = ("EventDispatcher",)
 
@@ -106,8 +106,7 @@ class EventDispatcher:
         self.enabled = enabled
         conninfo = self.connection or self.app.connection_for_write()
         self.exchange = get_exchange(conninfo, name=self.app.conf.event_exchange)
-        driver_type = conninfo.transport.driver_type if conninfo.transport else getattr(conninfo, "_scheme", "")
-        if driver_type in self.DISABLED_TRANSPORTS:
+        if get_driver_type(conninfo) in self.DISABLED_TRANSPORTS:
             self.enabled = False
         if self.enabled:
             self.enable()

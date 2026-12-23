@@ -475,6 +475,12 @@ class test_WorkController_pool_sizing:
 
         assert self.create_worker(concurrency=None, loop_workers=4, loop_concurrency=25).concurrency == 8
 
+    @pytest.mark.parametrize(("argument", "setting"), [(None, "auto"), ("auto", None), ("auto", 8)])
+    def test_an_auto_concurrency_is_the_slot_count(self, argument, setting):
+        self.app.conf.worker_concurrency = setting
+
+        assert self.create_worker(concurrency=argument, loop_workers=4, loop_concurrency=25).concurrency == 101
+
     def test_a_pool_of_another_kind_defaults_to_the_cpu_count(self):
         class OtherPool(BasePool):
             pass

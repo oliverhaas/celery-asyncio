@@ -9,7 +9,7 @@ import sys
 
 import click
 from click import ParamType
-from click.types import StringParamType
+from click.types import IntParamType, StringParamType
 
 from celery import concurrency
 from celery.bin.base import COMMA_SEPARATED_LIST, LOG_LEVEL, CeleryDaemonCommand, CeleryOption, handle_preload_options
@@ -66,7 +66,17 @@ class Hostname(StringParamType):
         return host_format(default_nodename(value))
 
 
+class Concurrency(IntParamType):
+    """Concurrency option: a number, or "auto" for the size of the pool."""
+
+    def convert(self, value, param, ctx):
+        if value == "auto":
+            return value
+        return super().convert(value, param, ctx)
+
+
 CELERY_BEAT = CeleryBeat()
+CONCURRENCY = Concurrency()
 WORKERS_POOL = WorkersPool()
 HOSTNAME = Hostname()
 
@@ -219,13 +229,13 @@ def exit_past_stuck_threads(pool, exitcode):
 @click.option(
     "-c",
     "--concurrency",
-    type=int,
+    type=CONCURRENCY,
     metavar="<concurrency>",
     callback=lambda ctx, _, value: value or ctx.obj.app.conf.worker_concurrency,
     cls=CeleryOption,
     help_group="Pool Options",
     help="Concurrency the prefetch count is based on. The asyncio pool takes its size from --loop-workers, "
-    "--loop-concurrency and --sync-workers, and this defaults to that size.",
+    "--loop-concurrency and --sync-workers, and this defaults to that size, as does 'auto'.",
 )
 @click.option(
     "-P",

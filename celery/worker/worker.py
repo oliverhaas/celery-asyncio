@@ -363,6 +363,8 @@ class WorkController:
         self.logfile = logfile
 
         self.concurrency = either("worker_concurrency", concurrency)
+        if self.concurrency == "auto":
+            self.concurrency = None  # as unset: the pool's slots
         self.task_events = either("worker_send_task_events", task_events)
         self.pool_cls = either("worker_pool", pool, pool_cls)
         self.consumer_cls = either("worker_consumer", consumer_cls)
