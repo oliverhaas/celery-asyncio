@@ -1357,6 +1357,22 @@ class test_tasks(TasksCase):
         mytask.trail = False
         mytask.add_trail("foo")
 
+    @pytest.mark.parametrize(
+        ("request_ignores", "store_errors", "children"),
+        [(None, False, []), (True, False, []), (False, False, ["foo"]), (None, True, ["foo"])],
+    )
+    def test_add_trail_of_a_task_that_ignores_its_result(self, request_ignores, store_errors, children):
+        @self.app.task(shared=False, ignore_result=True, store_errors_even_if_ignored=store_errors)
+        def mytask():
+            pass
+
+        mytask.push_request(**({} if request_ignores is None else {"ignore_result": request_ignores}))
+        try:
+            assert mytask.add_trail("foo") == "foo"
+            assert mytask.request.children == children
+        finally:
+            mytask.pop_request()
+
     def test_repr_v2_compat(self):
         self.mytask.__v2_compat__ = True
         assert "v2 compatible" in repr(self.mytask)
