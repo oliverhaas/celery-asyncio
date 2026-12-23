@@ -3,6 +3,7 @@
 import pickle
 import sys
 from datetime import UTC, datetime
+from importlib import import_module
 from types import ModuleType
 from unittest.mock import patch
 
@@ -475,3 +476,20 @@ def signals_for_one_task():
         }
 
     return {"sender=": with_app(program)}
+
+
+@row("old modules")
+def old_modules():
+    def program(app):
+        task = register(app, add)
+        with sent_messages() as sent:
+            import_module("celery.execute").send_task("tasks.add", (1, 2))
+        return {
+            "celery.execute": brief_messages(sent),
+            "celery.log": import_module("celery.log").get_default_logger().name,
+            "celery.messaging": type(import_module("celery.messaging").establish_connection()).__name__,
+            "celery.registry": import_module("celery.registry").tasks.get("tasks.add") is task,
+            "celery.utils.iso8601": str(import_module("celery.utils.iso8601").parse_iso8601("2031-01-02T03:04:05Z")),
+        }
+
+    return {"a program": with_app(program)}

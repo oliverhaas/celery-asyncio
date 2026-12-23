@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from .message import Message
     from .transport.base import Channel
 
-__all__ = ("Consumer", "Producer")
+__all__ = ("Consumer", "Exchange", "Producer", "Queue")
 
 
 async def _maybe_await(result: Any) -> Any:

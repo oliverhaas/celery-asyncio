@@ -154,6 +154,8 @@ class ScheduleEntry:
     def default_now(self):
         return self.schedule.now() if self.schedule else self.app.now()
 
+    _default_now = default_now  # compat
+
     def _next_instance(self, last_run_at=None):
         """Return new instance, with date and count fields updated."""
         return self.__class__(
@@ -164,7 +166,7 @@ class ScheduleEntry:
             )
         )
 
-    __next__ = _next_instance
+    __next__ = next = _next_instance
 
     def __reduce__(self):
         return self.__class__, (

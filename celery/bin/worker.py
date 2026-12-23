@@ -70,8 +70,8 @@ class Concurrency(IntParamType):
     """Concurrency option: a number, or "auto" for the size of the pool."""
 
     def convert(self, value, param, ctx):
-        if value == "auto":
-            return value
+        if isinstance(value, str) and value.strip().lower() == "auto":
+            return "auto"
         return super().convert(value, param, ctx)
 
 

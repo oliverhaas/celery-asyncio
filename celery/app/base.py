@@ -1974,3 +1974,6 @@ class Celery:
                 return timezone.utc
             return timezone.local
         return timezone.get_timezone(conf.timezone)
+
+
+App = Celery  # XXX compat

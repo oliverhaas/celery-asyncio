@@ -20,12 +20,14 @@ from kombu.exceptions import OperationalError
 
 from . import row, settle, with_app
 from .messages import sent_messages
+from .settings import add, register
 from .signals import describe
 
 ASYNC_RESULT = "celery.result.AsyncResult"
 RESULT_SET = "celery.result.ResultSet"
 GROUP_RESULT = "celery.result.GroupResult"
 EAGER_RESULT = "celery.result.EagerResult"
+TASK = "celery.app.task.Task"
 SOON = {"timeout": 0.01, "interval": 0.002}
 
 
@@ -497,3 +499,24 @@ def exceptions_of_celery():
     return {
         name: with_app(lambda app, error=error: program(error)) for name, error in {**celery_errors, **retries}.items()
     }
+
+
+@row("old names of methods", about=[TASK, ASYNC_RESULT, EAGER_RESULT, RESULT_SET])
+def old_names_of_methods():
+    def program(app):
+        task = register(app, add)
+        store(app.backend, "failed", states.FAILURE, KeyError("boom"))
+        results = {
+            "AsyncResult": app.AsyncResult("failed"),
+            "EagerResult": EagerResult("eager", KeyError("boom"), states.FAILURE),
+            "ResultSet": app.ResultSet([app.AsyncResult("failed")]),
+        }
+        return {
+            "wait": {kind: seen(results[kind].wait, **SOON) for kind in ("AsyncResult", "EagerResult")},
+            "maybe_reraise": {kind: seen(result.maybe_reraise) for kind, result in results.items()},
+            "subtask": dict(task.subtask((1, 2), countdown=3)),
+            "subtask_from_request": repr(task.subtask_from_request(Context(id="1", args=[1], kwargs={"y": 2}))),
+            "get_status": app.backend.get_status("failed"),
+        }
+
+    return {"a program": with_app(program)}

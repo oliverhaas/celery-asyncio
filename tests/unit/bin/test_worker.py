@@ -115,7 +115,7 @@ def test_pool_sizing_flags_reach_the_worker(flag, attribute, cli_runner: CliRunn
 
 
 @pytest.mark.usefixtures("logging_already_set_up")
-@pytest.mark.parametrize(("argument", "expected"), [("3", 3), ("auto", 11)])
+@pytest.mark.parametrize(("argument", "expected"), [("3", 3), ("auto", 11), (" AUTO", 11)])
 def test_the_concurrency_flag_takes_a_number_or_auto(argument, expected, cli_runner: CliRunner, restore_app_conf):
     assert run_worker(cli_runner, ["-c", argument]).concurrency == expected
 

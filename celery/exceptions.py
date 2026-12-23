@@ -42,6 +42,7 @@ __all__ = (
     "QueueNotFound",
     "IncompleteStream",
     "NotRegistered",
+    "AlreadyRegistered",
     "TimeoutError",
     "MaxRetriesExceededError",
     "TaskRevokedError",
@@ -181,6 +182,9 @@ class Reject(TaskPredicate):
         return f"reject requeue={self.requeue}: {self.reason}"
 
 
+RetryTaskError = Retry  # XXX compat
+
+
 class ImproperlyConfigured(CeleryError):
     """Celery is somehow improperly configured."""
 
@@ -206,6 +210,12 @@ class NotRegistered(KeyError, TaskError):
 
     def __repr__(self):
         return UNREGISTERED_FMT.format(self)
+
+
+class AlreadyRegistered(TaskError):
+    """The task is already registered."""
+
+    # XXX Unused
 
 
 class TimeoutError(TaskError):
@@ -245,6 +255,9 @@ class WorkerTerminate(SystemExit):
     """Signals that the worker should terminate immediately."""
 
 
+SystemTerminate = WorkerTerminate  # XXX compat
+
+
 class WorkerShutdown(SystemExit):
     """Signals that the worker should perform a warm shutdown."""
 
@@ -253,9 +266,15 @@ class WorkerShutdown(SystemExit):
 class SoftTimeLimitExceeded(Exception):
     """The soft time limit has been exceeded."""
 
+    def __str__(self):
+        return f"SoftTimeLimitExceeded{self.args}"
+
 
 class TimeLimitExceeded(Exception):
     """The time limit has been exceeded."""
+
+    def __str__(self):
+        return f"TimeLimitExceeded{self.args}"
 
 
 class WorkerLostError(Exception):

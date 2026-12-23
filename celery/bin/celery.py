@@ -45,9 +45,29 @@ Unable to load celery application.
 
 _PLUGINS = entry_points(group="celery.commands")
 
+# Commands of Celery that are not here, and what to do instead.
+_REMOVED_COMMANDS = {
+    "amqp": "Use the tools of the broker, such as rabbitmqadmin.",
+    "events": "Use Flower, or read the events with app.events.Receiver().",
+    "graph": "Nothing replaces it.",
+    "logtool": "Nothing replaces it.",
+    "migrate": "Use the tools of the broker, such as the shovel plugin of RabbitMQ.",
+    "multi": "Start each worker from a service manager such as systemd, or with `celery worker --detach`.",
+    "shell": "Start python and import your app.",
+    "upgrade": "Run it in Celery, before the switch to celery-asyncio.",
+}
+
+
+class _Commands(DYMGroup):
+    def resolve_command(self, ctx, args):
+        name = args[0]
+        if name in _REMOVED_COMMANDS and self.get_command(ctx, name) is None:
+            ctx.fail(f"celery-asyncio has no `celery {name}`. {_REMOVED_COMMANDS[name]}")
+        return super().resolve_command(ctx, args)
+
 
 @with_plugins(_PLUGINS)
-@click.group(cls=DYMGroup, invoke_without_command=True)
+@click.group(cls=_Commands, invoke_without_command=True)
 @click.option(
     "-A",
     "--app",

@@ -170,7 +170,6 @@ NAMESPACES = Namespace(
         ),
         chord_expires=Option(None, type="float"),
         failure_expires=Option(None, type="float"),
-        persistent=Option(None, type="bool"),
         extended=Option(False, type="bool"),
         serializer=Option("json"),
         backend_transport_options=Option({}, type="dict"),
@@ -256,7 +255,7 @@ NAMESPACES = Namespace(
         cancel_long_running_tasks_on_connection_loss=Option(False, type="bool"),
         soft_shutdown_timeout=Option(0.0, type="float"),
         enable_soft_shutdown_on_idle=Option(False, type="bool"),
-        concurrency=Option(None, type="int"),
+        concurrency=Option(None, type="any"),  # a number, or "auto"
         consumer=Option("celery.worker.consumer:Consumer", type="string"),
         direct=Option(False, type="bool", old={"celery_worker_direct"}),
         disable_rate_limits=Option(
@@ -377,6 +376,7 @@ _REMOVED_NAMESPACES = Namespace(
         "there is no AMQP or RPC result backend; remove it",
         "exchange",
         "exchange_type",
+        "persistent",
         __old__=old_ns("celery_result"),
     ),
     security=_removed(

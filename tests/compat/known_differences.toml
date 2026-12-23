@@ -106,7 +106,6 @@ celery.concurrency.base.BasePool.{forking_enable,is_green,uses_semaphore}: gone
 celery.concurrency.{asynpool,eventlet,gevent,prefork,solo,thread}: module gone
 celery.contrib.testing.worker.start_worker: default of pool: 'solo' -> 'asyncio'
 celery.fixups.django.DjangoWorkerFixup.on_worker_process_init: gone
-celery.maybe_patch_concurrency: gone
 celery.platforms.DaemonContext.__init__: parameter after_forkers gone, swallowed by **kwargs
 celery.platforms.DaemonContext.after_forkers: gone
 celery.utils.debug.blockdetection: gone
@@ -255,7 +254,8 @@ reason = "A connection belongs to the loop that opened it, so there is nothing t
 docs = "getting-started/migration.md#Removed settings"
 api = '''
 celery.app.amqp.AMQP.{producer_pool,publisher_pool,send_task_message}: gone
-celery.app.base.Celery.{connection_or_acquire,pool,producer_or_acquire,producer_pool}: gone
+celery.app.base.Celery.{connection_or_acquire,default_connection,default_producer,pool,producer_or_acquire,
+    producer_pool}: gone
 '''
 behaviour = '''
 celery beat, the scheduler [a scheduler] producer: Producer -> NoneType
@@ -416,15 +416,13 @@ celery.events.state.State.tasks_by_timestamp: gone
 celery.loaders.base.BaseLoader.{init_worker_process,on_worker_process_init}: gone
 celery.local.create_module: parameters pkg, prepare_attr gone
 celery.local.recreate_module: parameter compat_modules gone, swallowed by **kwargs
-celery.local.{COMPAT_MODULES,DEPRECATED_ATTRS,MODULE_DEPRECATED,fun_of_method,get_compat_module,getappattr,
-    reclassmethod}: gone
+celery.local.{COMPAT_MODULES,MODULE_DEPRECATED,fun_of_method,get_compat_module,reclassmethod}: gone
 celery.platforms.Signals.{arm_alarm,reset_alarm}: gone
 celery.utils.deprecated.Callable: gone
 celery.utils.dispatch.signal.Signal.send_robust: gone
 celery.utils.graph.CycleError: gone
 celery.utils.imports.load_extension_classes: gone
 celery.utils.log.iter_open_logger_fds: gone
-celery.utils.serialization.{b64decode,b64encode}: gone
 celery.utils.text.fill_paragraphs: gone
 celery.utils.threads.default_socket_timeout: gone
 '''
@@ -455,8 +453,7 @@ kombu.utils.encoding.{safe_repr,safe_str}: parameter errors gone
 kombu.utils.functional.{ChannelPromise,accepts_argument,fxrangemax,maybe_promise,promise,shufflecycle}: gone
 kombu.utils.text.{escape_regex,fmatch_best,fmatch_iter}: gone
 kombu.utils.url.{get_logger,parse_ssl_cert_reqs,parse_url,ssl_available}: gone
-kombu.utils.{EqualityDict,cached_property,emergency_dump_state,fileno,fxrange,fxrangemax,maybe_fileno,maybe_list,
-    nested,reprcall,retry_over_time}: gone
+kombu.utils.{EqualityDict,emergency_dump_state,fxrangemax,nested}: gone
 kombu.utils.{collections,div,scheduling,time}: module gone
 '''
 
@@ -656,7 +653,7 @@ celery.backends.base.BaseKeyValueStoreBackend.fallback_chord_unlock: parameter c
 [[difference]]
 cause = "Message signing"
 kind = "undecided"
-reason = "setup_security() raises NotImplementedError and says so. No page of the docs does. Bring it back, or list it as removed?"
+reason = "setup_security() raises NotImplementedError, and the migration guide lists it as removed. Bring it back?"
 api = '''
 celery.app.base.Celery.setup_security: parameters allowed_serializers, key, key_password, cert, store, digest, serializer gone, swallowed by **kwargs
 celery.app.base.DEFAULT_SECURITY_DIGEST: gone
@@ -673,7 +670,7 @@ configuration, other ways [setup_security, without keys]: raises ModuleNotFoundE
 [[difference]]
 cause = "Abortable tasks"
 kind = "undecided"
-reason = "The docstring of celery.contrib.abortable says to revoke a task instead. No page of the docs does. Bring them back, or list them as removed?"
+reason = "The migration guide says to revoke a task instead. Bring them back?"
 api = '''
 celery.contrib.abortable.{ABORTED,AbortableTask}: gone
 '''
@@ -882,42 +879,6 @@ replies to app.control.inspect() [stats] broker is_connected: new, bool
 '''
 
 [[difference]]
-cause = "New in Celery 5.7.0 and not here yet"
-kind = "undecided"
-reason = "Take them over, or say which do not apply to asyncio? 'auto' for the concurrency works, but means the size of the pool here and not the number of CPUs."
-api = '''
-celery.app.base.{W_DUPTASK,caller_stacklevel,frame_is_celery,task_callable_qualname}: gone
-celery.app.task.X_DEATH_HEADERS: gone
-celery.app.utils.sanitize_url: gone
-celery.apps.worker.SHUTDOWN_SOCKET_TIMEOUT: gone
-celery.backends.base.BaseKeyValueStoreBackend.chord_expires: gone
-celery.beat.BeatPidbox.{fanout_support,state}: gone
-celery.bin.worker.{AUTO_CONCURRENCY,is_auto_concurrency}: gone
-celery.utils.sysinfo.{AUTO_CONCURRENCY,CGROUP_ROOT,CpuBudget,PROC_SELF_CGROUP,available_cpu_count,cgroup_cpu_quota,
-    cpu_budget,is_auto_concurrency}: gone
-celery.utils.threads.bound_open_broker_sockets: gone
-celery.worker.consumer.connection.Connection.close_connection: gone
-celery.worker.consumer.consumer.COLLECT_SOCKET_TIMEOUT: gone
-celery.worker.consumer.consumer.Consumer.{call_soon_ack,qos_global,timer_entries_before_start,
-    timer_entries_registered}: gone
-celery.worker.consumer.events.reserved_requests: gone
-celery.worker.consumer.tasks.Tasks.qos_global: gone
-celery.worker.worker.SHUTDOWN_SOCKET_TIMEOUT: gone
-celery.worker.worker.WorkController.pool_start_method: gone
-kombu.exceptions.BatchPublishError: gone
-kombu.messaging.DEFAULT_BATCH_SIZE: gone
-kombu.messaging.Producer.{batch,supports_batch_publish}: gone
-'''
-settings = '''
-worker_concurrency: type any -> int
-{broker_pool_acquire_timeout,worker_pool_start_method}: gone
-'''
-commands = '''
-celery worker --concurrency: type text -> integer
-celery worker --pool-start-method: gone
-'''
-
-[[difference]]
 cause = "A broker URL has no default"
 kind = "undecided"
 reason = "Classic falls back to amqp:// and to localhost. Here an app without a broker URL and without broker_host raises ValueError, and the docs do not say so."
@@ -938,23 +899,25 @@ worker_soft_shutdown_timeout, shutdown that waits [SIGTERM]: does not wait -> wa
 [[difference]]
 cause = "rpc:// result backend"
 kind = "undecided"
-reason = "The docs do not say that it is gone, and the setting result_persistent that belongs to it is still here."
+reason = "The migration guide lists it as removed. Bring it back?"
 api = '''
 celery.app.backends.BACKEND_ALIASES[rpc]: gone
 celery.backends.rpc: module gone
 '''
+settings = '''
+result_persistent: gone
+'''
 behaviour = '''
 result_backend, class of a backend that needs a server of its own ['rpc://']: RPCBackend -> not available
-result_persistent, rpc backend [True]: True -> raises ModuleNotFoundError
-result_persistent, rpc backend [not set]: False -> raises ModuleNotFoundError
 '''
 
 [[difference]]
 cause = "The commands amqp, events, graph, logtool, migrate, multi, shell and upgrade"
 kind = "undecided"
-reason = "The migration guide says that the command line is the same. Bring some back, or list them as removed?"
+reason = "The migration guide and the error of the command say what to do instead. Bring some back?"
 api = '''
 celery.apps.multi: module gone
+celery.bin.celery.celery: value <DYMGroup> -> <_Commands>
 celery.bin.celery.{amqp,events,graph,logtool,migrate,multi,shell,upgrade}: gone
 celery.bin.{amqp,events,graph,logtool,migrate,multi,shell,upgrade}: module gone
 celery.contrib.migrate: module gone
@@ -965,55 +928,9 @@ celery {amqp,events,graph,logtool,migrate,multi,shell,upgrade}: gone
 '''
 
 [[difference]]
-cause = "Old names that Celery still offers"
-kind = "undecided"
-reason = "One line each would keep them working. Bring them back, or list them as removed?"
-api = '''
-celery.app.base.App: gone
-celery.app.base.Celery.{default_connection,default_producer}: gone
-celery.app.task.BaseTask: gone
-celery.app.task.Task.{subtask,subtask_from_request}: gone
-celery.app.utils.Settings.maybe_warn_deprecated_settings: gone
-celery.backends.base.Backend.get_status: gone
-celery.backends.base.BaseDictBackend: gone
-celery.canvas.{maybe_subtask,subtask}: gone
-celery.exceptions.{AlreadyRegistered,RetryTaskError,SystemTerminate}: gone
-celery.result.AsyncResult.{maybe_reraise,wait}: gone
-celery.result.EagerResult.wait: gone
-celery.result.ResultSet.maybe_reraise: gone
-celery.signals.task_sent: gone
-celery.utils.iso8601: module gone
-celery.utils.{gen_unique_id,get_cls_by_name,get_full_cls_name}: gone
-celery.{execute,log,messaging,registry,subtask}: gone
-kombu.BrokerConnection: gone
-kombu.connection.BrokerConnection: gone
-'''
-
-[[difference]]
-cause = "Names that a star import no longer brings"
-kind = "undecided"
-reason = "They are still there, but no longer in __all__. Nobody wrote down why."
-api = '''
-celery.platforms.{DaemonContext,fd_by_path,get_errno_name,get_fdmax,parse_gid,parse_uid,
-    pyimplementation}: no longer in __all__
-kombu.entity.maybe_delivery_mode: no longer in __all__
-kombu.messaging.{Exchange,Queue}: no longer in __all__
-kombu.utils.uuid: no longer in __all__
-'''
-
-[[difference]]
-cause = "Signals of the pools that are gone"
-kind = "undecided"
-reason = "They could never be sent here, but importing them fails. Keep the names as signals that are never sent?"
-api = '''
-celery.signals.{eventlet_pool_apply,eventlet_pool_postshutdown,eventlet_pool_preshutdown,eventlet_pool_started,
-    worker_before_create_process}: gone
-'''
-
-[[difference]]
 cause = "Remote debugger and Sphinx extension"
 kind = "undecided"
-reason = "Removed without a word in the docs."
+reason = "The migration guide lists them as removed. Bring them back?"
 api = '''
 celery.apps.worker.install_rdb_handler: gone
 celery.contrib.{rdb,sphinx}: module gone
@@ -1127,9 +1044,85 @@ kombu.{connections,producers,uuid}: gone
 '''
 
 [[difference]]
-cause = "Values and helpers that differ in a detail"
+cause = "Helpers of kombu that are gone without a word in the docs"
 kind = "undecided"
-reason = "Nobody wrote down why. A look is enough: accept them all, or name those to repair."
+reason = "Are they part of the promise? If not, one line in the migration guide settles all of them."
+api = '''
+kombu.compression.brotli: gone
+kombu.message.IS_PYPY: gone
+kombu.serialization.prepare_accept_content: parameter name_to_type gone
+kombu.utils.{amq_manager,eventio}: module gone
+'''
+
+[[difference]]
+cause = "Helpers inside Celery that are gone"
+kind = "deliberate"
+reason = "No package that builds on Celery uses them, as far as we could find. The guide has a table of what to use instead."
+docs = "getting-started/migration.md#Names that are gone"
+api = '''
+celery.app.utils.Settings.maybe_warn_deprecated_settings: gone
+celery.backends.base.Backend.on_backend_retryable_error: gone
+celery.backends.base.DisabledBackend.get_task_meta_for: gone
+celery.beat.Scheduler.connection: gone
+celery.events.dispatcher.EventDispatcher.publisher: gone
+celery.events.state.PYPY: gone
+celery.events.state.State.{task_event,worker_event}: gone
+celery.fixups.django.DjangoWorkerFixup.worker: gone
+celery.platforms.DaemonContext.redirect_to_null: gone
+celery.platforms.{DAEMON_WORKDIR,EX_USAGE,PIDFile,SIGMAP,SIGNAMES,get_signal,ignore_signal,initgroups,
+    install_signal_handler,reset_signal,set_pdeathsig,setgid,setgroups,setuid,signal_name}: gone
+celery.signals.task_sent: gone
+celery.utils.annotations: module gone
+celery.utils.collections.{BufferMap,Evictable,Messagebuffer}: gone
+celery.utils.debug.signals: gone
+celery.utils.iso8601.{ISO8601_REGEX,TIMEZONE_REGEX}: gone
+celery.utils.sysinfo.df: gone
+celery.utils.term.ITERM_PROFILE: gone
+celery.utils.threads.LocalStack.{__call__,__class_getitem__}: gone
+celery.utils.threads.USE_FAST_LOCALS: gone
+'''
+
+[[difference]]
+cause = "New in Celery 5.7.0, for parts that are not here"
+kind = "deliberate"
+reason = "They serve blocking sockets, the timers of the hub, the prefork pool and the producer pool, or are the insides of a fix that is made differently here."
+docs = "getting-started/migration.md#Names that are gone"
+api = '''
+celery.app.base.{W_DUPTASK,caller_stacklevel,frame_is_celery,task_callable_qualname}: gone
+celery.app.task.X_DEATH_HEADERS: gone
+celery.app.utils.sanitize_url: gone
+celery.apps.worker.SHUTDOWN_SOCKET_TIMEOUT: gone
+celery.backends.base.BaseKeyValueStoreBackend.chord_expires: gone
+celery.beat.BeatPidbox.{fanout_support,state}: gone
+celery.bin.worker.{AUTO_CONCURRENCY,is_auto_concurrency}: gone
+celery.utils.sysinfo.{AUTO_CONCURRENCY,CGROUP_ROOT,CpuBudget,PROC_SELF_CGROUP,available_cpu_count,cgroup_cpu_quota,
+    cpu_budget,is_auto_concurrency}: gone
+celery.utils.threads.bound_open_broker_sockets: gone
+celery.worker.consumer.connection.Connection.close_connection: gone
+celery.worker.consumer.consumer.COLLECT_SOCKET_TIMEOUT: gone
+celery.worker.consumer.consumer.Consumer.{call_soon_ack,qos_global,timer_entries_before_start,
+    timer_entries_registered}: gone
+celery.worker.consumer.events.reserved_requests: gone
+celery.worker.consumer.tasks.Tasks.qos_global: gone
+celery.worker.worker.SHUTDOWN_SOCKET_TIMEOUT: gone
+celery.worker.worker.WorkController.pool_start_method: gone
+kombu.exceptions.BatchPublishError: gone
+kombu.messaging.DEFAULT_BATCH_SIZE: gone
+kombu.messaging.Producer.{batch,supports_batch_publish}: gone
+'''
+settings = '''
+{broker_pool_acquire_timeout,worker_pool_start_method}: gone
+'''
+commands = '''
+celery worker --concurrency: type text -> integer
+celery worker --pool-start-method: gone
+'''
+
+[[difference]]
+cause = "Values and helpers that differ in a detail"
+kind = "deliberate"
+reason = "Classic Celery has a slip here, or nobody can depend on the detail."
+docs = "getting-started/migration.md#Small details"
 api = '''
 celery.backends.asynchronous.AsyncBackendMixin.iter_native: positional order: self, result, no_ack -> self, result, timeout, interval, no_ack, on_message, on_interval
 celery.backends.asynchronous.AsyncBackendMixin.wait_for_pending: positional order: self, result, callback, propagate -> self, result, timeout, interval, callback, propagate, on_interval, on_message
@@ -1157,51 +1150,10 @@ celery call --expires: type iso-86091 or float -> iso-8601 or float
 '''
 behaviour = '''
 an entry of the schedule [an entry] repr: <ScheduleEntry: a tasks.add(1, y=2) <freq: 30.00 seconds> -> <ScheduleEntry: a tasks.add(1, y=2) <freq: 30.00 seconds>>
-exceptions of Celery [SoftTimeLimitExceeded] {as made,pickled} str: SoftTimeLimitExceeded(3,) -> 3
-exceptions of Celery [TimeLimitExceeded] {as made,pickled} str: TimeLimitExceeded(3,) -> 3
-exceptions that reach the caller [every case] SoftTimeLimitExceeded str: SoftTimeLimitExceeded(3,) -> 3
-exceptions that reach the caller [every case] TimeLimitExceeded str: TimeLimitExceeded(3,) -> 3
 messages from a producer to a consumer [a dict] property priority: gone
 task_default_delivery_mode, message of a task at the broker [every case] priority: gone
 the configuration as text and as a table [an app] {humanize,table} broker_url: 'amqp://user:********@example:5672//' -> 'amqp://user:********@example//'
 the configuration as text and as a table [an app] {humanize,table} result_backend: 'cache+memory://' -> 'cache+memory:///'
 the content of messages, encoding and trust [pickle, accepted by its name]: raises ContentDisallowed -> ['list', 'list(1)']
-the loader [the loader of an app] cmdline_config_parser worker_concurrency: '5' -> 5
 what sets of results can do [a set] then: [] -> [2]
-'''
-
-[[difference]]
-cause = "Helpers of celery that are gone without a word in the docs"
-kind = "undecided"
-reason = "Are they part of the promise? If not, one line in the migration guide settles all of them."
-api = '''
-celery.backends.base.Backend.on_backend_retryable_error: gone
-celery.backends.base.DisabledBackend.get_task_meta_for: gone
-celery.beat.ScheduleEntry.next: gone
-celery.beat.Scheduler.connection: gone
-celery.events.dispatcher.EventDispatcher.publisher: gone
-celery.events.state.PYPY: gone
-celery.events.state.State.{task_event,worker_event}: gone
-celery.fixups.django.DjangoWorkerFixup.worker: gone
-celery.platforms.DaemonContext.redirect_to_null: gone
-celery.platforms.{DAEMON_WORKDIR,EX_USAGE,PIDFile,SIGMAP,SIGNAMES,get_signal,ignore_signal,initgroups,
-    install_signal_handler,reset_signal,set_pdeathsig,setgid,setgroups,setuid,signal_name}: gone
-celery.utils.annotations: module gone
-celery.utils.collections.{BufferMap,Evictable,Messagebuffer}: gone
-celery.utils.debug.signals: gone
-celery.utils.sysinfo.df: gone
-celery.utils.term.ITERM_PROFILE: gone
-celery.utils.threads.LocalStack.{__call__,__class_getitem__}: gone
-celery.utils.threads.USE_FAST_LOCALS: gone
-'''
-
-[[difference]]
-cause = "Helpers of kombu that are gone without a word in the docs"
-kind = "undecided"
-reason = "Are they part of the promise? If not, one line in the migration guide settles all of them."
-api = '''
-kombu.compression.brotli: gone
-kombu.message.IS_PYPY: gone
-kombu.serialization.prepare_accept_content: parameter name_to_type gone
-kombu.utils.{amq_manager,eventio}: module gone
 '''

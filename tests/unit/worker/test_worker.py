@@ -480,12 +480,16 @@ class test_WorkController_pool_sizing:
 
         assert worker.consumer.initial_prefetch_count == 101 * 16
 
-    def test_the_concurrency_setting_wins_over_the_slot_count(self):
-        self.app.conf.worker_concurrency = 8
+    @pytest.mark.parametrize("setting", [8, "8"])
+    def test_the_concurrency_setting_wins_over_the_slot_count(self, setting):
+        self.app.conf.worker_concurrency = setting
 
-        assert self.create_worker(concurrency=None, loop_workers=4, loop_concurrency=25).concurrency == 8
+        worker = self.create_worker(concurrency=None, loop_workers=4, loop_concurrency=25, prefetch_multiplier=2)
 
-    @pytest.mark.parametrize(("argument", "setting"), [(None, "auto"), ("auto", None), ("auto", 8)])
+        assert worker.concurrency == 8
+        assert worker.consumer.initial_prefetch_count == 16
+
+    @pytest.mark.parametrize(("argument", "setting"), [(None, "auto"), ("auto", None), ("auto", 8), (None, " AUTO ")])
     def test_an_auto_concurrency_is_the_slot_count(self, argument, setting):
         self.app.conf.worker_concurrency = setting
 

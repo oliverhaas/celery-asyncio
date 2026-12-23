@@ -2,6 +2,7 @@
 # https://github.com/celery/celery
 """Utilities for safely pickling exceptions."""
 
+from base64 import b64decode as base64decode, b64encode as base64encode
 from datetime import date, datetime, time, timedelta
 import numbers
 import pickle
@@ -10,7 +11,7 @@ from functools import partial
 from inspect import getmro
 from itertools import takewhile
 
-from kombu.utils.encoding import safe_repr
+from kombu.utils.encoding import bytes_to_str, safe_repr, str_to_bytes
 
 __all__ = (
     "UnpickleableExceptionWrapper",
@@ -185,6 +186,14 @@ def get_pickled_exception(exc):
     if isinstance(exc, UnpickleableExceptionWrapper):
         return exc.restore()
     return exc
+
+
+def b64encode(s):
+    return bytes_to_str(base64encode(str_to_bytes(s)))
+
+
+def b64decode(s):
+    return base64decode(str_to_bytes(s))
 
 
 def strtobool(term, table=None):

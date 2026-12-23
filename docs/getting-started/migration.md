@@ -169,15 +169,14 @@ asyncio pool does not read for its size. Left unset, it is the pool's slots,
 count follows the pool as it does upstream. With `task_acks_late`, a `-c` below
 the slots can leave part of the pool idle. The default multiplier is 4.
 
+`broker_heartbeat_checkrate` has no effect. The RabbitMQ driver checks the
+heartbeat of `broker_heartbeat` by itself.
+
 ## Worker startup
 
-The CLI is the same:
+A worker starts as before:
 
 ```bash
-# Before
-celery -A myapp worker --loglevel=info
-
-# After, unchanged
 celery -A myapp worker --loglevel=info
 ```
 
@@ -190,6 +189,21 @@ always expand to `0` and to the empty string.
 While Celery 5.x and celery-asyncio workers run side by side on RabbitMQ, start
 the 5.x ones with `--without-gossip`. A `Signature.election()` can otherwise
 crash them with an `IndexError`; with the option it only logs an error there.
+
+### Removed commands
+
+`beat`, `call`, `control`, `inspect`, `list`, `purge`, `report`, `result`,
+`status` and `worker` are here. The others stop with an error that says what to
+do instead:
+
+| Command | Instead |
+|---------|---------|
+| `celery amqp`, `celery migrate` | The tools of the broker, such as `rabbitmqadmin` and the shovel plugin of RabbitMQ |
+| `celery events` | [Flower](#monitoring-with-flower), or a program with `app.events.Receiver()` |
+| `celery multi` | A service manager such as systemd that starts each worker, or `celery worker --detach` |
+| `celery shell` | Start `python` or `ipython` and import the app |
+| `celery upgrade` | Run it in Celery, before the switch |
+| `celery graph`, `celery logtool` | Nothing |
 
 ### Quorum queues and delayed tasks
 
@@ -229,25 +243,33 @@ them fill its prefetch, and the other tasks wait until the first one is due.
 ```python
 from celery import chain, group, chord
 
-# All of these work as before
+# All of these work as before. `tsum` is a task that takes a list
 chain(add.s(1, 2), add.s(3)).delay()
 group(add.s(i, i) for i in range(10)).delay()
-chord(group(add.s(i, i) for i in range(10)), add.s()).delay()
+chord((add.s(i, i) for i in range(10)), tsum.s()).delay()
 ```
 
 Canvas also supports async dispatch via `aapply_async()` and `adelay()`.
 
-## Result retrieval
+## Sending tasks and reading results
 
-`AsyncResult` works the same:
+`delay()`, `apply_async()` and the methods of `AsyncResult` work as before in
+code without an event loop, and in sync tasks:
 
 ```python
 result = add.delay(2, 3)
-meta = app.backend.get_task_meta(result.id)
+result.get(timeout=10)
 ```
 
-The result backend supports native async operations (`aget_task_meta()`,
-`astore_result()`, etc.) using the async Redis client.
+In a coroutine, so also in an async task or an async view, use the async forms,
+which start with an `a`. There `delay()`, `apply_async()` and `revoke()` raise a
+`RuntimeError`, and `get()`, `state` and `ready()` block the event loop until
+the result backend answers:
+
+```python
+result = await add.adelay(2, 3)
+await result.aget(timeout=10)
+```
 
 ## Behaviour that differs
 
@@ -309,6 +331,25 @@ The result backend supports native async operations (`aget_task_meta()`,
   `beat.cron_starting_deadline=60` after `--` on the command line is read as a
   number. Celery raises a `KeyError`
 
+### Small details
+
+- A message that is sent without a priority has no `priority` property. Celery
+  writes 0
+- `kombu.serialization.loads(accept=[...])` takes the names of serializers too,
+  such as `"pickle"`, and not only content types
+- Pickle writes protocol 5, and Celery 4. The environment variable
+  `PICKLE_PROTOCOL` sets another one
+- `ResultSet.then(callback)` calls the callback. In Celery it does nothing
+- A URL that is shown, for example by `celery report`, has no default port
+- The `repr()` of a schedule entry has its closing `>`, and the `--help` of
+  `celery call` spells `iso-8601`
+- The type of `result_compression` is a text. `crontab` keeps the days of the
+  months in a read-only mapping
+- `get_fdmax()` returns 1024 without a limit of the system. `imgcat()` and
+  `ffwd()` refuse arguments that they do not know. `cached_property` needs its
+  function, and `iter_native()` and `wait_for_pending()` of a result backend take
+  their options by name
+
 ## Monitoring with Flower
 
 Flower works, but has to be installed with `--no-deps`: it requires upstream
@@ -340,10 +381,46 @@ celery -A myapp flower
 - eventlet/gevent, native `async def` replaces green threads
 - billiard, no longer needed (no forking)
 - vine, promises replaced by asyncio futures
+- Message signing, that is `app.setup_security()`, `celery.security` and the
+  `auth` serializer. `setup_security()` raises `NotImplementedError`. Protect the
+  broker with a login and TLS
+- `AbortableTask`. Stop a task with `result.revoke(terminate=True)`
+- The remote debugger `celery.contrib.rdb`, the Sphinx extension
+  `celery.contrib.sphinx` and [eight commands](#removed-commands)
 - SQS, Zookeeper, Consul transports, not yet ported
+- The result backend `rpc://`. Use Valkey, Redis or PostgreSQL for the results of
+  an app with RabbitMQ
 - The result backends for SQLAlchemy databases (`db+...`), Memcached, MongoDB,
   Elasticsearch, Cassandra, Couchbase, CouchDB, DynamoDB, Cosmos DB, ArangoDB,
   Riak, Consul, Azure Block Blob, Google Cloud Storage and S3, not yet ported
+
+### Names that are gone
+
+Apart from the list above, the public names of Celery are here, also old ones
+such as `subtask` and `celery.registry`. These helpers are not:
+
+| Name | Instead |
+|------|---------|
+| The signal `task_sent` | `after_task_publish` |
+| `app.connection_or_acquire()`, `app.default_connection()`, `app.pool` | `app.connection_for_write()` |
+| `app.producer_or_acquire()`, `app.default_producer()`, `app.producer_pool` | `app.amqp.Producer(connection)` |
+| `setuid()`, `setgid()`, `setgroups()` and `initgroups()` of `celery.platforms` | The functions of the same name in `os`, or `maybe_drop_privileges()` |
+| `get_signal()`, `signal_name()`, `ignore_signal()`, `reset_signal()`, `install_signal_handler()`, `SIGNAMES` and `SIGMAP` of `celery.platforms` | `celery.platforms.signals`, or the module `signal` |
+| `PIDFile`, `EX_USAGE` and `DAEMON_WORKDIR` of `celery.platforms` | `Pidfile`, `os.EX_USAGE`, `"/"` |
+| `set_pdeathsig()`, `DaemonContext.redirect_to_null()`, `celery.utils.debug.signals` | Nothing, there are no child processes |
+| `task_event()` and `worker_event()` of `celery.events.state.State` | `event()` |
+| `EventDispatcher.publisher` | `EventDispatcher.producer` |
+| `Scheduler.connection` of beat | `app.connection_for_write()` |
+| `BufferMap` and `Messagebuffer` of `celery.utils.collections` | `collections.deque` |
+| `celery.utils.annotations`, `celery.utils.sysinfo.df` | `annotationlib`, `shutil.disk_usage()` |
+
+Some names came with Celery 5.7 for parts that are not here:
+
+- `Producer.batch()`, `BatchPublishError` and `broker_pool_acquire_timeout` of the
+  producer pool
+- `worker_pool_start_method` and `--pool-start-method` of the prefork pool
+- `cpu_budget()` and `available_cpu_count()` of `celery.utils.sysinfo`. Python has
+  `os.process_cpu_count()`. `-c auto` means the slots of the pool here
 
 ## What's new
 

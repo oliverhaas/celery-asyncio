@@ -2,7 +2,7 @@ import subprocess
 import sys
 
 import pytest
-from click import Option
+from click import Command, Option, echo
 from click.testing import CliRunner
 
 from celery.bin.celery import celery
@@ -39,6 +39,22 @@ def test_an_invocation_leaves_the_command_parameters_as_it_found_them(cli_runner
     cli_runner.invoke(celery, [*_PYRAMID, "purge", "--help"], catch_exceptions=False)
 
     assert {name: command.params for name, command in celery.commands.items()} == before
+
+
+def test_a_removed_command_says_what_to_use_instead(cli_runner: CliRunner):
+    done = cli_runner.invoke(celery, [*_PLAIN, "multi", "start", "w1"])
+
+    assert done.exit_code == 2
+    assert "celery-asyncio has no `celery multi`" in done.output
+    assert "systemd" in done.output
+
+
+def test_a_plugin_can_bring_a_removed_command_back(cli_runner: CliRunner, monkeypatch):
+    monkeypatch.setitem(celery.commands, "shell", Command("shell", callback=lambda: echo("a shell")))
+
+    done = cli_runner.invoke(celery, [*_PLAIN, "shell"], catch_exceptions=False)
+
+    assert done.output == "a shell\n"
 
 
 @pytest.mark.parametrize(("pid", "returncode"), [(1, 143), (2, -15)])

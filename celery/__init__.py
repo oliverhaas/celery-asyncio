@@ -96,6 +96,11 @@ def _warn_about_mixed_installation(package_folder):
 
 _warn_about_mixed_installation(os.path.dirname(os.path.abspath(__file__)))
 
+
+def maybe_patch_concurrency(argv=None, short_opts=None, long_opts=None, patches=None):
+    """Do nothing: there is no eventlet or gevent pool to patch the process for."""
+
+
 if TYPE_CHECKING:
     from celery._state import current_app, current_task
     from celery.app import shared_task
@@ -122,6 +127,7 @@ old_module, new_module = local.recreate_module(  # pragma: no cover
             "group",
             "signature",
             "maybe_signature",
+            "subtask",
             "xmap",
             "xstarmap",
         ],
@@ -142,4 +148,5 @@ old_module, new_module = local.recreate_module(  # pragma: no cover
     VERSION_BANNER=VERSION_BANNER,
     version_info_t=version_info_t,
     version_info=version_info,
+    maybe_patch_concurrency=maybe_patch_concurrency,
 )

@@ -3377,6 +3377,9 @@ def signature(varies, *args, **kwargs):
     return Signature(varies, *args, **kwargs)
 
 
+subtask = signature  # XXX compat
+
+
 def _extend_eager_link(sig, link):
     """Add a chain's link to ``sig``, a clone of the chain's last task, for apply()."""
     if isinstance(sig, _chord):
@@ -3435,6 +3438,9 @@ def maybe_signature(d, app=None, clone=False):
         if app is not None:
             d._app = app
     return d
+
+
+maybe_subtask = maybe_signature  # XXX compat
 
 
 try:

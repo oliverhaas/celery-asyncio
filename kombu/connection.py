@@ -576,3 +576,6 @@ class Connection:
     def connected(self) -> bool:
         """Alias for is_connected."""
         return self.is_connected
+
+
+BrokerConnection = Connection  # compat

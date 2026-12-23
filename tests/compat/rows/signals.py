@@ -39,6 +39,13 @@ WORKER = (
     "worker_shutdown",
 )
 POOL = ("worker_process_init", "worker_process_shutdown")
+OTHER_POOLS = (
+    "eventlet_pool_apply",
+    "eventlet_pool_postshutdown",
+    "eventlet_pool_preshutdown",
+    "eventlet_pool_started",
+    "worker_before_create_process",
+)
 ONE_TASK_AT_A_TIME = {"worker_loop_workers": 1, "worker_loop_concurrency": 1, "worker_sync_workers": 1} if OURS else {}
 
 
@@ -403,3 +410,11 @@ def logging_setup():
             app.log.setup(loglevel=logging.INFO, colorize=False)
             outcome[case] = {"order": [name for name, _ in listener.heard], **listener.arguments()}
     return outcome
+
+
+@row("signals of the pools of classic Celery, sent by hand", *OTHER_POOLS)
+def signals_of_other_pools():
+    with Listener(OTHER_POOLS) as listener:
+        for name in OTHER_POOLS:
+            SIGNALS[name].send(sender="a pool")
+    return {"sent": listener.arguments()}

@@ -31,6 +31,7 @@ __all__ = (
     "celeryd_init",
     "celeryd_after_setup",
     "worker_init",
+    "worker_before_create_process",
     "worker_process_init",
     "worker_process_shutdown",
     "worker_ready",
@@ -41,6 +42,10 @@ __all__ = (
     "after_setup_task_logger",
     "beat_init",
     "beat_embedded_init",
+    "eventlet_pool_started",
+    "eventlet_pool_preshutdown",
+    "eventlet_pool_postshutdown",
+    "eventlet_pool_apply",
     "heartbeat_sent",
 )
 
@@ -172,6 +177,16 @@ after_setup_task_logger = Signal(
 # - Beat
 beat_init = Signal(name="beat_init")
 beat_embedded_init = Signal(name="beat_embedded_init")
+
+# - Pools of Celery: never sent here, so that an import and a connect() still work
+worker_before_create_process = Signal(name="worker_before_create_process")
+eventlet_pool_started = Signal(name="eventlet_pool_started")
+eventlet_pool_preshutdown = Signal(name="eventlet_pool_preshutdown")
+eventlet_pool_postshutdown = Signal(name="eventlet_pool_postshutdown")
+eventlet_pool_apply = Signal(
+    name="eventlet_pool_apply",
+    providing_args={"target", "args", "kwargs"},
+)
 
 # - Programs
 user_preload_options = Signal(

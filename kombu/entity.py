@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .transport.base import Channel
 
-__all__ = ("Exchange", "Queue", "binding")
+__all__ = ("Exchange", "Queue", "binding", "maybe_delivery_mode")
 
 TRANSIENT_DELIVERY_MODE = 1
 PERSISTENT_DELIVERY_MODE = 2

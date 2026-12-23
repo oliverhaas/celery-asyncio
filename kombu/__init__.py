@@ -42,7 +42,7 @@ del _temp
 
 # Public API exports
 from .common import Broadcast, eventloop, maybe_declare  # noqa: E402
-from .connection import Connection  # noqa: E402
+from .connection import BrokerConnection, Connection  # noqa: E402
 from .entity import Exchange, Queue, binding  # noqa: E402
 from .message import Message  # noqa: E402
 from .messaging import Consumer, Producer  # noqa: E402
@@ -57,6 +57,7 @@ __all__ = (
     # Version
     "VERSION",
     "Broadcast",
+    "BrokerConnection",
     # Connection
     "Connection",
     "Consumer",

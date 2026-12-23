@@ -555,11 +555,6 @@ def override_backends(app):
     return type(app.backend).__name__
 
 
-@effect("rpc backend", result_persistent=[True], given={"result_backend": "rpc://"})
-def result_persistent(app):
-    return app.backend.persistent
-
-
 @effect(
     "redis backend",
     needs=REDIS,

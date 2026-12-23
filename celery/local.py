@@ -354,6 +354,43 @@ def maybe_evaluate(obj):
 DEFAULT_ATTRS = {"__file__", "__path__", "__doc__", "__all__"}
 
 
+def getappattr(path):
+    """Get attribute from current_app recursively.
+
+    Example: ``getappattr('amqp.get_task_consumer')``.
+
+    """
+    from celery import current_app
+
+    return operator.attrgetter(path)(current_app)
+
+
+#: Old modules, each name with the attribute of the current app that it stands for.
+_COMPAT_MODULES = {
+    "celery": {
+        "execute": {
+            "send_task": "send_task",
+        },
+        "log": {
+            "get_default_logger": "log.get_default_logger",
+            "setup_logging_subsystem": "log.setup_logging_subsystem",
+            "redirect_stdouts_to_logger": "log.redirect_stdouts_to_logger",
+        },
+        "messaging": {
+            "TaskConsumer": "amqp.TaskConsumer",
+            "establish_connection": "connection",
+            "get_consumer_set": "amqp.TaskConsumer",
+        },
+        "registry": {
+            "tasks": "tasks",
+        },
+    },
+}
+
+#: We exclude these from dir(celery)
+DEPRECATED_ATTRS = {*_COMPAT_MODULES["celery"], "subtask"}
+
+
 class class_property:
     def __init__(self, getter=None, setter=None):
         if getter is not None and not isinstance(getter, classmethod):
@@ -402,7 +439,7 @@ class LazyModule(ModuleType):
         return ModuleType.__getattribute__(self, name)
 
     def __dir__(self):
-        return list(set(self.__all__) | DEFAULT_ATTRS)
+        return list((set(self.__all__) | DEFAULT_ATTRS) - DEPRECATED_ATTRS)
 
     def __reduce__(self):
         return import_module, (self.__name__,)
@@ -419,6 +456,7 @@ def create_module(name, attrs, cls_attrs=None, base=LazyModule):
 
 
 def recreate_module(name, by_module=None, direct=None, base=LazyModule, **attrs):
+    compat_modules = _COMPAT_MODULES.get(name, {})
     by_module = by_module or {}
     direct = direct or {}
     old_module = sys.modules[name]
@@ -428,7 +466,7 @@ def recreate_module(name, by_module=None, direct=None, base=LazyModule, **attrs)
         set(
             reduce(
                 operator.add,
-                [tuple(v) for v in [origins, direct, attrs]],
+                [tuple(v) for v in [compat_modules, origins, direct, attrs]],
             )
         )
     )
@@ -439,6 +477,9 @@ def recreate_module(name, by_module=None, direct=None, base=LazyModule, **attrs)
         "__all__": _all,
     }
     new_module = create_module(name, attrs, cls_attrs=cattrs, base=base)
+    for module, paths in compat_modules.items():
+        proxies = {attr: Proxy(getappattr, (path,)) for attr, path in paths.items()}
+        setattr(new_module, module, create_module(f"{name}.{module}", {**proxies, "__all__": tuple(paths)}))
     new_module.__spec__ = old_module.__spec__
     return old_module, new_module
 
