@@ -12,7 +12,7 @@ import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from kombu import Connection, Consumer, Exchange, Queue
-from kombu.exceptions import InconsistencyError
+from kombu.exceptions import InconsistencyError, OperationalError
 from kombu.transport import valkey_redis
 from kombu.utils.json import dumps as json_dumps
 
@@ -1290,17 +1290,44 @@ class TestRepeatedPublish:
         assert forwarded.payload == "x"
 
 
-class TestQueueRemoval:
-    @pytest.fixture
-    async def own_db(self):
-        """Two connections that share a key prefix which nobody else uses."""
-        options = {"global_keyprefix": f"removal-{uuid4()}:"}
-        async with (
-            Connection(REDIS_URL, transport_options=options) as first,
-            Connection(REDIS_URL, transport_options=options) as second,
-        ):
-            yield first, second
+@pytest.fixture
+async def own_db():
+    """Two connections that share a key prefix which nobody else uses."""
+    options = {"global_keyprefix": f"own-{uuid4()}:"}
+    async with (
+        Connection(REDIS_URL, transport_options=options) as first,
+        Connection(REDIS_URL, transport_options=options) as second,
+    ):
+        yield first, second
 
+
+class TestDatabaseOfCelery:
+    async def test_the_messages_that_wait_there_are_named_once(self, own_db, caplog, monkeypatch):
+        monkeypatch.setattr(valkey_redis, "_searched_queues", set())
+        first, second = [await conn.default_channel() for conn in own_db]
+        prefix = first._global_keyprefix
+        await first.client.rpush(f"{prefix}tasks", "a", "b")
+        await first.client.rpush(f"{prefix}tasks\x06\x166", "c")
+        await first.client.rpush(f"{prefix}replies", "d")
+
+        for channel in (first, second):
+            await channel.declare_queue(Queue("tasks", Exchange("tasks", type="direct"), routing_key="tasks"))
+            await channel.declare_queue(Queue("empty"))
+            await channel.declare_queue(Queue("replies", queue_arguments={"x-expires": 10_000}))
+
+        assert [record.args for record in caplog.records if "never delivered" in record.msg] == [(3, "tasks")]
+
+    async def test_a_publish_names_the_key_of_another_program(self, own_db):
+        channel = await own_db[0].default_channel()
+        await channel.client.rpush(channel._queue_key("mail"), "x")
+
+        with pytest.raises(OperationalError, match="queue:mail"):
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key="mail")
+
+        assert not await channel.client.exists(channel._messages_index_key("mail"))
+
+
+class TestQueueRemoval:
     @staticmethod
     async def keys(channel):
         prefix = channel._global_keyprefix
@@ -1495,6 +1522,20 @@ class TestPrefetchWindow:
 
         assert len(delivered) == 5
         assert calls == 1
+
+    async def test_a_message_comes_again_although_the_queue_also_has_a_consumer_without_acks(self, channel):
+        queue_name = "test_mixed_acks"
+        await self._publish(channel, queue_name, 1)
+        delivered = []
+        await channel.basic_consume(queue_name, callback=lambda body, message: delivered.append(message))
+        await channel.basic_consume(queue_name, callback=lambda *args: None, no_ack=True)
+
+        assert await channel._fast_consume([queue_name])
+        await delivered[0].requeue()
+        assert await channel._fast_consume([queue_name])
+
+        assert [message.payload for message in delivered] == [{"n": 0}, {"n": 0}]
+        await delivered[1].ack()
 
     async def test_a_cancel_puts_the_unread_batch_back(self, channel):
         queue_name = "test_prefetch_cancel"

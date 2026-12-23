@@ -138,6 +138,30 @@ Hosts that share the directory of `filesystem://` need a file system whose locks
 (`flock`) hold between them, or one host delivers the messages again that another
 one is working on.
 
+### An existing Redis or Valkey broker
+
+Celery and celery-asyncio store their queues in Redis in different ways, so they
+cannot share a broker database. Neither sees the tasks of the other. As soon as
+celery-asyncio has declared a queue there, Celery fails with a `WRONGTYPE` error
+when it starts or sends a task. RabbitMQ has no such limit.
+
+To switch in one step:
+
+1. Stop beat and all programs that send tasks
+2. Wait until the workers of Celery have finished all tasks, also those with a
+   `countdown` or an `eta`, and stop them
+3. Start the workers, beat and the other programs with celery-asyncio
+
+To switch without a break, give celery-asyncio another database, such as
+`redis://localhost:6379/5`. Move the programs that send tasks one by one, and stop
+the workers of Celery when their queues are empty.
+
+A program that declares a queue in which Celery left tasks logs a warning with
+their number. To deliver them, stop all programs of celery-asyncio, delete the
+keys `_kombu.binding.*`, and let the workers of Celery finish the tasks. The same
+steps lead back to Celery, but it does not see the tasks that wait in the queues
+of celery-asyncio.
+
 ### Removed settings
 
 The app warns once when its configuration sets one of these, and names what to

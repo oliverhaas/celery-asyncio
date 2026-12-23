@@ -88,7 +88,7 @@ from ssl import CERT_NONE
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kombu.exceptions import ConnectionError, InconsistencyError
+from kombu.exceptions import ConnectionError, InconsistencyError, OperationalError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.transport._valkey_redis_compat import (
@@ -246,6 +246,11 @@ DEFAULT_FANOUT_PREFIX = "/{db}."
 # Separator for binding encoding (cross-compatible with celery-redis-plus)
 BINDING_SEP = "\x06\x16"
 
+# How kombu's own Redis transport names the lists of a queue: the queue, and for each
+# of these priorities but 0 the queue, the separator and the priority.
+KOMBU_PRIORITY_STEPS = (0, 3, 6, 9)
+KOMBU_SEP = "\x06\x16"
+
 # ---------------------------------------------------------------------------
 # Lua scripts (loaded from files copied from celery-redis-plus)
 # ---------------------------------------------------------------------------
@@ -270,6 +275,9 @@ _redis_channel_errors = get_all_channel_errors()
 
 #: The values of `ssl_cert_reqs` with which there is no name to check.
 _NO_CERTIFICATE = (None, "none", "CERT_NONE", CERT_NONE)
+
+#: The queues that this process has searched for messages of kombu's own transport, with their URL.
+_searched_queues: set[tuple[str, str]] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -779,6 +787,7 @@ class Channel:
 
         if getattr(queue, "auto_delete", False):
             self.auto_delete_queues.add(name)
+        await self._warn_about_kombu_messages(name)
 
         if queue.exchange:
             await self.queue_bind(
@@ -787,6 +796,30 @@ class Channel:
                 routing_key=queue.routing_key,
             )
         return name
+
+    async def _warn_about_kombu_messages(self, queue: str) -> None:
+        """Say once per process that Celery left messages in the queue which nobody reads here."""
+        search = (self._transport._url, queue)
+        # One of the others is new for each program, and there can be many.
+        if queue in self._expires or queue in self.auto_delete_queues or search in _searched_queues:
+            return
+        options = self._transport._options
+        steps = options.get("priority_steps", KOMBU_PRIORITY_STEPS)
+        name = self._prefixed(queue)
+        async with self.client.pipeline(transaction=False) as pipe:
+            for step in steps:
+                await pipe.llen(f"{name}{options.get('sep', KOMBU_SEP)}{step}" if step else name)
+            # A key that is no list belongs to somebody else.
+            waiting = sum(length for length in await pipe.execute(raise_on_error=False) if isinstance(length, int))
+        if waiting and search not in _searched_queues:
+            logger.warning(
+                "%d message(s) that Celery put into the queue %r wait in this database and are never delivered: "
+                "celery-asyncio stores its queues in another way. Let the workers of Celery finish them, and use "
+                "another database until then. The migration guide has the steps.",
+                waiting,
+                queue,
+            )
+        _searched_queues.add(search)
 
     async def queue_bind(
         self,
@@ -1222,32 +1255,41 @@ class Channel:
             self._confirmed_ids[MAX_CONFIRMED_IDS:],
         )
         script = await self._get_publish_script()
-        await script(
-            keys=[
-                self._queue_key(queue),
-                self._messages_index_key(queue),
-                self._message_key(delivery_tag),
-                self._prefixed(PUBLISHED_KEY),
-                self._binding_key(exchange),
-            ],
-            args=[
-                delivery_tag,
-                json_dumps(payload),
-                queue,
-                priority,
-                PRIORITY_SCORE_MULTIPLIER,
-                float(props.get("eta") or 0),
-                self._visibility_timeout,
-                self._requeue_check_interval,
-                min(ttls, default=-1),
-                published,
-                PUBLISH_ID_LIFETIME,
-                member,
-                self._expires.get(queue, -1),
-                -1 if lifetime_ms is None else lifetime_ms,
-                *confirmed,
-            ],
-        )
+        try:
+            await script(
+                keys=[
+                    self._queue_key(queue),
+                    self._messages_index_key(queue),
+                    self._message_key(delivery_tag),
+                    self._prefixed(PUBLISHED_KEY),
+                    self._binding_key(exchange),
+                ],
+                args=[
+                    delivery_tag,
+                    json_dumps(payload),
+                    queue,
+                    priority,
+                    PRIORITY_SCORE_MULTIPLIER,
+                    float(props.get("eta") or 0),
+                    self._visibility_timeout,
+                    self._requeue_check_interval,
+                    min(ttls, default=-1),
+                    published,
+                    PUBLISH_ID_LIFETIME,
+                    member,
+                    self._expires.get(queue, -1),
+                    -1 if lifetime_ms is None else lifetime_ms,
+                    *confirmed,
+                ],
+            )
+        except _redis_channel_errors as exc:
+            if not _is_wrongtype(exc):
+                raise
+            raise OperationalError(
+                f"Cannot put a message into the queue {queue!r}: another program, such as Celery with a queue of that "
+                f"name, uses the key {self._queue_key(queue)!r} or {self._messages_index_key(queue)!r} in this "
+                "database. Rename the queue, or use another database or a `global_keyprefix`.",
+            ) from exc
         if published:
             self._confirmed_ids.append(published)
 
@@ -1286,6 +1328,8 @@ class Channel:
             self.active_fanout_queues.add(queue)
         elif queue in self.auto_delete_queues:
             await self._join_queue(queue)
+        else:
+            await self._warn_about_kombu_messages(queue)
 
         self._sweep_wanted.set()
         self._start_periodic_tasks()
