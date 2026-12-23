@@ -314,6 +314,28 @@ multiplier for each of them. Every task acked or rejected after that gives one
 multiplier back until the count is whole again, so the worker does not claim a
 second full window on top of the work already in hand.
 
+The worker also raises the count by one for each task it holds back until its
+`eta` or `countdown`. RabbitMQ cannot change the count of a running consumer,
+so the worker registers further consumers instead. The management UI can show
+up to four for one queue, and their prefetch counts add up to the worker's. For
+a quorum queue it also counts the cancelled ones until their messages are acked.
+RabbitMQ gives messages to the consumers in turn, so a worker with several of
+them gets more of the new tasks than a worker with one.
+
+RabbitMQ serves only one consumer of a queue with `x-single-active-consumer`.
+There the worker replaces its consumer when the count changes, and the new one
+gets the whole count, whatever the worker still holds. So as many extra tasks can
+run at once as tasks wait for their `eta` or `countdown`, and for a moment after a
+change up to about twice the count. The new consumer has an `x-priority` of 1, so
+the queue stays with this worker while others wait for it.
+
+A worker that does not declare a queue itself (`no_declare`) does not know its
+arguments, and treats it as one with `x-single-active-consumer`. It sets no
+priority, so each replacement can pass such a queue to a waiting worker while this
+one still runs its tasks. To do that less often, it keeps a consumer until that
+has more than twice the count, so more tasks can run at once than the count
+allows, on a normal queue too. A lost connection passes the queue on in any case.
+
 ## Connection loss
 
 | Setting | Default | Description |

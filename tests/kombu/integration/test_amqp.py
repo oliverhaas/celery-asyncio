@@ -423,6 +423,116 @@ class TestPrefetch:
         finally:
             await conn.close()
 
+    @staticmethod
+    async def hold(channel, held, prefetch_count, expected):
+        await channel.basic_qos(prefetch_count=prefetch_count)
+        async with asyncio.timeout(10):
+            while len(held) < expected:
+                await channel.drain_events(timeout=1)
+        while await channel.drain_events(timeout=0.5):
+            pass
+        return len(held)
+
+    @pytest.mark.parametrize("queue_type", ["classic", "quorum"])
+    async def test_each_change_gives_the_consumer_the_difference_and_not_a_new_window(self, channel, queue_type):
+        name = await channel.declare_queue(
+            Queue(f"kombu-it-{uuid.uuid4().hex}", queue_arguments={"x-queue-type": queue_type})
+        )
+        for i in range(60):
+            await channel.publish(envelope({"n": i}), exchange="", routing_key=name)
+        held = []
+        await channel.basic_qos(prefetch_count=4)
+        await channel.basic_consume(name, callback=lambda body, message: held.append(message))
+
+        for prefetch_count, expected in ((5, 5), (6, 6), (7, 7), (6, 7)):
+            assert await self.hold(channel, held, prefetch_count, expected) == expected
+        for message in held:
+            await message.ack()
+        held.clear()
+
+        assert await self.hold(channel, held, 6, 6) == 6
+        await channel.queue_delete(name)
+
+    @pytest.mark.parametrize("queue_type", ["classic", "quorum"])
+    async def test_a_single_active_consumer_gets_a_raised_count_and_keeps_its_queue(
+        self, connection, channel, queue_type
+    ):
+        arguments = {"x-queue-type": queue_type, "x-single-active-consumer": True}
+        queue = Queue(f"kombu-it-{uuid.uuid4().hex}", queue_arguments=arguments)
+        name = await channel.declare_queue(queue)
+        standby = await connection.channel()
+        await standby.declare_queue(queue)
+        for i in range(40):
+            await channel.publish(envelope(i), exchange="", routing_key=name)
+
+        first, second = [], []
+        for consuming, held in ((channel, first), (standby, second)):
+            await consuming.basic_qos(prefetch_count=2)
+            await consuming.basic_consume(name, callback=lambda body, message, held=held: held.append(message))
+        assert await self.hold(channel, first, 2, 2) == 2
+        for prefetch_count in (3, 6, 12):
+            assert await self.hold(channel, first, prefetch_count, prefetch_count) >= prefetch_count
+            assert await self.hold(standby, second, 2, 0) == 0
+
+        await channel.close()
+        assert await self.hold(standby, second, 2, 2) == 2
+        assert await self.hold(standby, second, 3, 3) >= 3
+        await standby.basic_qos(prefetch_count=2)
+        for message in second:
+            await message.ack()
+        second.clear()
+        assert await self.hold(standby, second, 2, 2) == 2
+        await standby.queue_delete(name)
+
+    async def test_a_change_leaves_an_auto_delete_queue_in_place(self, channel, queue):
+        received = []
+        await channel.basic_qos(prefetch_count=5)
+        await channel.basic_consume(queue, callback=lambda body, message: received.append(body))
+
+        for prefetch_count in (6, 2):
+            await channel.basic_qos(prefetch_count=prefetch_count)
+        await channel.publish(envelope({"v": "after"}), exchange="", routing_key=queue)
+
+        assert await channel.drain_events(timeout=5)
+        assert received == [{"v": "after"}]
+
+
+class TestChannelLoss:
+    """The broker takes the channel or a consumer away while the connection stays."""
+
+    @staticmethod
+    async def drain(channel, until):
+        async with asyncio.timeout(10):
+            while not until():
+                await channel.drain_events(timeout=1)
+
+    async def test_messages_of_a_closed_channel_come_back_and_none_is_settled_by_an_old_ack(self, connection, channel):
+        name = await channel.declare_queue(Queue(f"kombu-it-{uuid.uuid4().hex}"))
+        for i in range(3):
+            await channel.publish(envelope(i), exchange="", routing_key=name)
+        held = []
+        await channel.basic_qos(prefetch_count=2)
+        await channel.basic_consume(name, callback=lambda body, message: held.append((body, message)))
+        await self.drain(channel, lambda: len(held) == 2)
+
+        with pytest.raises(connection.channel_errors):
+            await channel.declare_queue(Queue(name, durable=False))
+        with pytest.raises(connection.connection_errors):
+            await channel.drain_events(timeout=5)
+        old = [message for _body, message in held]
+        held.clear()
+        await self.drain(channel, lambda: len(held) == 2)
+        for message in old:
+            await message.ack()
+        assert not await channel.drain_events(timeout=0.5)
+        assert [body for body, _message in held] == [0, 1]
+
+        for _body, message in held:
+            await message.ack()
+        await self.drain(channel, lambda: len(held) == 3)
+        assert held[2][0] == 2
+        await channel.queue_delete(name)
+
 
 RABBITMQ_CONTAINER = os.environ.get("KOMBU_TEST_RABBITMQ_CONTAINER", "audit-rabbitmq")
 

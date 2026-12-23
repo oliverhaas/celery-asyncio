@@ -46,9 +46,28 @@ class _CloseCallbacks:
     def add(self, callback):
         self.callbacks.append(callback)
 
+    def discard(self, callback):
+        if callback in self.callbacks:
+            self.callbacks.remove(callback)
+
     def fire(self, sender, exc=None):
         for callback in list(self.callbacks):
             callback(sender, exc)
+
+
+class _Underlay:
+    """Stand-in for the aiormq channel, where every consumer tag is known until cancelled."""
+
+    def __init__(self) -> None:
+        self.consumers = MagicMock()
+        self.consumers.__contains__.side_effect = lambda tag: tag not in self.cancelled
+        self.cancelled = set()
+        self.on_consumer_cancel_callbacks = set()
+
+    def cancel(self, tag):
+        self.cancelled.add(tag)
+        for callback in list(self.on_consumer_cancel_callbacks):
+            callback(aiormq_spec.Basic.Cancel(tag))
 
 
 def _make_aio_channel(**overrides) -> MagicMock:
@@ -63,8 +82,9 @@ def _make_aio_channel(**overrides) -> MagicMock:
     ch.get_exchange = AsyncMock()
     ch.get_queue = AsyncMock()
     ch.set_qos = AsyncMock()
-    ch.reopen = AsyncMock()
+    ch.reopen = AsyncMock(side_effect=lambda: setattr(ch, "is_closed", False))
     ch.close_callbacks = _CloseCallbacks()
+    ch.get_underlay_channel = AsyncMock(return_value=_Underlay())
 
     # default_exchange
     default_ex = AsyncMock()
@@ -149,6 +169,8 @@ def _make_aio_connection(**overrides) -> MagicMock:
     conn.close_callbacks = _CloseCallbacks()
     conn.connected = asyncio.Event()
     conn.connected.set()
+    conn.transport = MagicMock()
+    conn.transport.connection.is_closed = False
     for k, v in overrides.items():
         setattr(conn, k, v)
     return conn
@@ -248,7 +270,7 @@ class TestChannelClose:
         ch = Channel(aio_channel)
         aio_queue = _make_aio_queue("q1")
         ch._declared_queues["q1"] = aio_queue
-        ch._consumers["tag1"] = ("q1", lambda b, m: None, False)
+        await ch.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         await ch.close()
 
@@ -277,7 +299,7 @@ class TestChannelClose:
         aio_queue.cancel = AsyncMock(side_effect=aiormq_exc.ChannelInvalidStateError("gone"))
         ch = Channel(aio_channel)
         ch._declared_queues["q1"] = aio_queue
-        ch._consumers["tag1"] = ("q1", lambda b, m: None, False)
+        await ch.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         await ch.close()
 
@@ -876,7 +898,7 @@ class TestChannelConsume:
     async def test_basic_cancel(self, channel):
         aio_q = _make_aio_queue("q1")
         channel._declared_queues["q1"] = aio_q
-        channel._consumers["tag1"] = ("q1", MagicMock(), False)
+        await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         await channel.basic_cancel("tag1")
 
@@ -909,7 +931,7 @@ class TestChannelConsume:
         aio_q = _make_aio_queue("q1")
         aio_q.cancel = AsyncMock(side_effect=aiormq_exc.ChannelNotFoundEntity("no such consumer"))
         channel._declared_queues["q1"] = aio_q
-        channel._consumers["tag1"] = ("q1", MagicMock(), False)
+        await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         with pytest.raises(aiormq_exc.ChannelNotFoundEntity):
             await channel.basic_cancel("tag1")
@@ -1270,23 +1292,6 @@ class TestChannelAckReject:
 
         aio_channel.set_qos.assert_awaited_once_with(prefetch_count=10)
 
-    async def test_basic_qos_registers_running_consumers_again(self, channel, aio_channel):
-        """RabbitMQ fixes a consumer's credit when it is registered.
-
-        A prefetch set afterwards reaches nothing that is already consuming,
-        so the consumers have to be registered again for it to take effect.
-        """
-        aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
-        await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
-        aio_q.consume.reset_mock()
-
-        await channel.basic_qos(prefetch_count=3)
-
-        aio_q.cancel.assert_awaited_once_with("tag1")
-        assert aio_q.consume.await_args.kwargs["consumer_tag"] == "tag1"
-        assert channel._prefetch_count == 3
-
     async def test_basic_qos_leaves_a_no_ack_consumer_registered(self, channel, aio_channel):
         """Cancelling one would delete the auto-delete queue under it."""
         aio_q = _make_aio_queue("mailbox")
@@ -1629,6 +1634,96 @@ class TestChannelRecovery:
 
         assert channel._aio_channel is new_aio_channel
         assert channel._declared_queues["q1"] is restored_queue
+        restored_queue.consume.assert_awaited_once()
+
+    async def test_close_ends_a_parked_drain_and_the_next_one_raises(self, channel):
+        parked = asyncio.ensure_future(channel.drain_events())
+        await asyncio.sleep(0)
+
+        await channel.close()
+
+        assert await asyncio.wait_for(parked, timeout=5) is False
+        with pytest.raises(Transport.channel_errors):
+            await asyncio.wait_for(channel.drain_events(), timeout=5)
+
+    async def test_a_refit_of_the_consumers_does_not_end_a_drain_early(self, channel):
+        channel._consumers["tag1"] = ("q1", MagicMock(), True)
+        with patch("kombu.transport.amqp._REPLACE_DELAY", 0):
+            channel._refit_soon()
+        drain = asyncio.ensure_future(channel.drain_events(timeout=5))
+
+        while not drain.done() and (channel._refit_timer or channel._refit_due):
+            await asyncio.sleep(0)
+        await channel._message_queue.put(("q1", _make_kombu_message(channel, consumer_tag="tag1")))
+
+        assert await drain is True
+
+    @pytest.mark.parametrize("lost", [True, False])
+    async def test_an_ack_after_close_is_a_warning_only_if_the_channel_was_lost(
+        self, channel, aio_channel, caplog, lost
+    ):
+        aio_queue = _make_aio_queue("q1")
+        channel._declared_queues["q1"] = aio_queue
+        await channel.basic_consume("q1", MagicMock())
+        await aio_queue.consume.await_args.kwargs["callback"](_make_incoming_message(delivery_tag=1))
+        (tag,) = channel._delivery_tag_map
+        aio_channel.is_closed = lost
+        await channel.close()
+
+        await channel.basic_ack(tag)
+
+        assert ("cannot be settled" in caplog.text) is lost
+
+    async def test_drain_events_hears_of_a_loss_that_a_publisher_repaired(self, channel, aio_channel):
+        channel._declared_queues["q1"] = _make_aio_queue("q1")
+        aio_channel.get_queue.return_value = _make_aio_queue("q1")
+        await channel.basic_consume("q1", MagicMock())
+        aio_channel.is_closed = True
+        await channel.publish(json.dumps({"body": "x"}).encode(), exchange="", routing_key="q1")
+
+        with pytest.raises(Transport.connection_errors):
+            await channel.drain_events(timeout=0)
+        assert await channel.drain_events(timeout=0) is False
+
+    async def test_two_callers_at_once_restore_the_consumers_once(self, channel, aio_channel):
+        aio_queue = _make_aio_queue("q1")
+        channel._declared_queues["q1"] = aio_queue
+        await channel.basic_consume("q1", MagicMock())
+        aio_queue.consume.reset_mock()
+        aio_channel.is_closed = True
+
+        async def reopen():
+            await asyncio.sleep(0)
+            aio_channel.is_closed = False
+
+        aio_channel.reopen.side_effect = reopen
+        aio_channel.get_queue.return_value = aio_queue
+
+        await asyncio.gather(channel.queue_purge("q1"), channel.queue_purge("q1"))
+
+        aio_channel.reopen.assert_awaited_once()
+        aio_queue.consume.assert_awaited_once()
+
+    @pytest.mark.parametrize("parked", [True, False])
+    async def test_a_consumer_the_broker_cancelled_is_reported_and_registered_again(self, parked):
+        new_aio_channel = _make_aio_channel()
+        new_aio_channel.get_queue.return_value = restored_queue = _make_aio_queue("q1")
+        transport = Transport(url="amqp://localhost/")
+        transport.new_aio_channel = AsyncMock(return_value=new_aio_channel)
+        aio_channel = _make_aio_channel()
+        channel = Channel(aio_channel, transport=transport)
+        channel._declared_queues["q1"] = _make_aio_queue("q1")
+        await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
+
+        cancel = aio_channel.get_underlay_channel.return_value.cancel
+        if parked:
+            asyncio.get_running_loop().call_soon(cancel, "tag1")
+        else:
+            cancel("tag1")
+        with pytest.raises(Transport.connection_errors, match="cancelled the consumer of queue 'q1'"):
+            await channel.drain_events(timeout=5)
+
+        await channel.drain_events(timeout=0)
         restored_queue.consume.assert_awaited_once()
 
     async def test_a_channel_without_a_transport_keeps_reporting_the_loss(self, channel):
@@ -2042,15 +2137,19 @@ class TestTransport:
         assert mock_conn.is_closed is False
         assert t.is_connected is False
 
+    @pytest.mark.parametrize("reported", [True, False])
     @patch("kombu.transport.amqp.aio_pika")
-    async def test_connect_replaces_a_connection_the_broker_closed(self, mock_aio_pika):
+    async def test_connect_replaces_a_connection_the_broker_closed(self, mock_aio_pika, reported):
         dead = _make_aio_connection()
         alive = _make_aio_connection()
         mock_aio_pika.connect = AsyncMock(side_effect=[dead, alive])
 
         t = Transport(url="amqp://localhost/")
         await t.connect()
-        dead.connected.clear()
+        if reported:
+            dead.connected.clear()
+        else:
+            dead.transport.connection.is_closed = True
         await t.connect()
 
         assert t._connection is alive

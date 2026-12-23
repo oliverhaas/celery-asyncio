@@ -29,6 +29,7 @@ Transport Options
 import asyncio
 import base64
 import ssl
+import time
 import uuid
 import weakref
 from datetime import UTC, datetime, timedelta
@@ -147,6 +148,15 @@ def _ssl_query(options: Mapping[str, Any]) -> dict[str, str]:
 #: How many messages to buffer for a consumer that set no prefetch count.
 _UNTHROTTLED_BUFFER_SIZE = 1000
 
+#: How many broker consumers one consumer may be spread over before they are merged.
+#: Small, because RabbitMQ deals the messages of a queue out in turn to its
+#: consumers: a worker with many of them gets most of what other workers could run.
+_MAX_WINDOWS = 4
+
+#: Seconds in which the messages settled outside a window are collected before
+#: a new window takes their place, so that not every ack registers a consumer.
+_REPLACE_DELAY = 0.25
+
 #: Content encodings that name a byte stream rather than a Python text codec.
 _BINARY_CONTENT_ENCODINGS = frozenset({"binary", "ascii-8bit"})
 
@@ -195,11 +205,46 @@ def _expiration_to_millis(expiration: float | timedelta | datetime) -> int:
 # ---------------------------------------------------------------------------
 
 
+class _Windows:
+    """The broker consumers that share the prefetch count of one consumer."""
+
+    __slots__ = ("consumer_tag", "excess", "live", "no_ack", "opened", "queue", "served", "strays")
+
+    def __init__(self, consumer_tag: str, queue: str, no_ack: bool) -> None:
+        self.consumer_tag = consumer_tag
+        self.queue = queue
+        self.no_ack = no_ack
+        # Broker consumer tag -> prefetch count, 0 for no limit, oldest first.
+        self.live: dict[str, int] = {}
+        # Unacknowledged deliveries of the broker consumers cancelled since.
+        self.strays: set[str] = set()
+        # How many strays are above the prefetch count, so not to be replaced.
+        self.excess = 0
+        self.opened = 0
+        # Whether the broker has delivered to it.
+        self.served = False
+
+    @property
+    def size(self) -> int:
+        """How many messages the consumer may hold once the excess is settled."""
+        return sum(self.live.values()) + len(self.strays) - self.excess
+
+    def write_off(self, limit: int) -> None:
+        """Give up the place of strays above the limit, or take it back for a higher one."""
+        self.excess = max(0, min(self.excess + self.size - limit, len(self.strays)))
+
+
 class Channel:
     """AMQP channel wrapping an aio-pika Channel.
 
     Bridges aio-pika's callback-based consume model to kombu's
     drain_events pull model using an asyncio.Queue buffer.
+
+    A channel that is lost takes its consumers and its unacknowledged
+    deliveries with it. drain_events reports that once with a member of
+    :attr:`Transport.connection_errors`; the next use opens a new channel and
+    puts the queues, bindings and consumers back. The broker sends the
+    deliveries again, so an ack for one of the old channel does nothing.
     """
 
     def __init__(
@@ -212,6 +257,8 @@ class Channel:
         # channel after the connection it was opened on has gone.
         self._transport = transport
         self._closed = False
+        # Whether close() gave the open deliveries back, instead of a loss.
+        self._handed_back = False
 
         # Consumer state: tag -> (queue_name, callback, no_ack)
         self._consumers: dict[str, tuple[str, Callable, bool]] = {}
@@ -229,19 +276,37 @@ class Channel:
         # The prefetch window bounds the incoming buffer; without one aiormq
         # runs a task per delivery, so the bound below is all that limits a deep queue.
         self._prefetch_count = prefetch_count
+        self._windows: dict[str, _Windows] = {}
+        self._refit_timer: asyncio.TimerHandle | None = None
+        self._refit_due = False
         self._message_queue: asyncio.Queue[tuple[str, Message]] = asyncio.Queue(
             maxsize=prefetch_count or _UNTHROTTLED_BUFFER_SIZE,
         )
 
-        # delivery_tag bridging: str(amqp_int_tag) -> aio-pika IncomingMessage
+        # delivery_tag bridging: str(offset + amqp_int_tag) -> aio-pika IncomingMessage.
+        # Every new channel of the broker counts from 1 again, so the offset
+        # keeps an ack for a lost delivery from settling a newer one.
         self._delivery_tag_map: dict[str, aio_pika.abc.AbstractIncomingMessage] = {}
+        self._tag_offset = 0
+        self._last_tag = 0
 
         # Set when the broker takes the channel or connection away, so a parked
         # drain_events wakes up instead of waiting for a message that cannot arrive.
         self._interrupted = asyncio.Event()
         self._connection_error: Exception | None = None
         self._lost_connection = False
+        # Only for drain_events, whose caller holds the deliveries that are void.
+        # A publisher that finds the connection gone must not use this one up.
+        self._consumer_loss: Exception | None = None
+        # The channel has to be rebuilt although it may be open: its consumers
+        # are not all in place, or drain_events has reported them lost.
+        self._incomplete = False
+        # Held while the channel is rebuilt and while broker consumers change.
+        # close() does not take it: the transport closes its channels under a
+        # lock that a rebuild waits for.
+        self._lock = asyncio.Lock()
 
+        self._underlay: Any = None
         self._aio_channel: aio_pika.abc.AbstractChannel
         self._attach(aio_channel)
 
@@ -264,7 +329,19 @@ class Channel:
             logger.debug("AMQP channel closed by its loop shutting down")
         else:
             logger.warning("AMQP channel closed by the broker: %r", exc)
+        self._note_consumer_loss(_as_connection_error(exc))
         self._interrupted.set()
+
+    def _on_consumer_cancelled(self, _frame: Any) -> None:
+        """aiormq callback: the broker cancelled a consumer. drain_events finds out which."""
+        self._interrupted.set()
+
+    def _note_consumer_loss(self, exc: Exception) -> None:
+        """Keep a loss for drain_events, unless there was none or it is known already."""
+        if self._incomplete or self._consumer_loss is not None:
+            return
+        if any(windows.live for windows in self._windows.values()):
+            self._consumer_loss = exc
 
     def on_connection_closed(self, exc: BaseException | None = None) -> None:
         """Record that the connection this channel was opened on is gone.
@@ -276,7 +353,9 @@ class Channel:
         if self._closed or self._lost_connection:
             return
         self._lost_connection = True
-        self._connection_error = _as_connection_error(exc)
+        if not self._incomplete:
+            self._connection_error = _as_connection_error(exc)
+            self._note_consumer_loss(self._connection_error)
         self._interrupted.set()
 
     def _raise_if_connection_lost(self) -> None:
@@ -284,6 +363,39 @@ class Channel:
         if self._connection_error is not None:
             exc, self._connection_error = self._connection_error, None
             raise exc
+
+    def _raise_if_consumers_lost(self) -> None:
+        """Report once that the consumers and what they delivered are gone.
+
+        The broker cancels a consumer on its own when the queue is deleted, and
+        a quorum queue does it for a message that stays unacknowledged too long.
+        """
+        cancelled = None
+        if self._needs_rebuild:
+            self._note_consumer_loss(aiormq_exc.ConnectionClosed("channel closed"))
+        else:
+            # aiormq before 7 tells nobody about it, but drops the tag.
+            cancelled = next(
+                (
+                    windows.queue
+                    for windows in self._windows.values()
+                    if any(broker_tag not in self._underlay.consumers for broker_tag in windows.live)
+                ),
+                None,
+            )
+        if cancelled is not None:
+            logger.warning("AMQP consumer of queue %r cancelled by the broker", cancelled)
+            self._note_consumer_loss(
+                aiormq_exc.ConnectionClosed(f"the broker cancelled the consumer of queue {cancelled!r}"),
+            )
+        if self._consumer_loss is None:
+            return
+
+        exc, self._consumer_loss = self._consumer_loss, None
+        self._connection_error = None
+        if cancelled is not None or self._needs_rebuild:
+            self._incomplete = True
+        raise exc
 
     async def _ensure_open(self) -> None:
         """Make the channel usable again after the broker or the network cut it.
@@ -293,13 +405,31 @@ class Channel:
         rebuilt here before the caller's operation runs.
         """
         if self._closed:
-            return
+            # Not a connection error: a caller cannot cure this by reconnecting.
+            raise aiormq_exc.ChannelInvalidStateError("channel closed")
 
         self._raise_if_connection_lost()
 
-        if self._lost_connection:
+        if self._needs_rebuild:
+            async with self._lock:
+                # Another caller may have done it while this one waited.
+                if self._needs_rebuild:
+                    await self._rebuild()
+
+    @property
+    def _needs_rebuild(self) -> bool:
+        return self._lost_connection or self._incomplete or self._aio_channel.is_closed
+
+    async def _rebuild(self) -> None:
+        """Open a channel and put everything back that the old one held."""
+        # The close callbacks may not have run yet.
+        self._note_consumer_loss(aiormq_exc.ConnectionClosed("channel closed"))
+        # Reset only at the end: a restore that failed or was cancelled leaves
+        # a channel that is open, but without some of its consumers.
+        self._incomplete = True
+        if self._lost_connection or not self._aio_channel.is_closed:
             await self._reattach()
-        elif self._aio_channel.is_closed:
+        else:
             logger.info("Reopening AMQP channel")
             try:
                 await self._aio_channel.reopen()
@@ -309,36 +439,50 @@ class Channel:
                 # aio-pika refuses to reopen a channel whose connection has no
                 # transport any more or was just lost, so the connection went too.
                 self.on_connection_closed(exc)
-                self._raise_if_connection_lost()
-                raise
-            await self._restore()
+                raise _as_connection_error(exc) from exc
+        await self._restore()
+        self._incomplete = False
+        if self._closed:
+            await self._aio_channel.close()
 
     async def _reattach(self) -> None:
-        """Open a channel on the connection that replaced the lost one."""
+        """Move to a new channel, on the connection that replaced a lost one."""
         if self._transport is None:
             raise _as_connection_error(None)
 
-        logger.info("Moving AMQP channel to a new connection")
+        logger.info("Moving to a new AMQP channel")
+        old = self._aio_channel
         self._attach(await self._transport.new_aio_channel())
         self._lost_connection = False
         self._connection_error = None
         # The cached exchanges publish through a channel that no longer
         # exists, and looking one up again costs nothing on the wire.
         self._declared_exchanges.clear()
-        await self._restore()
+        old.close_callbacks.discard(self._on_aio_channel_closed)
+        if not old.is_closed:
+            # Its deliveries go back to the queue only when it closes.
+            try:
+                await old.close()
+            except (*_amqp_connection_errors, *_amqp_channel_errors) as exc:
+                logger.debug("AMQP channel was already gone when closing it: %r", exc)
 
     async def _restore(self) -> None:
         """Declare again what the closed channel took with it."""
         self._drop_buffered_redeliveries()
-        self._delivery_tag_map.clear()
-        self._interrupted.clear()
+        self._void_deliveries()
+        self._windows.clear()
 
         for name in list(self._declared_queues):
             self._declared_queues[name] = await self._resolve_queue(name)
         for binding in list(self._bindings):
             await self._bind(**binding)
-        for tag, (queue_name, _callback, no_ack) in list(self._consumers.items()):
-            await self._start_aio_consumer(tag, queue_name, no_ack)
+        for tag in list(self._consumers):
+            await self._fit_windows(tag)
+
+    def _void_deliveries(self) -> None:
+        """Forget the deliveries of a channel that is gone, and never use their tags again."""
+        self._delivery_tag_map.clear()
+        self._tag_offset = self._last_tag
 
     def _drop_buffered_redeliveries(self) -> None:
         """Forget the buffered messages the broker is about to send again."""
@@ -362,10 +506,14 @@ class Channel:
             return
         self._closed = True
 
+        if self._refit_timer is not None:
+            self._refit_timer.cancel()
+
         if not self._lost_connection and not self._aio_channel.is_closed:
+            self._handed_back = True
             try:
                 for tag in list(self._consumers):
-                    await self.basic_cancel(tag)
+                    await self._cancel_consumer(tag)
                 await self._aio_channel.close()
             except (*_amqp_connection_errors, *_amqp_channel_errors) as exc:
                 # The broker took the channel away while we were handing it
@@ -373,7 +521,10 @@ class Channel:
                 logger.debug("AMQP channel was already gone when closing it: %r", exc)
 
         self._consumers.clear()
-        self._delivery_tag_map.clear()
+        self._windows.clear()
+        self._void_deliveries()
+        # A parked drain_events would wait for good on a channel that is gone.
+        self._interrupted.set()
 
     # ---- exchange operations -----------------------------------------------
 
@@ -517,11 +668,18 @@ class Channel:
         if_empty: bool = False,
     ) -> int:
         await self._ensure_open()
-        result = await self._aio_channel.queue_delete(
-            queue,
-            if_unused=if_unused,
-            if_empty=if_empty,
-        )
+        async with self._lock:
+            consumers = [tag for tag, entry in self._consumers.items() if entry[0] == queue]
+            for tag in consumers:
+                # The broker cancels these now, which is no loss to report.
+                self._windows.pop(tag, None)
+            result = await self._aio_channel.queue_delete(
+                queue,
+                if_unused=if_unused,
+                if_empty=if_empty,
+            )
+            for tag in consumers:
+                self._forget_consumer(tag)
         self._declared_queues.pop(queue, None)
         self._queue_declarations.pop(queue, None)
         self._bindings = [b for b in self._bindings if b["queue"] != queue]
@@ -610,7 +768,7 @@ class Channel:
         if incoming is None:
             return None
 
-        delivery_tag = str(incoming.delivery_tag)
+        delivery_tag = self._number(incoming)
         if not no_ack:
             self._delivery_tag_map[delivery_tag] = incoming
 
@@ -629,25 +787,95 @@ class Channel:
         if consumer_tag is None:
             consumer_tag = str(uuid.uuid4())
 
-        self._consumers[consumer_tag] = (queue, callback, no_ack)
-
-        if no_ack and self.no_ack_consumers is not None:
-            self.no_ack_consumers.add(consumer_tag)
-
-        await self._start_aio_consumer(consumer_tag, queue, no_ack)
+        async with self._lock:
+            self._consumers[consumer_tag] = (queue, callback, no_ack)
+            if no_ack and self.no_ack_consumers is not None:
+                self.no_ack_consumers.add(consumer_tag)
+            try:
+                await self._fit_windows(consumer_tag)
+            except BaseException:
+                # The caller hears about it, so nothing is left to restore.
+                self._forget_consumer(consumer_tag)
+                raise
         return consumer_tag
 
-    async def _start_aio_consumer(self, consumer_tag: str, queue: str, no_ack: bool) -> None:
-        """Attach the buffering callback drain_events pulls from."""
+    async def _fit_windows(self, consumer_tag: str) -> None:
+        """Let a consumer hold as many messages as the prefetch count says.
+
+        RabbitMQ fixes the prefetch count of a consumer when it is registered
+        and gives a new one a full window, whatever the channel still holds.
+        So a change registers or cancels broker consumers beside the running
+        one, and the messages held through a cancelled one keep their place.
+        """
+        windows = self._windows.get(consumer_tag)
+        if windows is None:
+            queue, _callback, no_ack = self._consumers[consumer_tag]
+            windows = self._windows[consumer_tag] = _Windows(consumer_tag, queue, no_ack)
+        live = windows.live
+        limit = self._prefetch_count
+        if windows.no_ack or not limit:
+            if 0 not in live.values():
+                await self._open_window(windows, 0)
+                for broker_tag in [tag for tag, size in live.items() if size]:
+                    await self._close_window(windows, broker_tag)
+            return
+
+        for broker_tag in [tag for tag, size in live.items() if size == 0]:
+            await self._close_window(windows, broker_tag)
+
+        if live and self._is_single_active(windows.queue) is not False:
+            # A consumer beside the running one would get nothing, so a new one
+            # takes over. It gets the whole count and not only what is free, or
+            # each settled message would replace it again. Without a priority a
+            # change can pass the queue on, so there it is made less often.
+            replaced = list(live)
+            most = limit if self._is_single_active(windows.queue) else 2 * limit
+            if windows.size < limit or sum(live.values()) > most:
+                await self._open_window(windows, limit)
+                for broker_tag in replaced:
+                    await self._close_window(windows, broker_tag)
+            return
+
+        # Give up the places of messages held outside a broker consumer first.
+        windows.write_off(limit)
+        while windows.size > limit:
+            await self._close_window(windows, next(reversed(live)))
+            windows.write_off(limit)
+
+        if windows.size < limit:
+            if len(live) >= _MAX_WINDOWS:
+                largest = max(live, key=live.__getitem__)
+                for broker_tag in [tag for tag in live if tag != largest]:
+                    await self._close_window(windows, broker_tag)
+            await self._open_window(windows, limit - windows.size)
+
+    def _is_single_active(self, queue: str) -> bool | None:
+        """Whether the broker serves one consumer of the queue at a time, None if unknown."""
+        declaration = self._queue_declarations.get(queue)
+        if declaration is None:
+            return None
+        return bool((declaration["arguments"] or {}).get("x-single-active-consumer"))
+
+    async def _open_window(self, windows: _Windows, size: int) -> None:
+        """Register a broker consumer that may hold ``size`` messages."""
+        queue, no_ack = windows.queue, windows.no_ack
         aio_queue = await self._queue(queue)
+        underlay: Any = await self._aio_channel.get_underlay_channel()
+        if underlay is not self._underlay:
+            self._underlay = underlay
+            if hasattr(underlay, "on_consumer_cancel_callbacks"):
+                underlay.on_consumer_cancel_callbacks.add(self._on_consumer_cancelled)
 
         async def _on_incoming(incoming: aio_pika.abc.AbstractIncomingMessage) -> None:
-            tag = str(incoming.delivery_tag)
+            if underlay is not self._underlay and not no_ack:
+                return  # from a channel that is gone, so it is sent again
+            windows.served = True
+            tag = self._number(incoming)
             readable = False
             try:
                 if not no_ack:
                     self._delivery_tag_map[tag] = incoming
-                msg = self._convert_message(incoming, queue, tag, consumer_tag=consumer_tag)
+                msg = self._convert_message(incoming, queue, tag, consumer_tag=windows.consumer_tag)
                 readable = True
                 await self._message_queue.put((queue, msg))
             except Exception as exc:
@@ -655,28 +883,89 @@ class Channel:
                 # so an error raised here reaches nobody. Hand it back to the broker,
                 # but not to the queue if it cannot be read: it would return at once.
                 logger.exception("Failed to accept delivery %s on queue %s", tag, queue)
-                self._delivery_tag_map.pop(tag, None)
+                self._settle(tag)
                 if not no_ack:
                     await incoming.nack(requeue=readable or isinstance(exc, MemoryError))
 
+        if not no_ack:
+            await self._aio_channel.set_qos(prefetch_count=size)
+        broker_tag = f"{windows.consumer_tag}.{windows.opened}" if windows.opened else windows.consumer_tag
+        windows.opened += 1
+        # The next one to be served is the one of the highest priority. Without
+        # it the queue would go to another worker while this one runs its tasks.
+        # Never for a consumer that waits: a quorum queue would hand over to it.
+        takes_over = windows.served and self._is_single_active(queue)
         await aio_queue.consume(
             callback=_on_incoming,
             no_ack=no_ack,
-            consumer_tag=consumer_tag,
+            arguments={"x-priority": 1} if takes_over else None,
+            consumer_tag=broker_tag,
         )
+        windows.live[broker_tag] = size
+
+    async def _close_window(self, windows: _Windows, broker_tag: str) -> None:
+        """Cancel a broker consumer and keep track of the messages it still holds."""
+        if len(windows.live) == 1:
+            # An auto-delete queue goes with its last consumer.
+            await self._open_window(windows, 1)
+        aio_queue = await self._queue(windows.queue)
+        # First, or drain_events takes it for one that the broker cancelled.
+        size = windows.live.pop(broker_tag)
+        try:
+            await aio_queue.cancel(broker_tag)
+        except BaseException:
+            windows.live[broker_tag] = size
+            raise
+        # What the broker sent before it read the cancel has arrived by now.
+        windows.strays |= {
+            tag for tag, incoming in self._delivery_tag_map.items() if incoming.consumer_tag == broker_tag
+        }
+
+    async def _fit_all_windows(self) -> None:
+        async with self._lock:
+            self._refit_due = False
+            try:
+                for tag in list(self._consumers):
+                    await self._fit_windows(tag)
+            except _amqp_channel_errors:
+                # The channel went meanwhile, or the queue under a consumer did.
+                # Either way the consumers are gone, which the caller can cure.
+                self._raise_if_consumers_lost()
+                raise
+
+    def _refit_soon(self) -> None:
+        """Have drain_events fit the windows, once more messages were settled."""
+
+        def due() -> None:
+            self._refit_timer = None
+            self._refit_due = True
+            self._interrupted.set()
+
+        if self._refit_timer is None:
+            self._refit_timer = asyncio.get_running_loop().call_later(_REPLACE_DELAY, due)
 
     async def basic_cancel(self, consumer_tag: str) -> None:
-        entry = self._consumers.pop(consumer_tag, None)
-        if self.no_ack_consumers is not None:
-            self.no_ack_consumers.discard(consumer_tag)
-        if entry is None:
+        async with self._lock:
+            await self._cancel_consumer(consumer_tag)
+
+    async def _cancel_consumer(self, consumer_tag: str) -> None:
+        windows = self._windows.get(consumer_tag)
+        self._forget_consumer(consumer_tag)
+        if windows is None:
             return
 
-        aio_queue = self._declared_queues.get(entry[0])
-        # A channel the broker has taken away carries no consumers any more,
-        # and cancelling on it would only raise.
-        if aio_queue is not None and not self._lost_connection and not self._aio_channel.is_closed:
-            await aio_queue.cancel(consumer_tag)
+        aio_queue = self._declared_queues.get(windows.queue)
+        for broker_tag in list(windows.live):
+            # A channel the broker has taken away carries no consumers any more,
+            # and cancelling on it would only raise.
+            if aio_queue is not None and not self._lost_connection and not self._aio_channel.is_closed:
+                await aio_queue.cancel(broker_tag)
+
+    def _forget_consumer(self, consumer_tag: str) -> None:
+        self._consumers.pop(consumer_tag, None)
+        self._windows.pop(consumer_tag, None)
+        if self.no_ack_consumers is not None:
+            self.no_ack_consumers.discard(consumer_tag)
 
     # ---- drain_events ------------------------------------------------------
 
@@ -684,12 +973,26 @@ class Channel:
         """Deliver one buffered message to its consumer.
 
         Returns False when nothing arrived before ``timeout``. Raises a member
-        of :attr:`Transport.connection_errors` once the connection is gone, so
-        the caller can reconnect instead of waiting on a buffer nothing will
-        ever fill again. A channel the broker closed on its own is reopened
-        here, with its queues and consumers restored.
+        of :attr:`Transport.connection_errors` once the connection is gone, or
+        the channel or a consumer on it: what the caller holds unacknowledged
+        is sent again. The next call puts the queues and consumers back.
         """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not await self._drain_event(timeout):
+            # Maybe it was woken up only to fit the windows, so time can be left.
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+            if self._closed or (timeout is not None and timeout <= 0):
+                return False
+        return True
+
+    async def _drain_event(self, timeout: float | None) -> bool:
+        # Cleared before the state it announces is read, so that nothing is missed.
+        self._interrupted.clear()
+        self._raise_if_consumers_lost()
         await self._ensure_open()
+        if self._refit_due:
+            await self._fit_all_windows()
 
         if timeout is not None and timeout <= 0:
             # A non-blocking poll. asyncio.wait_for(timeout=0) cancels the get
@@ -715,6 +1018,7 @@ class Channel:
                 await asyncio.wait((getter, interrupted))
 
             if getter.cancelled():
+                self._raise_if_consumers_lost()
                 self._raise_if_connection_lost()
                 return False
             queue_name, message = getter.result()
@@ -724,7 +1028,12 @@ class Channel:
 
     async def _deliver_to_consumer(self, queue: str, message: Message) -> None:
         """Hand a message to the consumer the broker delivered it to."""
-        callback = self._callback_for(queue, message.delivery_info.get("consumer_tag", ""))
+        consumer_tag = message.delivery_info.get("consumer_tag", "")
+        entry = self._consumers.get(consumer_tag)
+        if entry is not None and not entry[2] and self._is_void(message.delivery_tag):
+            # It waited for room in the buffer while its channel was replaced.
+            return
+        callback = self._callback_for(queue, consumer_tag)
         if callback is None:
             # The consumer was cancelled between the delivery and this drain.
             # Hand the message back rather than dropping it.
@@ -771,15 +1080,48 @@ class Channel:
 
     # ---- ack / reject / recover -------------------------------------------
 
-    async def basic_ack(self, delivery_tag: str, multiple: bool = False) -> None:
+    def _number(self, incoming: aio_pika.abc.AbstractIncomingMessage) -> str:
+        """Return a delivery tag that no earlier channel has used."""
+        number = self._tag_offset + incoming.delivery_tag  # type: ignore[operator]  # ty: ignore[unsupported-operator]
+        self._last_tag = max(self._last_tag, number)
+        return str(number)
+
+    def _is_void(self, delivery_tag: str | None) -> bool:
+        """Whether a delivery belongs to a channel that is gone."""
+        if not self._tag_offset or not delivery_tag:
+            return False
+        return int(delivery_tag) <= self._tag_offset
+
+    def _settle(self, delivery_tag: str) -> aio_pika.abc.AbstractIncomingMessage | None:
+        """Stop tracking a delivery, and return what acknowledges it."""
         incoming = self._delivery_tag_map.pop(delivery_tag, None)
+        if incoming is None:
+            if self._is_void(delivery_tag):
+                # A task that outlives the shutdown of its worker is no news.
+                log = logger.debug if self._handed_back else logger.warning
+                log(
+                    "Delivery %s cannot be settled: its channel is gone and the broker sends the message again",
+                    delivery_tag,
+                )
+            return None
+        for windows in self._windows.values():
+            if delivery_tag in windows.strays:
+                windows.strays.discard(delivery_tag)
+                if windows.excess:
+                    windows.excess -= 1
+                else:
+                    self._refit_soon()
+        return incoming
+
+    async def basic_ack(self, delivery_tag: str, multiple: bool = False) -> None:
+        incoming = self._settle(delivery_tag)
         if incoming is None:
             return
         if multiple:
-            self._forget_tags_up_to(delivery_tag)
+            self._settle_up_to(delivery_tag)
         await incoming.ack(multiple=multiple)
 
-    def _forget_tags_up_to(self, delivery_tag: str) -> None:
+    def _settle_up_to(self, delivery_tag: str) -> None:
         """Drop every tracked tag the broker considers acknowledged.
 
         A multiple ack covers every delivery tag up to and including the one
@@ -789,11 +1131,11 @@ class Channel:
         """
         acknowledged = int(delivery_tag)
         for tag in [t for t in self._delivery_tag_map if int(t) <= acknowledged]:
-            del self._delivery_tag_map[tag]
+            self._settle(tag)
 
     async def basic_reject(self, delivery_tag: str, requeue: bool = True) -> None:
-        incoming = self._delivery_tag_map.pop(delivery_tag, None)
-        if incoming:
+        incoming = self._settle(delivery_tag)
+        if incoming is not None:
             await incoming.reject(requeue=requeue)
 
     async def basic_qos(self, prefetch_count: int = 0) -> None:
@@ -801,31 +1143,19 @@ class Channel:
 
         Args:
             prefetch_count: Number of unacknowledged messages the broker
-                will deliver before waiting. 0 means unlimited.
+                will deliver to each consumer before waiting. 0 means unlimited.
 
-        RabbitMQ fixes a consumer's credit when the consumer is registered
-        and leaves it alone afterwards, with either value of the global flag,
-        so the consumers already running are registered again here. Without
-        that a prefetch set after consuming started would change nothing.
-
-        A consumer that does not acknowledge is left where it is. Prefetch
-        means nothing to it, and cancelling it would take an auto-delete queue
-        with it: the worker's mailbox is one, and it would be gone for as long
-        as the swap takes, dropping the control messages sent meanwhile.
+        It applies to the running consumers too, without a moment in which a
+        queue has no consumer. A lower count takes messages back from nobody:
+        those above it are not replaced once they are acknowledged.
         """
         await self._ensure_open()
-        await self._aio_channel.set_qos(prefetch_count=prefetch_count)
-        if prefetch_count == self._prefetch_count:
-            return
-
         self._prefetch_count = prefetch_count
-        for tag, (queue_name, _callback, no_ack) in list(self._consumers.items()):
-            if no_ack:
-                continue
-            aio_queue = self._declared_queues.get(queue_name)
-            if aio_queue is not None:
-                await aio_queue.cancel(tag)
-            await self._start_aio_consumer(tag, queue_name, no_ack)
+        if any(not no_ack for _queue, _callback, no_ack in self._consumers.values()):
+            await self._fit_all_windows()
+        else:
+            async with self._lock:
+                await self._aio_channel.set_qos(prefetch_count=prefetch_count)
 
     async def basic_recover(self, requeue: bool = True) -> None:
         """Request the broker to redeliver all unacknowledged messages.
@@ -1099,6 +1429,10 @@ class Transport(BaseTransport):
             # what aio-pika clears when the peer or the network ends it.
             and not connection.is_closed
             and connection.connected.is_set()
+            # It clears it in a task of its own, though, which a caller that
+            # retries at once never lets run. aiormq knows right away.
+            and connection.transport is not None
+            and not connection.transport.connection.is_closed
         )
 
     @property
