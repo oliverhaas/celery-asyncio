@@ -1090,6 +1090,48 @@ class test_sync_task_termination(AioPoolCase):
         assert revoked == []
         assert self.meta(req.id)["status"] == states.SUCCESS
 
+    def test_a_lock_that_the_termination_left_held_is_released(self):
+        lock, held = threading.RLock(), threading.Event()
+
+        @self.app.task(name="sync.holds_a_lock", shared=False)
+        def holds_a_lock():
+            lock.acquire()
+            held.set()
+            while not self.release.is_set():
+                time.sleep(0.01)
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        task_id = self.apply(pool, "sync.holds_a_lock", rec)
+        assert held.wait(10)
+
+        assert pool.terminate_job(task_id)
+
+        assert rec.done.wait(10)
+        assert lock.acquire(timeout=5)
+        lock.release()
+
+    def test_a_logging_lock_that_a_caught_soft_limit_left_held_is_released(self):
+        handler = logging.StreamHandler()
+
+        @self.app.task(name="sync.holds_a_logging_lock", shared=False)
+        def holds_a_logging_lock():
+            try:
+                handler.lock.acquire()
+                while not self.release.is_set():
+                    time.sleep(0.01)
+            except SoftTimeLimitExceeded:
+                return "gave up"
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        self.apply(pool, "sync.holds_a_logging_lock", rec, soft_timeout=0.1)
+
+        assert rec.done.wait(10)
+        assert rec.result[0] == 0
+        assert handler.lock.acquire(timeout=5)
+        handler.lock.release()
+
     def test_the_thread_runs_the_next_task_after_a_termination(self):
         marks = self._busy_task("sync.terminated_first")
 

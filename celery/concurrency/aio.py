@@ -14,6 +14,7 @@ This is the default pool for celery-asyncio workers.
 import asyncio
 import ctypes
 import inspect
+import logging
 import os
 import sys
 import threading
@@ -21,6 +22,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
+from contextlib import suppress
 from functools import partial
 from threading import Lock
 from typing import Any
@@ -379,6 +381,34 @@ def _raise_in_thread(thread_id: int, exc: type[BaseException] | None) -> int:
     )
 
 
+_RLock: Any = type(threading.RLock())
+
+
+def _release_left_locks(exc: BaseException | None) -> None:
+    """Release the reentrant locks that an interrupt has left held by the calling thread.
+
+    It can land between the acquire and the ``with`` block. The traceback of ``exc`` leads to that lock. Those of
+    logging are checked in any case, as the task can have caught the interrupt. A plain lock has no owner to check.
+    """
+    # Not gc.get_objects(): its list keeps objects of other threads alive, and what they drop meanwhile ends in
+    # this thread, where a generator cannot release the lock it holds.
+    module = vars(logging)
+    handlers = [ref() for ref in module["_handlerList"]]
+    scopes = [module, *(vars(handler) for handler in handlers if handler is not None)]
+    tb = exc.__traceback__ if exc is not None else None
+    while tb is not None:
+        scopes += [tb.tb_frame.f_globals, tb.tb_frame.f_locals]
+        for value in tb.tb_frame.f_locals.values():
+            # A proxy raises here when there is nothing behind it.
+            with suppress(Exception):
+                scopes += [vars(type(value)), vars(value)]
+        tb = tb.tb_next
+    for scope in scopes:
+        for value in list(scope.values()):
+            while type(value) is _RLock and value._is_owned():
+                value.release()
+
+
 class _SyncInterrupt(BaseException):
     """Raised in a sync task's thread to stop the task.
 
@@ -522,7 +552,11 @@ class SyncJob:
         if self._phase >= _PAST_BODY:
             return
         self._phase = _PAST_BODY
-        self._drop_pending()
+        try:
+            self._drop_pending()
+        finally:
+            if self._interrupt is not None:
+                _release_left_locks(sys.exception())
         stop = self._interrupt
         if stop is not None and issubclass(stop, _SyncInterrupt) and not isinstance(sys.exception(), _SyncInterrupt):
             raise stop

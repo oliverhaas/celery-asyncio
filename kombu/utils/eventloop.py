@@ -95,7 +95,8 @@ class LoopRunner:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._pid: int | None = None
-        self._lock = threading.Lock()
+        # Reentrant, so that the worker can release it when a time limit stops a task that has just acquired it.
+        self._lock = threading.RLock()
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
@@ -207,7 +208,7 @@ class LoopRunner:
 
 
 _default_runner: LoopRunner | None = None
-_default_runner_lock = threading.Lock()
+_default_runner_lock = threading.RLock()
 
 
 def default_loop_runner() -> LoopRunner:

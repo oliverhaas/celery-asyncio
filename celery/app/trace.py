@@ -846,10 +846,16 @@ def build_tracer(
                                 with concurrent.futures.ThreadPoolExecutor(1) as pool:
                                     R = retval = pool.submit(context.run, asyncio.run, retval).result()
                     finally:
-                        _callback_publish_retry.reset(body_publish_token)
-                        _store_retry.reset(body_token)
-                        if body_window is not None:
+                        try:
+                            if body_window is not None:
+                                body_window.close()
+                        except BaseException:
+                            # The interrupt can land on the way into close(), which then has done nothing.
                             body_window.close()
+                            raise
+                        finally:
+                            _callback_publish_retry.reset(body_publish_token)
+                            _store_retry.reset(body_token)
                     state = SUCCESS
                 except Reject as exc:
                     I, R = Info(REJECTED, exc), ExceptionInfo(internal=True)

@@ -1187,6 +1187,17 @@ class test_trace(TraceCase):
 
         assert events == ["open", "body", "close", "stored"]
 
+    def test_the_pool_window_closes_when_an_interrupt_lands_on_the_way(self):
+        window = Mock(name="window", close=Mock(side_effect=[asyncio.CancelledError, None]))
+        token = sync_body_window.set(window)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                self.trace(self.add, (2, 2), {}, eager=False)
+        finally:
+            sync_body_window.reset(token)
+
+        assert window.close.call_count == 2
+
     def test_an_eager_call_leaves_the_pool_window_alone(self):
         window = Mock(name="window")
         token = sync_body_window.set(window)
