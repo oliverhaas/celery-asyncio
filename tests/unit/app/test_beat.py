@@ -424,6 +424,16 @@ class test_Scheduler:
         s.install_default_entries({})
         assert "celery.backend_cleanup" not in s.data
 
+    def test_a_backend_with_rows_that_always_expire_is_cleaned_up_without_result_expires(self):
+        self.app.conf.result_expires = 0
+        self.app.backend.supports_autoexpire = False
+        self.app.backend.always_needs_cleanup = True
+        scheduler = mScheduler(app=self.app)
+
+        scheduler.install_default_entries({})
+
+        assert "celery.backend_cleanup" in scheduler.schedule
+
     def test_due_tick(self):
         scheduler = mScheduler(app=self.app)
         scheduler.add(name="test_due_tick", schedule=always_due, args=(1, 2), kwargs={"foo": "bar"})

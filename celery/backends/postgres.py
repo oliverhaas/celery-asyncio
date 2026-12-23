@@ -93,6 +93,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     """PostgreSQL task result backend on psycopg 3."""
 
     supports_autoexpire = False
+    #: Finished chords and failed results have an expiry of their own.
+    always_needs_cleanup = True
     supports_native_join = True
     supports_result_compression = True
     supports_failure_expires = True

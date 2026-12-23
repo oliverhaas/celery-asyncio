@@ -317,7 +317,8 @@ class Scheduler:
 
     def install_default_entries(self, data):
         entries = {}
-        if self.app.conf.result_expires and not self.app.backend.supports_autoexpire:
+        backend = self.app.backend
+        if (self.app.conf.result_expires or backend.always_needs_cleanup) and not backend.supports_autoexpire:
             if "celery.backend_cleanup" not in data:
                 entries["celery.backend_cleanup"] = {
                     "task": "celery.backend_cleanup",

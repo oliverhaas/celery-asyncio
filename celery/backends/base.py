@@ -257,6 +257,10 @@ class Backend:
     #: in this case.
     supports_autoexpire = False
 
+    #: If true some rows expire even when :setting:`result_expires` is 0,
+    #: so the backend_cleanup task is triggered then too.
+    always_needs_cleanup = False
+
     #: Set to true if the backend is persistent by default.
     persistent = True
 
