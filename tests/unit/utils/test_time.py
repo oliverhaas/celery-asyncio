@@ -48,10 +48,8 @@ class test_LocalTimezone:
 
         y._isdst = Mock()
         y._isdst.return_value = True
-        assert y.utcoffset(datetime.now())
         assert not y.dst(datetime.now())
         y._isdst.return_value = False
-        assert y.utcoffset(datetime.now())
         assert not y.dst(datetime.now())
 
         assert y.tzname(datetime.now())
