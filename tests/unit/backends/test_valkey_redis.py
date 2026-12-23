@@ -1529,6 +1529,62 @@ class test_RedisBackend_async_client:
         assert len(sentinels) == 2
         assert {id(c.args[0]) for c in aclose.await_args_list} == {id(c) for c in (client, *sentinels)}
 
+    @pytest.mark.parametrize(
+        "backend_url, from_a_thread",
+        [("redis://localhost:6379/1", False), ("sentinel://localhost:26379/1", True)],
+    )
+    async def test_a_rotated_token_reaches_every_pool_of_a_provider(self, backend_url, from_a_thread):
+        redis = pytest.importorskip("redis")
+        from kombu.transport.valkey_redis import Transport
+
+        class Provider(redis.credentials.StreamingCredentialProvider):
+            def get_credentials(self):
+                return "user", "old"
+
+            def on_next(self, callback):
+                self.send = callback
+
+            def on_error(self, callback):
+                raise NotImplementedError
+
+            def is_streaming(self):
+                return True
+
+        served = []
+
+        async def re_auth_async(pool, token):
+            served.append((pool, token, asyncio.get_running_loop()))
+
+        def re_auth_sync(pool, token):
+            served.append((pool, token, None))
+
+        provider = Provider()
+        self.app.conf.redis_backend_credential_provider = provider
+        self.app.conf.result_backend = backend_url
+        self.app.conf.result_backend_transport_options = {"master_name": "mymaster"}
+        with patch("kombu.transport._valkey_redis_compat._VALKEY_AVAILABLE", False):
+            backend = self.app._get_backend()
+        broker = Transport(url="redis://localhost:6379", credential_provider=provider)
+        with (
+            patch.object(redis.asyncio.Redis, "ping", AsyncMock()),
+            patch.object(redis.asyncio.ConnectionPool, "re_auth_callback", re_auth_async),
+            patch.object(redis.ConnectionPool, "re_auth_callback", re_auth_sync),
+        ):
+            pools = [backend.client.connection_pool, backend.async_client.connection_pool]
+            await broker.connect()
+            pools += [broker._client.connection_pool, broker._subclient.connection_pool]
+            if from_a_thread:
+                await asyncio.to_thread(provider.send, "new")
+            else:
+                await provider.send("new")
+            await asyncio.sleep(0.05)
+
+        assert {pool.connection_kwargs["credential_provider"] for pool in pools} == {provider}
+        loop = asyncio.get_running_loop()
+        assert len(served) == 4
+        assert set(served) == {(pool, "new", None if pool is pools[0] else loop) for pool in pools}
+        await broker.close()
+
 
 async def _async_client_of(backend):
     return backend.async_client

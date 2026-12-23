@@ -20,6 +20,7 @@ from types import ModuleType
 from urllib.parse import unquote
 
 from kombu.transport._valkey_redis_compat import (
+    follow_token_rotation,
     get_all_channel_errors,
     get_all_connection_errors,
     resolve_async_lib,
@@ -1056,8 +1057,10 @@ return 1
         await self._awith_store_retry(store)
 
     def _create_client(self, **params):
+        pool = self._get_pool(**params)
+        follow_token_rotation(params.get("credential_provider"), pool)
         return self._get_client()(
-            connection_pool=self._get_pool(**params),
+            connection_pool=pool,
         )
 
     def _get_client(self):
@@ -1088,7 +1091,9 @@ return 1
         return self._get_async_connection_pool_class()(**params)
 
     def _create_async_client(self, **params):
-        return self._get_async_client_class()(connection_pool=self._get_async_pool(**params))
+        pool = self._get_async_pool(**params)
+        follow_token_rotation(params.get("credential_provider"), pool)
+        return self._get_async_client_class()(connection_pool=pool)
 
     def _async_connparams(self):
         """``connparams`` with the connection class swapped for its async twin.
@@ -1565,7 +1570,8 @@ class SentinelBackend(RedisBackend):
             data = super()._params_from_url(url=chunk, defaults=defaults)
             connparams["hosts"].append(data)
         for param in ("host", "port", "db", "password"):
-            connparams.pop(param)
+            # No password is there when a credential provider is.
+            connparams.pop(param, None)
 
         # Adding db/password/username in connparams to connect to the correct
         # instance. Without the username an ACL-protected master rejects the

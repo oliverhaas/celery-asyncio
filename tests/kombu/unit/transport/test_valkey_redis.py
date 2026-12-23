@@ -8,6 +8,7 @@ import gc
 import json
 import logging
 import re
+import ssl
 from collections import deque
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1454,6 +1455,39 @@ class TestDocumentedTransportOptions:
         assert ch._delivery_limit == 3
         assert ch._block_timeout == 1.0
         assert ch._fanout_prefix == "/0."
+
+
+@pytest.mark.parametrize("scheme", ["rediss", "valkeys"])
+class TestCertificateCheck:
+    async def _connection(self, url, **options):
+        t = Transport(url=url, **options)
+        with patch.object(t._aiolib.Redis, "ping", AsyncMock()):
+            await t.connect()
+        return t._client.connection_pool.make_connection()
+
+    @pytest.mark.parametrize(
+        "query, options, expected",
+        [
+            ("", {}, ssl.CERT_REQUIRED),
+            ("?ssl_cert_reqs=CERT_REQUIRED", {}, ssl.CERT_REQUIRED),
+            ("?socket_timeout=20&ssl_cert_reqs=CERT_OPTIONAL", {}, ssl.CERT_OPTIONAL),
+            ("?ssl_cert_reqs=CERT_NONE", {}, ssl.CERT_NONE),
+            ("?ssl_cert_reqs=none", {}, ssl.CERT_NONE),
+            ("", {"ssl_cert_reqs": "CERT_REQUIRED"}, ssl.CERT_REQUIRED),
+            ("", {"ssl_cert_reqs": ssl.CERT_NONE}, ssl.CERT_NONE),
+        ],
+    )
+    async def test_it_goes_by_the_names_of_the_ssl_module_too(self, scheme, query, options, expected):
+        connection = await self._connection(f"{scheme}://localhost/0{query}", **options)
+        assert connection.cert_reqs == expected
+
+    @pytest.mark.parametrize(
+        "query, options",
+        [("?ssl_cert_reqs=CERT_NO", {}), ("?ssl_cert_reqs=cert_none", {}), ("", {"ssl_cert_reqs": "CERT_NO"})],
+    )
+    async def test_an_unknown_name_is_refused(self, scheme, query, options):
+        with pytest.raises(Exception, match="Invalid SSL Certificate Requirements Flag"):
+            await self._connection(f"{scheme}://localhost/0{query}", **options)
 
 
 # ---------------------------------------------------------------------------

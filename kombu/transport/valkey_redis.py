@@ -77,6 +77,8 @@ from kombu.exceptions import ConnectionError, InconsistencyError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.transport._valkey_redis_compat import (
+    client_cert_reqs,
+    follow_token_rotation,
     get_all_channel_errors,
     get_all_connection_errors,
     normalize_url,
@@ -2389,6 +2391,8 @@ class Transport(BaseTransport):
         """
         kwargs = {k: v for k, v in self._options.items() if k not in self._TRANSPORT_ONLY_OPTIONS}
         kwargs.setdefault("max_connections", DEFAULT_MAX_CONNECTIONS)
+        if "ssl_cert_reqs" in kwargs:
+            kwargs["ssl_cert_reqs"] = client_cert_reqs(kwargs["ssl_cert_reqs"])
         block_timeout = _duration_option(self._options, "block_timeout", DEFAULT_BLOCK_TIMEOUT)
         configured = self._configured_socket_timeout()
         if configured is None:
@@ -2463,6 +2467,7 @@ class Transport(BaseTransport):
                     # No limit on the wait: running into one raises a connection
                     # error, for which the client would close a healthy connection.
                     pool = self._pool_class.from_url(self._url, decode_responses=False, timeout=None, **client_kw)
+                    follow_token_rotation(client_kw.get("credential_provider"), pool)
                     clients.append(self._aiolib.Redis.from_pool(pool))
                     await clients[-1].ping()
             except BaseException:
