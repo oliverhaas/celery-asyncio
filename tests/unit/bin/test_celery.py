@@ -57,14 +57,14 @@ def test_a_plugin_can_bring_a_removed_command_back(cli_runner: CliRunner, monkey
     assert done.output == "a shell\n"
 
 
-@pytest.mark.parametrize(("pid", "returncode"), [(1, 143), (2, -15)])
-def test_a_sigterm_during_the_imports_ends_pid_1_as_any_other_process(pid, returncode):
+@pytest.mark.parametrize(("pid", "name", "returncode"), [(1, "SIGTERM", 143), (1, "SIGQUIT", 131), (2, "SIGTERM", -15)])
+def test_a_signal_during_the_imports_ends_pid_1_as_any_other_process(pid, name, returncode):
     script = f"""
 import os, signal, sys
 from types import SimpleNamespace
 from celery.__main__ import main
 os.getpid = lambda: {pid}
-sys.modules["celery.bin.celery"] = SimpleNamespace(main=lambda: signal.raise_signal(signal.SIGTERM))
+sys.modules["celery.bin.celery"] = SimpleNamespace(main=lambda: signal.raise_signal(signal.{name}))
 main()
 """
 

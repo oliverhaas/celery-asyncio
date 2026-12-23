@@ -14,7 +14,9 @@ def main() -> None:
     if os.getpid() == 1:
         # The kernel drops a signal that PID 1 of a container has no handler for. Until the
         # command installs its own handlers, exit as every other process does by default.
-        signal.signal(signal.SIGTERM, lambda signum, frame: os._exit(128 + signum))
+        # Python itself has a handler for SIGINT.
+        for signum in (signal.SIGTERM, signal.SIGQUIT):
+            signal.signal(signum, lambda signum, frame: os._exit(128 + signum))
 
         from celery.platforms import unblock_stop_signals
 
