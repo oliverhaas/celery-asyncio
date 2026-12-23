@@ -4,12 +4,11 @@
 
 import annotationlib
 import asyncio
-import functools
 import inspect
 import sys
 import types
-from contextlib import contextmanager
 from contextvars import ContextVar
+from operator import attrgetter
 
 from asgiref.sync import sync_to_async
 from kombu import serialization
@@ -36,12 +35,12 @@ from celery.utils.eventloop import current_loop, default_loop_runner
 from celery.utils.functional import mattrgetter, maybe_list
 from celery.utils.imports import instantiate
 from celery.utils.nodenames import gethostname
+from celery.utils.overrides import forget_overrides, use_override
 from celery.utils.serialization import raise_with_context
-from celery.utils.threads import call_in_own_thread
 
 from .annotations import resolve_all as resolve_all_annotations
 from .registry import _unpickle_task_v2
-from .utils import appstr
+from .utils import appstr, is_async_task
 
 __all__ = ("Context", "Task")
 
@@ -334,51 +333,6 @@ class Context:
 
 #: Set in an `apply_async` that runs in a thread for `aapply_async`: the loop that waits for it.
 _aapply_async_loop: ContextVar[asyncio.AbstractEventLoop | None] = ContextVar("aapply_async_loop", default=None)
-
-#: Set in an override of `apply_async`: the name of its task.
-_overriding_task: ContextVar[str | None] = ContextVar("overriding_task", default=None)
-
-
-@contextmanager
-def _in_override(task_name):
-    token = _overriding_task.set(task_name)
-    try:
-        yield
-    finally:
-        _overriding_task.reset(token)
-
-
-def _mark_override(apply_async):
-    """Return `apply_async`, an override of :meth:`Task.apply_async`, so that `aapply_async` can tell its own calls."""
-    if inspect.iscoroutinefunction(apply_async):
-
-        @functools.wraps(apply_async)
-        async def marked(self, *args, **kwargs):
-            with _in_override(self.name):
-                return await apply_async(self, *args, **kwargs)
-
-    else:
-
-        @functools.wraps(apply_async)
-        def marked(self, *args, **kwargs):
-            with _in_override(self.name):
-                return apply_async(self, *args, **kwargs)
-
-    return marked
-
-
-async def _aapply_async_with_apply_async(self, *args, **kwargs):
-    """:meth:`Task.aapply_async` of a task class that only overrides :meth:`Task.apply_async`."""
-    if _overriding_task.get() == self.name:
-        # The override itself calls it, to send the task.
-        return await Task.aapply_async(self, *args, **kwargs)
-    if inspect.iscoroutinefunction(self.apply_async):
-        return await self.apply_async(*args, **kwargs)
-    token = _aapply_async_loop.set(asyncio.get_running_loop())
-    try:
-        return await call_in_own_thread(functools.partial(self.apply_async, *args, **kwargs))
-    finally:
-        _aapply_async_loop.reset(token)
 
 
 async def _run_with_arun(self, *args, **kwargs):
@@ -711,19 +665,13 @@ class Task:
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
 
-        def depth(method):
-            return next(depth for depth, base in enumerate(cls.__mro__) if method in vars(base))
-
         if cls.run is Task.run and cls.arun is not Task.arun:
             # The worker looks at `run` to tell an async task.
             cls.run = _run_with_arun
-        if depth("apply_async") < depth("aapply_async"):
-            # The override counts for a task that an async caller sends, too.
-            cls.apply_async = _mark_override(cls.apply_async)
-            cls.aapply_async = _aapply_async_with_apply_async
+        use_override(cls, "apply_async", "aapply_async", waiting_loop=_aapply_async_loop, key=attrgetter("name"))
 
     def __call__(self, *args, **kwargs):
-        if inspect.iscoroutinefunction(self.run):
+        if is_async_task(self):
             # The body runs after this returns, so the request has to stay
             # pushed for longer than the call.
             return self._acall(args, kwargs)
@@ -739,7 +687,8 @@ class Task:
         _task_stack.push(self)
         self.push_request(args=args, kwargs=kwargs)
         try:
-            return await self.run(*args, **kwargs)
+            result = self.run(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
         finally:
             self.pop_request()
             _task_stack.pop()
@@ -775,7 +724,7 @@ class Task:
                         result = await some_async_operation(x, y)
                         return result
         """
-        if inspect.iscoroutinefunction(self.run):
+        if is_async_task(self):
             return await self.run(*args, **kwargs)
         result = await sync_to_async(self.run, thread_sensitive=False)(*args, **kwargs)
         # A decorator can hide an async function.
@@ -1018,7 +967,7 @@ class Task:
             )
             args, kwargs = serialization.loads(data, content_type, content_encoding, accept=[content_type])
             # The body may send its own task again.
-            with denied_join_result(), _in_override(None):
+            with denied_join_result(), forget_overrides():
                 return self.apply(args, kwargs, task_id=task_id or uuid(), link=link, link_error=link_error, **options)
         else:
             return app.send_task(
@@ -1070,7 +1019,7 @@ class Task:
             )
             eager_args, eager_kwargs = serialization.loads(data, content_type, content_encoding, accept=[content_type])
             # The body may send its own task again.
-            with denied_join_result(), _in_override(None):
+            with denied_join_result(), forget_overrides():
                 # Use aapply() which uses the async tracer - this properly handles
                 # async task functions without blocking the event loop
                 return await self.aapply(

@@ -527,6 +527,41 @@ Then start as usual:
 celery -A myapp flower
 ```
 
+## Sentry and OpenTelemetry
+
+The Celery integrations of both import `billiard`, so install it next to
+celery-asyncio. Celery itself does not use it. This was tested with sentry-sdk
+3.1 and opentelemetry-instrumentation-celery 0.67b2.
+
+**Sentry** reports sync tasks as before. It does not see the end of an async
+task, so it records no transaction for one, and it does not report its failure.
+A signal receiver can report it:
+
+```python
+import sentry_sdk
+from celery.signals import task_failure
+
+
+@task_failure.connect
+def report_failure(sender, task_id, exception, **kwargs):
+    if sender.throws and isinstance(exception, sender.throws):
+        return
+    with sentry_sdk.new_scope() as scope:
+        scope.set_transaction_name(sender.name)
+        scope.set_tag("celery_task_id", task_id)
+        sentry_sdk.capture_exception(exception)
+```
+
+Sentry drops the second report of an exception, so a failed sync task is still
+reported once.
+
+**OpenTelemetry** looks for the package `celery`, and does nothing without it. Turn
+that check off:
+
+```python
+CeleryInstrumentor().instrument(skip_dep_check=True)
+```
+
 ## kombu used directly
 
 `Connection`, `Producer`, `Consumer`, `Exchange`, `Queue`, `SimpleQueue` and

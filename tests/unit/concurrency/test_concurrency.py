@@ -623,6 +623,24 @@ class test_TaskPool:
         assert info["loop-active"] == [1, 2]
 
 
+class test_async_task_with_a_plain_wrapper(AioPoolCase):
+    def test_it_runs_on_the_loop(self):
+        threads = []
+
+        @self.app.task(name="aio.wrapped", shared=False)
+        async def wrapped():
+            threads.append(threading.current_thread())
+
+        wrapped.run = Mock(side_effect=wrapped.run)
+        pool = self.start_pool()
+        rec = Recorder()
+
+        self.apply(pool, "aio.wrapped", rec)
+
+        assert rec.done.wait(10)
+        assert threads == [pool._loop_workers[0]._thread]
+
+
 class test_async_task_failures(AioPoolCase):
     def test_soft_time_limit_fails_the_task(self, caplog):
         @self.app.task(name="aio.soft_limit", shared=False)

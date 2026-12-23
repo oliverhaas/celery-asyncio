@@ -30,6 +30,7 @@ from celery.app.amqp import _callback_publish_retry
 from celery.app.task import Context, EagerReplaced
 from celery.app.task import Task as BaseTask
 from celery.app.task import get_actual_ignore_result
+from celery.app.utils import is_async_task
 from celery.backends.base import _store_retry
 from celery.exceptions import (
     BackendGetMetaError,
@@ -1108,7 +1109,7 @@ def build_async_tracer(
         fun = task
     else:
         # arun() takes a sync body to a thread.
-        fun = task.run if inspect.iscoroutinefunction(task.run) else task.arun
+        fun = task.run if is_async_task(task) else task.arun
 
     loader = loader or app.loader
     deduplicate_successful_tasks = (

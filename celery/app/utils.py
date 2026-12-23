@@ -2,6 +2,7 @@
 # https://github.com/celery/celery
 """App utilities: Compat settings, bug-report tool, pickling apps."""
 
+import inspect
 import os
 import platform as _platform
 import re
@@ -38,6 +39,7 @@ __all__ = (
     "bugreport",
     "filter_hidden_settings",
     "find_app",
+    "is_async_task",
 )
 
 #: Format used to generate bug-report information.
@@ -334,6 +336,12 @@ def detect_settings(conf, preconf=None, ignore_keys=None, prefix=None, all_keys=
         deprecated_settings=is_in_old,
         prefix=prefix,
     )
+
+
+def is_async_task(task):
+    """Whether the body of `task` is an ``async def``."""
+    # Sentry puts a plain function in front of the body of the task object.
+    return inspect.iscoroutinefunction(task.run) or inspect.iscoroutinefunction(getattr(type(task), "run", None))
 
 
 def _is_in_use(name, conf):

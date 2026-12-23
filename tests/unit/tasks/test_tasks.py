@@ -2051,6 +2051,30 @@ class test_apply_async(TasksCase):
         assert calls == [variant]
         assert [headers["id"] for headers in published] == [sent.id]
 
+    async def test_an_override_leads_to_the_ones_of_its_base_classes(self):
+        calls = []
+
+        class FirstTask(Task):
+            def apply_async(self, *args, **kwargs):
+                calls.append("first")
+                return super().apply_async(*args, **kwargs)
+
+        class SecondTask(FirstTask):
+            async def aapply_async(self, *args, **kwargs):
+                calls.append("second")
+                return await super().aapply_async(*args, **kwargs)
+
+        class ThirdTask(SecondTask):
+            def apply_async(self, *args, **kwargs):
+                calls.append("third")
+                return asyncio.run(self.aapply_async(*args, **kwargs))
+
+        with collect_published() as published:
+            await self.app.task(return_True, base=ThirdTask, shared=False).adelay()
+
+        assert calls == ["third", "second", "first"]
+        assert len(published) == 1
+
     async def test_an_override_of_aapply_async_is_not_bypassed(self):
         class BothTask(Task):
             def apply_async(self, *args, **kwargs):

@@ -2,11 +2,12 @@
 # https://github.com/celery/celery
 """Tasks auto-retry functionality."""
 
-import inspect
 from functools import wraps
 
 from celery.exceptions import Ignore, Retry
 from celery.utils.time import get_exponential_backoff_interval
+
+from .utils import is_async_task
 
 
 def add_autoretry_behaviour(task, **options):
@@ -49,7 +50,7 @@ def add_autoretry_behaviour(task, **options):
         raise await task.aretry(exc=exc, **attempt_kwargs())
 
     if autoretry_for and not hasattr(task, "_orig_run"):
-        if inspect.iscoroutinefunction(task.run):
+        if is_async_task(task):
             # Calling a coroutine function only builds the coroutine; nothing in
             # it runs until it is awaited. Wrapping the call alone in try/except
             # therefore caught nothing at all, so `autoretry_for` was silently

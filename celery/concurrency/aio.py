@@ -13,7 +13,6 @@ This is the default pool for celery-asyncio workers.
 
 import asyncio
 import ctypes
-import inspect
 import logging
 import os
 import sys
@@ -29,6 +28,7 @@ from threading import Lock
 from typing import Any
 
 from celery import signals
+from celery.app.utils import is_async_task
 from celery.exceptions import ImproperlyConfigured
 from celery.utils.log import get_logger
 from celery.utils.threads import call_in_thread
@@ -813,7 +813,7 @@ class TaskPool(BasePool):
             task_name = args[0]
             try:
                 task = self.app.tasks[task_name]
-                return inspect.iscoroutinefunction(task.run)
+                return is_async_task(task)
             except KeyError, AttributeError:
                 pass
         return False

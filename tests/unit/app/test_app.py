@@ -2206,6 +2206,28 @@ class test_overridden_send_task:
         assert message.headers["tenant"] == "acme"
         assert message.headers["seen"] == ["connection", "queue"]
 
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    async def test_it_can_send_with_asend_task(self, variant):
+        calls = []
+
+        class SyncApp(Celery):
+            def send_task(self, *args, **kwargs):
+                assert not calls
+                calls.append("sync")
+                return asyncio.run(self.asend_task(*args, **kwargs))
+
+        class AsyncApp(Celery):
+            async def send_task(self, *args, **kwargs):
+                assert not calls
+                calls.append("async")
+                return await self.asend_task(*args, **kwargs)
+
+        app = (SyncApp if variant == "sync" else AsyncApp)(set_as_current=False, broker="memory://")
+
+        result = await app.asend_task("t.sends", task_id="sent")
+
+        assert (calls, result.id) == ([variant], "sent")
+
     async def test_it_leaves_the_threads_of_the_loop_to_the_publish(self, monkeypatch):
         async def look_up_the_host(transport):
             try:

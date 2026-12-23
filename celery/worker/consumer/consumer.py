@@ -22,6 +22,7 @@ from kombu.utils.limits import TokenBucket
 
 from celery import bootsteps, signals
 from celery.app.trace import build_tracer
+from celery.app.utils import is_async_task
 from celery.exceptions import (
     CPendingDeprecationWarning,
     InvalidTaskError,
@@ -844,15 +845,13 @@ class Consumer:
         signals.task_rejected.send(sender=self, message=message, exc=exc)
 
     def update_strategies(self):
-        import inspect
-
         from celery.app.trace import build_async_tracer
 
         loader = self.app.loader
         for name, task in self.app.tasks.items():
             self.strategies[name] = task.start_strategy(self.app, self)
             task.__trace__ = build_tracer(name, task, loader, self.hostname, app=self.app)
-            if inspect.iscoroutinefunction(task.run):
+            if is_async_task(task):
                 task.__async_trace__ = build_async_tracer(name, task, loader, self.hostname, app=self.app)
 
     def create_task_handler(self):
