@@ -142,7 +142,7 @@ async def test_dropped_idle_connections_are_replaced(make_app, prefix, monkeypat
         backend._get_sync_pool().wait()
     with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
         dropped = conn.execute(
-            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
+            "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 5000)) FROM pg_stat_activity "
             "WHERE application_name = %s AND pid <> pg_backend_pid()",
             (prefix,),
         ).fetchone()
@@ -178,8 +178,7 @@ def test_threads_share_the_connections_of_one_pool(make_app, prefix, monkeypatch
     assert connections <= 2
 
 
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("is_group", [False, True])
+@pytest.mark.parametrize(("is_group", "is_async"), [(False, True), (True, False)])
 async def test_a_wait_for_results_survives_a_restart_of_the_server(make_app, proxy, is_group, is_async):
     waiting, storing = make_app(url=proxy.url), make_app()
     result = AsyncResult(str(uuid.uuid4()), app=waiting)

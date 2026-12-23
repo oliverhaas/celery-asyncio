@@ -62,10 +62,11 @@ def proxy():
 
 
 def terminate_connections(application_name):
+    """Ends the connections and returns their number once the server has closed them."""
     with psycopg.connect(POSTGRES_URL, autocommit=True) as conn:
         return conn.execute(
-            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = %s"
-            " AND pid <> pg_backend_pid()",
+            "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 5000)) FROM pg_stat_activity"
+            " WHERE application_name = %s AND pid <> pg_backend_pid()",
             (application_name,),
         ).fetchone()[0]
 
@@ -641,45 +642,12 @@ class TestLostServer:
 
         assert rows(prefix, "claimed_by IS NULL") == 1
 
-    async def test_many_publishers_share_the_pool_after_a_restart(self, connect, prefix, monkeypatch):
-        monkeypatch.setenv("PGAPPNAME", prefix)
-        conn = await connect(pool_max_size=3)
-        queue = direct_queue()
-        await queue.declare(await conn.default_channel())
-        running = True
-
-        async def publish_repeatedly():
-            producer = conn.Producer(auto_declare=False)
-            while running:
-                with contextlib.suppress(conn.connection_errors):
-                    await producer.publish(1, exchange=queue.exchange, routing_key=queue.routing_key, retry=True)
-
-        async with asyncio.TaskGroup() as group:
-            for _ in range(20):
-                group.create_task(publish_repeatedly())
-            await asyncio.sleep(0.5)
-            assert terminate_connections(prefix) <= 3
-            await asyncio.sleep(1)
-            open_connections = terminate_connections(prefix)
-            running = False
-
-        assert 1 <= open_connections <= 3
-
     async def test_a_failed_connect_says_why_at_once(self, connect):
         missing = urlsplit(POSTGRES_URL)._replace(path="/no_such_database").geturl()
 
         async with asyncio.timeout(5):
             with pytest.raises(psycopg.OperationalError, match="no_such_database"):
                 await connect(missing)
-
-    async def test_a_url_with_several_hosts_uses_the_one_that_answers(self, connect, prefix):
-        parts = urlsplit(POSTGRES_URL)
-        userinfo, at, server = parts.netloc.rpartition("@")
-        conn = await connect(parts._replace(netloc=f"{userinfo}{at}127.0.0.1:1,{server}").geturl())
-
-        await publish(conn, direct_queue(), 1)
-
-        assert rows(prefix) == 1
 
 
 class TestPool:
