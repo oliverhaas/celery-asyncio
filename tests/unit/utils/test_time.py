@@ -1,3 +1,4 @@
+import time
 from datetime import UTC, datetime, timedelta, tzinfo
 from datetime import timezone as _timezone
 from unittest.mock import Mock, patch
@@ -54,6 +55,24 @@ class test_LocalTimezone:
         assert not y.dst(datetime.now())
 
         assert y.tzname(datetime.now())
+
+    @pytest.mark.parametrize("name", ["Europe/Berlin", "America/New_York", "Australia/Lord_Howe"])
+    def test_agrees_with_the_zone_of_the_system(self, name, monkeypatch):
+        zone = ZoneInfo(name)
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+        try:
+            local = LocalTimezone()
+            for hour in range(365 * 24):
+                utc = datetime(2026, 1, 1, 0, 15, tzinfo=UTC) + timedelta(hours=hour)
+                assert utc.astimezone(local).isoformat() == utc.astimezone(zone).isoformat()
+                assert utc.astimezone(local).astimezone(UTC) == utc
+                for fold in (0, 1):
+                    wall = utc.replace(fold=fold)
+                    assert wall.replace(tzinfo=local).utcoffset() == wall.replace(tzinfo=zone).utcoffset()
+        finally:
+            monkeypatch.undo()
+            time.tzset()
 
 
 class test_iso8601:

@@ -1561,3 +1561,93 @@ class test_crontab_is_due:
         with patch_crontab_nowfun(crontab, now):
             due, remaining = crontab.is_due(last_run_at)
             assert (due, remaining) == (True, 3600)
+
+
+class test_crontab_when_the_clock_changes:
+    def runs_from(self, start, hours, *, timezone, last_run_at=None, **fields):
+        clock = start
+        end = start + timedelta(hours=hours)
+        self.app.timezone = timezone
+        schedule = crontab(app=self.app, nowfun=lambda: clock.astimezone(ZoneInfo(timezone)), **fields)
+        last_run_at = last_run_at or start
+        runs = []
+        while clock < end and len(runs) < 100:
+            due, wait = schedule.is_due(last_run_at)
+            if due:
+                runs.append(clock.astimezone(ZoneInfo(timezone)).strftime("%H:%M%z"))
+                last_run_at = clock
+            clock += timedelta(milliseconds=5) if due else timedelta(seconds=wait)
+        return runs
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({"minute": 30, "hour": 2}, ["03:30+0200"]),
+            ({"minute": "*/15", "hour": 2}, ["03:00+0200", "03:15+0200", "03:30+0200", "03:45+0200"]),
+            ({"minute": "*/30", "hour": "2,3"}, ["03:00+0200", "03:30+0200"]),
+            ({"minute": 30}, ["00:30+0100", "01:30+0100", "03:30+0200", "04:30+0200"]),
+        ],
+    )
+    def test_a_skipped_time_runs_later(self, fields, expected):
+        midnight = datetime(2026, 3, 28, 23, 0, 10, tzinfo=UTC)
+        assert self.runs_from(midnight, 4, timezone="Europe/Berlin", **fields) == expected
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({"minute": 30, "hour": 2}, ["02:30+0200"]),
+            ({"minute": "*/30", "hour": "1,2"}, ["01:00+0200", "01:30+0200", "02:00+0200", "02:30+0200"]),
+            ({"minute": 30}, ["00:30+0200", "01:30+0200", "02:30+0200", "02:30+0100", "03:30+0100"]),
+        ],
+    )
+    def test_only_a_crontab_for_every_hour_runs_at_both_of_two_equal_times(self, fields, expected):
+        midnight = datetime(2026, 10, 24, 22, 0, 10, tzinfo=UTC)
+        assert self.runs_from(midnight, 5.4, timezone="Europe/Berlin", **fields) == expected
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            ({"minute": "*/20"}, ["02:20+0100", "02:40+0100", "03:00+0100"]),
+            ({"minute": "0,30", "hour": 2}, []),
+            ({"minute": "*/20", "hour": "2,3"}, ["03:00+0100"]),
+        ],
+    )
+    def test_a_start_in_the_repeated_hour(self, fields, expected):
+        start = datetime(2026, 10, 25, 1, 12, tzinfo=UTC)
+        assert self.runs_from(start, 1, timezone="Europe/Berlin", **fields) == expected
+
+    @pytest.mark.parametrize(
+        ("start", "last_run_at", "expected"),
+        [
+            pytest.param(
+                datetime(2026, 3, 29, 1, 10, tzinfo=UTC),
+                datetime(2026, 3, 28, 1, 30, tzinfo=UTC),
+                ["03:30+0200"],
+                id="before the skipped run",
+            ),
+            pytest.param(
+                datetime(2026, 10, 25, 1, 10, tzinfo=UTC),
+                datetime(2026, 10, 24, 0, 30, tzinfo=UTC),
+                ["02:10+0100"],
+                id="after the first of two equal times",
+            ),
+            pytest.param(
+                datetime(2026, 10, 25, 1, 10, tzinfo=UTC),
+                datetime(2026, 10, 25, 0, 30, tzinfo=UTC),
+                [],
+                id="after the run at the first of two equal times",
+            ),
+        ],
+    )
+    def test_a_restart_with_a_stored_daily_run(self, start, last_run_at, expected):
+        runs = self.runs_from(start, 2, timezone="Europe/Berlin", last_run_at=last_run_at, minute=30, hour=2)
+        assert runs == expected
+
+    def test_a_change_of_half_an_hour(self):
+        evening = datetime(2026, 10, 3, 14, 0, 10, tzinfo=UTC)
+        assert self.runs_from(evening, 3, timezone="Australia/Lord_Howe", minute="20,35", hour="1,2") == [
+            "01:20+1030",
+            "01:35+1030",
+            "02:35+1100",
+            "02:50+1100",
+        ]

@@ -366,6 +366,12 @@ await result.aget(timeout=10)
 - `crontab` refuses an expression of which it would drop a part, such as
   `"10-20-30"`. Celery reads that as `"10-20"`. `crontab(minute=None)` and
   `day_of_week="mon, wed"` work
+- When the clock goes forward, a crontab runs every time that is skipped, as much
+  later as the clock jumped: `*/15 2 * * *` runs four times from 03:00 on. In
+  Celery it runs once. When the clock goes back, a crontab for every hour runs in
+  both of the equal hours. In Celery `*/5` pauses for 65 minutes, and a beat that
+  starts in the second hour sends the same task without a pause. See
+  [`crontab`](../reference/schedules.md)
 - Beat goes on when the clock of the host is set back while it runs. The beat of
   Celery sends nothing until the clock has caught up
 

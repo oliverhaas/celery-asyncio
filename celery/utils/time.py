@@ -9,7 +9,6 @@ import time as _time
 from calendar import monthrange
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta, tzinfo
-from datetime import timezone as datetime_timezone
 from types import ModuleType
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -82,8 +81,6 @@ class LocalTimezone(tzinfo):
         Used only when the :setting:`enable_utc` setting is disabled.
     """
 
-    _offset_cache: dict[int, tzinfo] = {}
-
     def __init__(self) -> None:
         # This code is moved in __init__ to execute it as late as possible
         # See get_default_timezone().
@@ -110,20 +107,19 @@ class LocalTimezone(tzinfo):
     def fromutc(self, dt: datetime) -> datetime:
         # The base tzinfo class no longer implements a DST
         # offset aware .fromutc() in Python 3 (Issue #2306).
-        offset = int(self.utcoffset(dt).total_seconds() / 60.0)
-        try:
-            tz = self._offset_cache[offset]
-        except KeyError:
-            tz = self._offset_cache[offset] = datetime_timezone(timedelta(minutes=offset))
-        return tz.fromutc(dt.replace(tzinfo=tz))
+        stamp = dt.replace(tzinfo=UTC, microsecond=0).timestamp()
+        return datetime.fromtimestamp(stamp).replace(microsecond=dt.microsecond, tzinfo=self)
 
     def _isdst(self, dt: datetime | None) -> bool:
         if dt is None:
             return _time.localtime().tm_isdst > 0
-        tt = (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.weekday(), 0, 0)
-        stamp = _time.mktime(tt)
-        tt = _time.localtime(stamp)
-        return tt.tm_isdst > 0
+        # A naive datetime is system local time, and its fold tells two equal
+        # local times apart. One that the clock skipped comes back as a time
+        # from the other side of the change (PEP 495).
+        wall = dt.replace(tzinfo=None)
+        stamp = wall.timestamp()
+        skipped = datetime.fromtimestamp(stamp) != wall
+        return (_time.localtime(stamp).tm_isdst > 0) is not skipped
 
 
 class _Zone:

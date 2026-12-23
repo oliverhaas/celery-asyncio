@@ -6,7 +6,7 @@ import re
 from bisect import bisect, bisect_left
 from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Union
 
@@ -61,6 +61,9 @@ month_of_year {month_of_year!r}.\
 CRON_DAYS_IN_MONTH = MappingProxyType(
     {1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30, 7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31}
 )
+
+#: How far from a clock change its effect on the next run has to be considered.
+CLOCK_CHANGE_NEAR = timedelta(hours=3)
 
 CRON_REPR = """\
 <crontab: {0._orig_minute} {0._orig_hour} {0._orig_day_of_month} {0._orig_month_of_year} \
@@ -463,6 +466,17 @@ class crontab(BaseSchedule):
 
     :exc:`ValueError` is raised if none of the days in ``day_of_month``
     occur in any month in ``month_of_year`` (e.g., the 30th of February).
+
+    The fields are matched against the local time of the app
+    (:setting:`timezone`). On the days when the clock changes:
+
+    - A local time that the clock skips is run as much later as the clock
+      jumped: 02:30 runs at 03:30, and ``minute='*/15', hour=2`` runs four
+      times from 03:00 on. Runs that fall on the same moment are run once.
+    - A local time that comes twice is run the first time only, so a daily
+      task never runs twice. A crontab for every hour of the day follows the
+      clock through both: an hourly task runs 25 times that day, and
+      ``minute='*/5'`` does not pause.
     """
 
     def __init__(
@@ -577,10 +591,7 @@ class crontab(BaseSchedule):
             return False
 
         def is_before_last_run(year: int, month: int, day: int) -> bool:
-            return (
-                self.maybe_make_aware(datetime(year, month, day, next_hour, next_minute), naive_as_utc=False)
-                < last_run_at
-            )
+            return datetime(year, month, day, next_hour, next_minute) < last_run_at.replace(tzinfo=None)
 
         def roll_over() -> None:
             for _ in range(2000):
@@ -664,6 +675,13 @@ class crontab(BaseSchedule):
         schedule_tz: tzinfo = timezone.get_timezone(tz or self.tz)
         last_run_at = self.maybe_make_aware(last_run_at).astimezone(schedule_tz)
         now = self.maybe_make_aware(self.now()).astimezone(schedule_tz)
+        # Returned in `schedule_tz`, not converted back to local: the ffwd is
+        # computed against that frame, and handing it a datetime in another
+        # one reintroduces the same mismatch at the point the caller adds them.
+        return last_run_at, self._next_slot(last_run_at, ffwd), now
+
+    def _next_slot(self, last_run_at: datetime, ffwd: type = ffwd) -> Any:
+        """Return the step from a wall clock time to the next one that matches the fields."""
         dow_num = last_run_at.isoweekday() % 7  # Sunday is day 0, not day 7
 
         execute_this_date = (
@@ -705,10 +723,7 @@ class crontab(BaseSchedule):
                     )
                 else:
                     delta = self._delta_to_next(last_run_at, next_hour, next_minute)
-        # Returned in `schedule_tz`, not converted back to local: `delta` is an
-        # ffwd computed against that frame, and handing it a datetime in another
-        # one reintroduces the same mismatch at the point the caller adds them.
-        return last_run_at, delta, now
+        return delta
 
     def remaining_estimate(self, last_run_at: datetime, ffwd: type = ffwd) -> timedelta:
         """Estimate of next run time.
@@ -717,7 +732,45 @@ class crontab(BaseSchedule):
         :class:`~datetime.timedelta`.
         """
         # caching global ffwd
-        return remaining(*self.remaining_delta(last_run_at, ffwd=ffwd))
+        last_run_at, delta, now = self.remaining_delta(last_run_at, ffwd=ffwd)
+        return self._next_run(last_run_at, delta, ffwd) - now.astimezone(UTC)
+
+    def _next_run(self, last_run_at: datetime, delta: Any, ffwd: type = ffwd) -> datetime:
+        """Return the first run after `last_run_at` in UTC, by the rule for clock changes above."""
+        tz = timezone.get_timezone(self.tz)
+
+        def offset(utc: datetime) -> timedelta:
+            return utc.astimezone(tz).utcoffset()  # type: ignore[return-value]
+
+        last_utc = last_run_at.astimezone(UTC)
+        wall = last_run_at.replace(tzinfo=None)
+        changed_by = abs(offset(last_utc + CLOCK_CHANGE_NEAR) - offset(last_utc - CLOCK_CHANGE_NEAR))
+        if changed_by:
+            # A slot that the clock shows earlier than `last_run_at` can still be ahead.
+            wall -= changed_by
+            delta = self._next_slot(wall, ffwd)
+        runs: list[datetime] = []
+        while True:
+            wall += delta
+            as_utc = wall.replace(tzinfo=UTC)
+            before, after = offset(as_utc - timedelta(days=1)), offset(as_utc + timedelta(days=1))
+            times = [as_utc - before]
+            if before != after:
+                times = [
+                    time
+                    for time in (as_utc - before, as_utc - after)
+                    if time.astimezone(tz).replace(tzinfo=None) == wall
+                ]
+            # The clock skipped this slot, so a later one can come before it.
+            skipped = not times
+            if skipped:
+                times = [as_utc - before]
+            elif len(self.hour) < 24:
+                del times[1:]
+            runs += [time for time in times if time > last_utc]
+            if times[0] > last_utc and not skipped:
+                return min(runs)
+            delta = self._next_slot(wall, ffwd)
 
     def is_due(self, last_run_at: datetime) -> tuple[bool, datetime]:
         """Return tuple of ``(is_due, next_time_to_run)``.
