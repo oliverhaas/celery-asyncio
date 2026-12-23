@@ -659,7 +659,7 @@ python-version = "3.14"
 
 [tool.pytest.ini_options]
 addopts = "--cov=celery --cov=kombu --cov-report=term-missing --cov-report=xml --no-cov-on-fail"
-testpaths = ["tests/unit", "tests/kombu/unit"]
+testpaths = ["tests/unit", "tests/kombu/unit", "tests/compat"]
 # celery's suite uses `test_*` class names; kombu's carries upstream kombu's
 # `test_Thing` convention alongside plain `Test*`. Both are collected.
 python_classes = ["Test*", "test_*"]

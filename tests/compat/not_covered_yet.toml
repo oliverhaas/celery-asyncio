@@ -1,0 +1,15 @@
+# Settings, signals, commands, events and members of classes without a test of what they do, each with a reason.
+# This list may only shrink: test_completeness.py knows how long it is allowed to be.
+
+[settings]
+
+[signals]
+
+[commands]
+"celery beat --executable" = "Nothing reads it, in classic Celery neither."
+
+[events]
+
+[members]
+"celery.app.control.Inspect.memdump" = "Needs psutil, which is optional."
+"celery.app.control.Inspect.objgraph" = "Needs objgraph, which is optional, and Graphviz."

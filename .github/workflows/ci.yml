@@ -80,6 +80,15 @@ jobs:
           PYTHON_GIL: ${{ matrix.python-version == '3.14t' && '0' || '' }}
         run: uv run --python ${{ matrix.python-version }} pytest -p no:xdist
 
+      # The dev group installs most of the optional packages, which would hide a
+      # public name or a signature that depends on one of them. The versions are
+      # those of the dev group.
+      - name: Run compatibility tests without the optional packages
+        if: matrix.python-version == '3.14'
+        run: >-
+          uv run --isolated --no-dev --python 3.14 --with pytest==9.2.0 --with pytest-asyncio==1.5.0
+          pytest -q -o addopts= tests/compat
+
       - name: Upload coverage
         if: always() && matrix.python-version == '3.14'
         uses: codecov/codecov-action@v7

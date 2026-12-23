@@ -1,0 +1,1234 @@
+# Every known difference from the recorded release of Celery, one entry per cause.
+#
+# kind       deliberate: we want it. bug: to be repaired. undecided: only the maintainer can say.
+# docs       the page and the heading that tell the users. A deliberate entry without it is a gap in the docs.
+# api, settings, commands, behaviour
+#            the differences themselves, exactly as the tests print them. Names that share the rest of a line
+#            can be put together: "celery.app.base.Celery.{pool,producer_pool}: gone". A line that starts with
+#            a space continues the one before.
+#
+# A difference that is missing here fails the tests, and so does a line that no longer applies.
+# More in docs/development/compatibility.md.
+
+[[difference]]
+cause = "Calls of kombu that reach the broker are coroutines"
+kind = "deliberate"
+reason = "kombu is asyncio here, so these calls have to be awaited."
+docs = "getting-started/migration.md#What changed"
+api = '''
+kombu.common.QoS.{set,update}: became async
+kombu.common.{eventloop,maybe_declare}: became async
+kombu.connection.Connection.{channel,close,connect,drain_events,ensure_connection,release}: became async
+kombu.entity.Exchange.declare: became async
+kombu.entity.Queue.{bind,declare,delete,get,purge}: became async
+kombu.entity.binding.{bind,declare,unbind}: became async
+kombu.message.Message.{ack,ack_log_error,reject,reject_log_error,requeue}: became async
+kombu.messaging.Consumer.{cancel,cancel_by_queue,close,consume,declare,purge,qos}: became async
+kombu.messaging.Producer.{close,declare,publish,revive}: became async
+kombu.mixins.ConsumerMixin.{Consumer,consume,consumer_context,establish_connection,extra_context,
+    on_connection_revived,on_consume_end,on_consume_ready,on_decode_error,on_iteration,run}: became async
+kombu.pidbox.Mailbox.{abcast,call,cast,multi_call}: became async
+kombu.pidbox.Node.{dispatch,dispatch_from_message,handle_message,listen,reply}: became async
+kombu.simple.SimpleQueue.{clear,close,get,get_nowait,put,qsize}: became async
+kombu.transport.{base,filesystem,memory}.Transport.create_channel: became async
+kombu.transport.{filesystem,memory}.Channel.after_reply_message_received: became async
+kombu.transport.filesystem.Channel.{basic_ack,basic_cancel,basic_consume,basic_qos,basic_recover,basic_reject,close,
+    drain_events,exchange_delete,queue_bind,queue_delete,queue_purge,queue_unbind}: became async
+kombu.transport.memory.Channel.{basic_ack,basic_cancel,basic_consume,basic_qos,basic_recover,basic_reject,close,
+    drain_events,exchange_delete,queue_bind,queue_delete,queue_purge,queue_unbind}: became async
+'''
+
+[[difference]]
+cause = "The worker and its bootsteps run on the event loop"
+kind = "deliberate"
+reason = "start(), stop() and what they call are coroutines."
+docs = "getting-started/migration.md#What changed"
+api = '''
+celery.apps.worker.Worker.{on_start,purge_messages}: became async
+celery.beat.BeatPidbox.on_message: became async
+celery.bootsteps.Blueprint.{close,join,restart,send_all,start,stop}: became async
+celery.bootsteps.ConsumerStep.{shutdown,start,stop}: became async
+celery.bootsteps.StartStopStep.{start,stop,terminate}: became async
+celery.contrib.testing.worker.TestWorkController.start: became async
+celery.events.receiver.EventReceiver.on_consume_ready: became async
+celery.worker.components.Pool.{stop,terminate}: became async
+celery.worker.consumer.connection.Connection.{shutdown,start}: became async
+celery.worker.consumer.consumer.Consumer.{add_task_queue,cancel_task_queue,connect,connection_for_read,
+    connection_for_write,ensure_connected,on_connection_error_after_connected,shutdown,start,stop}: became async
+celery.worker.consumer.consumer.Evloop.start: became async
+celery.worker.consumer.events.Events.{shutdown,start}: became async
+celery.worker.consumer.gossip.Gossip.start: became async
+celery.worker.consumer.heart.Heart.{shutdown,start,stop}: became async
+celery.worker.consumer.mingle.Mingle.{send_hello,start,sync}: became async
+celery.worker.consumer.tasks.Tasks.{shutdown,start,stop}: became async
+celery.worker.control.{add_consumer,cancel_consumer}: became async
+celery.worker.loops.asynloop: became async
+celery.worker.pidbox.Pidbox.{on_message,shutdown,start,stop}: became async
+celery.worker.worker.WorkController.{on_stopped,signal_consumer_close,start,stop,terminate,
+    wait_for_soft_shutdown}: became async
+'''
+
+[[difference]]
+cause = "Tasks can be async def functions"
+kind = "deliberate"
+reason = "Calling such a task returns the coroutine of its function."
+docs = "user-guide/testing.md#Async tasks"
+api = '''
+celery.app.task.Task.__call__: can return a coroutine
+'''
+
+[[difference]]
+cause = "with blocks of producers, consumers and queues are async with"
+kind = "deliberate"
+reason = "Leaving the block talks to the broker, so only the asynchronous form is there."
+docs = "reference/kombu-messaging.md#Producers and Consumers"
+api = '''
+kombu.messaging.Consumer.{__enter__,__exit__}: gone
+kombu.messaging.Producer.{__enter__,__exit__}: gone
+kombu.simple.SimpleQueue.{__enter__,__exit__}: gone
+kombu.transport.filesystem.Channel.{__enter__,__exit__}: gone
+kombu.transport.memory.Channel.{__enter__,__exit__}: gone
+'''
+
+[[difference]]
+cause = "The pools prefork, eventlet, gevent, solo and threads"
+kind = "deliberate"
+reason = "The asyncio pool replaces them all."
+docs = "getting-started/migration.md#What's removed"
+api = '''
+celery.app.base.Celery.on_after_fork: gone
+celery.app.base.USING_EXECV: gone
+celery.app.defaults.DEFAULT_POOL: value 'prefork' -> 'asyncio'
+celery.concurrency.ALIASES[{custom,eventlet,gevent,prefork,processes,solo,threads}]: gone
+celery.concurrency.base.BasePool.__init__: parameter forking_enable gone, swallowed by **kwargs
+celery.concurrency.base.BasePool.terminate_job: parameter pid renamed to job_id
+celery.concurrency.base.BasePool.{forking_enable,is_green,uses_semaphore}: gone
+celery.concurrency.{asynpool,eventlet,gevent,prefork,solo,thread}: module gone
+celery.contrib.testing.worker.start_worker: default of pool: 'solo' -> 'asyncio'
+celery.fixups.django.DjangoWorkerFixup.on_worker_process_init: gone
+celery.maybe_patch_concurrency: gone
+celery.platforms.DaemonContext.__init__: parameter after_forkers gone, swallowed by **kwargs
+celery.platforms.DaemonContext.after_forkers: gone
+celery.utils.debug.blockdetection: gone
+celery.worker.components.{ERR_B_GREEN,GREEN_POOLS,IS_WINDOWS,W_POOL_SETTING}: gone
+celery.worker.consumer.consumer.Evloop.patch_all: gone
+celery.worker.consumer.control.Control.is_green: gone
+kombu.utils.compat.get_gevent_concurrent_error: gone
+kombu.utils.register_after_fork: gone
+'''
+settings = '''
+worker_pool: default 'prefork' -> 'asyncio'
+'''
+commands = '''
+celery worker --pool: choices prefork, eventlet, gevent, solo, processes, threads, custom -> asyncio
+celery worker --pool: default 'prefork' -> 'asyncio'
+'''
+behaviour = '''
+celery worker --pool [--pool prefork]: celery.concurrency.prefork -> exit code 2
+celery worker --pool [-P solo]: celery.concurrency.solo -> exit code 2
+celery worker --pool [-P threads]: celery.concurrency.thread -> exit code 2
+celery worker --pool [CELERY_WORKER_POOL=solo]: celery.concurrency.solo -> exit code 2
+celery worker --pool [not given]: celery.concurrency.prefork -> celery.concurrency.aio
+worker_pool, class of the pool ['celery.concurrency.solo:TaskPool']: celery.concurrency.solo -> raises ModuleNotFoundError
+worker_pool, class of the pool ['prefork']: celery.concurrency.prefork -> raises ModuleNotFoundError
+worker_pool, class of the pool ['solo']: celery.concurrency.solo -> raises ModuleNotFoundError
+worker_pool, class of the pool ['threads']: celery.concurrency.thread -> raises ModuleNotFoundError
+worker_pool, class of the pool [not set]: celery.concurrency.prefork -> celery.concurrency.aio
+replies to app.control.inspect() [stats] pool {max-tasks-per-child,processes,put-guarded-by-semaphore,timeouts}: gone
+replies to app.control.inspect() [stats] pool {loop-concurrency,loop-workers,sync-workers}: new, int
+replies to app.control.inspect() [stats] pool loop-active: new, list
+'''
+
+[[difference]]
+cause = "The logger and the constants of billiard"
+kind = "deliberate"
+reason = "billiard is not needed without forking."
+docs = "getting-started/migration.md#What's removed"
+api = '''
+celery.app.log.MP_LOG: gone
+celery.utils.imports.MP_MAIN_FILE: gone
+celery.utils.log.current_process_index: parameter base gone
+celery.utils.log.{MP_LOG,current_process,get_multiprocessing_logger,reset_multiprocessing_logger}: gone
+'''
+
+[[difference]]
+cause = "The event loop of the prefork worker: hub, semaphore and timer thread"
+kind = "deliberate"
+reason = "The worker schedules through asyncio, so there is no hub to register with."
+docs = "getting-started/migration.md#What changed"
+api = '''
+celery.utils.timer2: module gone
+celery.worker.components.Hub: gone
+celery.worker.components.Pool.{optimization,register_with_event_loop}: gone
+celery.worker.components.Timer.{on_timer_error,on_timer_tick}: gone
+celery.worker.consumer.consumer.Consumer.__init__: parameter hub gone, swallowed by **kwargs
+celery.worker.consumer.consumer.Consumer.{call_soon,hub,perform_pending_operations,register_with_event_loop}: gone
+celery.worker.loops.asynloop: parameters hub, heartbeat, hbrate gone, swallowed by **kwargs
+celery.worker.loops.asynloop: positional order: obj, connection, consumer, blueprint, hub, qos, heartbeat, clock, hbrate -> obj, connection, consumer, blueprint, qos, amqheartbeat, clock, amqheartbeat_rate
+celery.worker.loops.synloop: gone
+celery.worker.pidbox.Pidbox.{on_stop,reset}: gone
+celery.worker.pidbox.gPidbox: gone
+celery.worker.worker.WorkController.setup_instance: parameter use_eventloop gone, swallowed by **kwargs
+celery.worker.worker.WorkController.{register_with_event_loop,semaphore,should_use_eventloop,use_eventloop}: gone
+kombu.asynchronous: module gone
+kombu.connection.Connection.{is_evented,register_with_event_loop}: gone
+kombu.transport.base.Transport.{register_with_event_loop,unregister_from_event_loop}: gone
+'''
+
+[[difference]]
+cause = "Autoscaling"
+kind = "deliberate"
+reason = "The asyncio pool cannot grow or shrink while it runs."
+docs = "getting-started/migration.md#Removed settings"
+api = '''
+celery.app.control.Control.{autoscale,pool_grow,pool_shrink}: gone
+celery.bin.worker.{AUTOSCALE,Autoscale}: gone
+celery.worker.autoscale: module gone
+celery.worker.components.Pool.__init__: parameter autoscale gone, swallowed by **kwargs
+celery.worker.control.{autoscale,pool_grow,pool_shrink}: gone
+celery.worker.worker.WorkController.autoscaler_cls: gone
+'''
+settings = '''
+worker_autoscaler: gone
+'''
+commands = '''
+celery worker --autoscale: gone
+'''
+behaviour = '''
+celery control --list [--list] autoscale: gone
+celery control --list [--list] pool_grow: gone
+celery control --list [--list] pool_shrink: gone
+celery control command [autoscale 10 3]: {'command': 'autoscale', 'max': 10, 'min': 3} -> exit code 2
+celery control command [pool_grow 2]: {'command': 'pool_grow', 'n': 2} -> exit code 2
+celery control command [pool_shrink 2]: {'command': 'pool_shrink', 'n': 2} -> exit code 2
+'''
+
+[[difference]]
+cause = "Settings, options and worker attributes of the prefork pool"
+kind = "deliberate"
+reason = "They described child processes, which do not exist here."
+docs = "getting-started/migration.md#Removed settings"
+api = '''
+celery.utils.quorum_queues: module gone
+celery.worker.consumer.Agent: gone
+celery.worker.consumer.{agent,delayed_delivery}: module gone
+celery.worker.worker.WorkController.setup_defaults: parameters timer_cls, timer_precision, autoscaler_cls, pool_putlocks, pool_restarts, worker_lost_wait, pool_start_method gone, swallowed by **kwargs
+celery.worker.worker.WorkController.{pool_putlocks,pool_restarts,timer_cls,timer_precision,worker_lost_wait}: gone
+'''
+settings = '''
+{worker_agent,worker_detect_quorum_queues,worker_disable_prefetch,worker_eta_task_limit,worker_lost_wait,
+    worker_pool_putlocks,worker_proc_alive_timeout,worker_timer,worker_timer_precision}: gone
+'''
+commands = '''
+celery worker {--disable-prefetch,--optimization}: gone
+'''
+
+[[difference]]
+cause = "The transport, the pool size and the options of a connection are part of the URL"
+kind = "deliberate"
+reason = "The transport reads them from the broker URL."
+docs = "getting-started/migration.md#Removed settings"
+api = '''
+celery.app.base.Celery.{broker_connection,connection,connection_for_read,
+    connection_for_write}: no longer takes **kwargs
+celery.app.base.Celery.{broker_connection,connection}: parameters userid, password, virtual_host, port, ssl, connect_timeout, transport, login_method, failover_strategy gone
+kombu.connection.Connection.__init__: no longer takes **kwargs
+kombu.connection.Connection.__init__: parameters userid, password, virtual_host, port, insist, ssl, transport, connect_timeout, login_method, uri_prefix, heartbeat, failover_strategy, alternates, credential_provider gone
+'''
+settings = '''
+{broker_failover_strategy,broker_native_delayed_delivery_queue_type,broker_pool_limit}: gone
+'''
+behaviour = '''
+broker_transport, connection to the broker ['memory']: memory://h:None/ -> raises ValueError
+broker_transport, connection to the broker ['redis']: redis://h:6379/ -> raises ValueError
+broker_transport, connection to the broker [not set]: amqp://h:5672/ -> raises ValueError
+'''
+
+[[difference]]
+cause = "TLS and login settings of the broker are ignored without a word"
+kind = "undecided"
+reason = "The worker then connects without TLS, as guest, to /. Decision 1 of the compatibility report (S4): ignore, warn, or refuse to start? test_removed_settings.py holds the silence until then."
+settings = '''
+{broker_login_method,broker_password,broker_port,broker_user,broker_vhost}: gone
+'''
+behaviour = '''
+broker_use_ssl, connection to the broker [True] TLS: True -> False
+broker_use_ssl, connection to the broker [dict(keyfile=<str>)] TLS: True -> False
+'''
+
+[[difference]]
+cause = "Settings of the old AMQP result backend"
+kind = "deliberate"
+reason = "Nothing reads them without that backend."
+docs = "getting-started/migration.md#Removed settings"
+settings = '''
+{result_exchange,result_exchange_type}: gone
+'''
+
+[[difference]]
+cause = "Pools of connections and producers"
+kind = "deliberate"
+reason = "A connection belongs to the loop that opened it, so there is nothing to pool."
+docs = "getting-started/migration.md#Removed settings"
+api = '''
+celery.app.amqp.AMQP.{producer_pool,publisher_pool,send_task_message}: gone
+celery.app.base.Celery.{connection_or_acquire,pool,producer_or_acquire,producer_pool}: gone
+'''
+behaviour = '''
+celery beat, the scheduler [a scheduler] producer: Producer -> NoneType
+'''
+
+[[difference]]
+cause = "The redis backend and its module are called valkey_redis"
+kind = "deliberate"
+reason = "One module serves Valkey and Redis."
+docs = "reference/changelog.md#v6.0.0a3"
+api = '''
+celery.app.backends.BACKEND_ALIASES[sentinel]: value 'celery.backends.redis:SentinelBackend' -> 'celery.backends.valkey_redis:SentinelBackend'
+celery.app.backends.BACKEND_ALIASES[{redis,
+    rediss}]: value 'celery.backends.redis:RedisBackend' -> 'celery.backends.valkey_redis:RedisBackend'
+celery.backends.redis: module gone
+kombu.transport.redis: module gone
+'''
+behaviour = '''
+result_backend, class of the redis backend ['celery.backends.redis:RedisBackend']: RedisBackend -> raises ModuleNotFoundError
+'''
+
+[[difference]]
+cause = "Result backends that are not ported"
+kind = "deliberate"
+reason = "Not ported yet."
+docs = "getting-started/migration.md#What's removed"
+api = '''
+celery.app.backends.BACKEND_ALIASES[{arangodb,azureblockblob,cassandra,consul,cosmosdbsql,couchbase,couchdb,
+    database,db,dynamodb,elasticsearch,gs,mongodb,riak,s3}]: gone
+celery.backends.cache.CacheBackend.supports_result_compression: value False -> True
+celery.backends.cache.{DEFAULT_CLIENT_OPTIONS,MAX_RELATIVE_EXPIRES,PYLIBMC_ONLY_OPTIONS,REQUIRES_BACKEND,
+    W_CHORD_EXPIRES_TOO_LONG,get_best_memcache,get_memcache_client,import_best_memcache}: gone
+celery.backends.{arangodb,azureblockblob,cassandra,consul,cosmosdbsql,couchbase,couchdb,database,dynamodb,
+    elasticsearch,gcs,mongodb,s3}: module gone
+'''
+settings = '''
+{arangodb_backend_settings,azureblockblob_base_path,azureblockblob_connection_timeout,azureblockblob_container_name,
+    azureblockblob_read_timeout,azureblockblob_retry_increment_base,azureblockblob_retry_initial_backoff_sec,
+    azureblockblob_retry_max_attempts,cassandra_auth_kwargs,cassandra_auth_provider,cassandra_bundle_path,
+    cassandra_entry_ttl,cassandra_keyspace,cassandra_options,cassandra_port,cassandra_read_consistency,
+    cassandra_servers,cassandra_table,cassandra_write_consistency,cosmosdbsql_collection_name,
+    cosmosdbsql_consistency_level,cosmosdbsql_database_name,cosmosdbsql_max_retry_attempts,
+    cosmosdbsql_max_retry_wait_time,couchbase_backend_settings,database_create_tables_at_setup,
+    database_engine_callback,database_engine_options,database_short_lived_sessions,database_table_names,
+    database_table_schemas,database_url,elasticsearch_max_retries,elasticsearch_retry_on_timeout,
+    elasticsearch_save_meta_as_text,elasticsearch_timeout,gcs_base_path,gcs_bucket,gcs_project,gcs_ttl,
+    mongodb_backend_settings,s3_access_key_id,s3_base_path,s3_bucket,s3_endpoint_url,s3_region,
+    s3_secret_access_key}: gone
+'''
+behaviour = '''
+result_backend, class of a backend that needs a server of its own ['db+sqlite://']: DatabaseBackend -> not available
+'''
+
+[[difference]]
+cause = "Broker transports that are not ported, and the table of their aliases"
+kind = "deliberate"
+reason = "The schemes that work are listed in the migration guide."
+docs = "getting-started/migration.md#Broker URL schemes"
+api = '''
+kombu.transport.{SLMQ,SQS,azureservicebus,azurestoragequeues,confluentkafka,consul,etcd,gcpubsub,librabbitmq,
+    mongodb,native_delayed_delivery,pgmq,pyamqp,pyro,qpid,sqlalchemy,virtual,zookeeper}: module gone
+kombu.transport.{TRANSPORT_ALIASES,get_transport_cls,resolve_transport,supports_librabbitmq,symbol_by_name}: gone
+'''
+
+[[difference]]
+cause = "Classes of the transports and their channels"
+kind = "deliberate"
+reason = "The transport layer is written anew for asyncio."
+docs = "getting-started/migration.md#What changed"
+api = '''
+kombu.transport.{base,filesystem,memory}.Transport.__init__: parameter client gone, swallowed by **kwargs
+kombu.transport.{base,filesystem,memory}.Transport.create_channel: parameter connection gone
+kombu.transport.{filesystem,memory}.Transport.implements: gone
+kombu.transport.base.Transport.{Management,as_uri,can_parse_url,client,close_channel,close_connection,
+    default_connection_params,drain_events,establish_connection,get_heartbeat_interval,get_manager,heartbeat_check,
+    implements,manager,on_readable,qos_semantics_matches_spec,supports_ev,supports_heartbeats,
+    verify_connection}: gone
+kombu.transport.base.{Implements,Management,Message,RABBITMQ_QUEUE_ARGUMENTS,StdChannel,
+    default_transport_capabilities,to_rabbitmq_queue_arguments}: gone
+kombu.transport.filesystem.Channel.__init__: parameter connection gone
+kombu.transport.filesystem.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack
+kombu.transport.filesystem.Channel.basic_qos: parameters prefetch_size, apply_global gone
+kombu.transport.filesystem.Channel.drain_events: parameter callback gone
+kombu.transport.filesystem.Channel.exchange_delete: parameters if_unused, nowait gone
+kombu.transport.filesystem.Channel.{Consumer,Message,Producer,QoS,basic_get,
+    basic_publish,body_encoding,channel_id,closed,codecs,connection,control_folder,cycle,data_folder_in,
+    data_folder_out,deadletter_queue,decode_body,default_priority,do_restore,encode_body,exchange_bind,
+    exchange_declare,exchange_types,exchange_unbind,flow,from_transport_options,get_bindings,get_exchanges,
+    get_table,list_bindings,max_priority,message_to_python,min_priority,prepare_message,prepare_queue_arguments,
+    processed_folder,qos,queue_declare,state,store_processed,supports_fanout,transport_options,typeof}: gone
+kombu.transport.filesystem.Channel.{__init__,basic_consume,queue_bind,queue_delete,queue_purge,
+    queue_unbind}: no longer takes **kwargs
+kombu.transport.filesystem.Channel.{basic_recover,basic_reject}: default of requeue: False -> True
+kombu.transport.filesystem.Channel.{queue_bind,queue_unbind}: default of exchange: None -> none, now required
+kombu.transport.filesystem.Channel: base class kombu.transport.base.StdChannel gone
+kombu.transport.filesystem.Channel: base class kombu.transport.virtual.base.AbstractChannel gone
+kombu.transport.filesystem.Transport.default_port: value 0 -> None
+kombu.transport.filesystem.Transport.{Cycle,channel_max,channels,cycle,global_state,on_message_ready,
+    polling_interval,state}: gone
+kombu.transport.filesystem.exchange_queue_t.__new__: parameter pattern gone
+kombu.transport.filesystem.exchange_queue_t.pattern: gone
+kombu.transport.filesystem.{LOCK_EX,LOCK_SH,WIN_RESERVED_NAMES,bytes_to_str,cached_property,dumps,loads,lock,
+    str_to_bytes,unlock}: gone
+kombu.transport.memory.Channel.__init__: parameter connection gone
+kombu.transport.memory.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack
+kombu.transport.memory.Channel.basic_qos: parameters prefetch_size, apply_global gone
+kombu.transport.memory.Channel.drain_events: parameter callback gone
+kombu.transport.memory.Channel.exchange_delete: parameters if_unused, nowait gone
+kombu.transport.memory.Channel.{Consumer,Message,Producer,QoS,basic_get,basic_publish,
+    body_encoding,channel_id,closed,codecs,connection,cycle,deadletter_queue,decode_body,default_priority,
+    do_restore,encode_body,events,exchange_bind,exchange_declare,exchange_types,exchange_unbind,flow,
+    from_transport_options,get_bindings,get_exchanges,get_table,list_bindings,max_priority,message_to_python,
+    min_priority,prepare_message,prepare_queue_arguments,qos,queue_declare,queues,state,supports_fanout,
+    typeof}: gone
+kombu.transport.memory.Channel.{__init__,basic_consume,queue_bind,queue_delete,queue_purge,
+    queue_unbind}: no longer takes **kwargs
+kombu.transport.memory.Channel.{basic_recover,basic_reject}: default of requeue: False -> True
+kombu.transport.memory.Channel.{queue_bind,queue_unbind}: default of exchange: None -> none, now required
+kombu.transport.memory.Channel: base class kombu.transport.base.StdChannel gone
+kombu.transport.memory.Channel: base class kombu.transport.virtual.base.AbstractChannel gone
+kombu.transport.memory.Transport.{Cycle,channel_max,channels,cycle,global_state,on_message_ready,polling_interval,
+    state}: gone
+'''
+
+[[difference]]
+cause = "Result consumers and drainers"
+kind = "deliberate"
+reason = "Fetching a result polls, so there is nothing to drain."
+docs = "reference/changelog.md#v6.0.0a6"
+api = '''
+celery.backends.asynchronous.AsyncBackendMixin.{add_pending_results,on_result_fulfilled}: gone
+celery.backends.asynchronous.{BaseResultConsumer,Drainer,E_CELERY_RESTART_REQUIRED,E_RETRY_LIMIT_EXCEEDED,
+    EventletAdaptedEvent,THREAD_TIMEOUT_MAX,drainers,eventletDrainer,geventDrainer,greenletDrainer,
+    register_drainer}: gone
+celery.backends.base.Backend.{prepare_persistent,subpolling_interval}: gone
+celery.backends.base.{MESSAGE_BUFFER_MAX,pending_results_t}: gone
+'''
+
+[[difference]]
+cause = "Parts of celery that nothing used"
+kind = "deliberate"
+reason = "The changelog lists them."
+docs = "reference/changelog.md#v6.0.0a6"
+api = '''
+celery.app.amqp.AMQP.Router: parameter create_missing gone
+celery.app.registry.TaskRegistry.{filter_types,periodic,regular}: gone
+celery.app.routes.Router.__init__: parameter create_missing gone
+celery.app.routes.Router.create_missing: gone
+celery.app.trace.build_tracer: parameter store_errors gone
+celery.beat.EmbeddedService: parameter max_interval gone, swallowed by **kwargs
+celery.bin.base.CeleryOption.get_default: no longer takes **kwargs
+celery.bin.base.CeleryOption.get_default: no longer takes *args
+celery.bin.base.CeleryOption.{default,default_value_from_context}: gone
+celery.bootsteps.Blueprint.connect_with: gone
+celery.canvas.chord.run: parameter eager gone, swallowed by **kwargs
+celery.events.receiver.EventReceiver.{itercapture,wakeup_workers}: gone
+celery.events.state.State.tasks_by_timestamp: gone
+celery.loaders.base.BaseLoader.{init_worker_process,on_worker_process_init}: gone
+celery.local.create_module: parameters pkg, prepare_attr gone
+celery.local.recreate_module: parameter compat_modules gone, swallowed by **kwargs
+celery.local.{COMPAT_MODULES,DEPRECATED_ATTRS,MODULE_DEPRECATED,fun_of_method,get_compat_module,getappattr,
+    reclassmethod}: gone
+celery.platforms.Signals.{arm_alarm,reset_alarm}: gone
+celery.utils.deprecated.Callable: gone
+celery.utils.dispatch.signal.Signal.send_robust: gone
+celery.utils.graph.CycleError: gone
+celery.utils.imports.load_extension_classes: gone
+celery.utils.log.iter_open_logger_fds: gone
+celery.utils.serialization.{b64decode,b64encode}: gone
+celery.utils.text.fill_paragraphs: gone
+celery.utils.threads.default_socket_timeout: gone
+'''
+
+[[difference]]
+cause = "Parts of kombu that nothing used"
+kind = "deliberate"
+reason = "The changelog lists them."
+docs = "reference/changelog.md#v6.0.0a6"
+api = '''
+kombu.common.{collect_replies,drain_consumer,ignore_errors,itermessages,send_reply}: gone
+kombu.connection.Connection.qos_semantics_matches_spec: gone
+kombu.connection.ssl_available: gone
+kombu.exceptions.{ChannelLimitExceeded,ConnectionLimitExceeded,HttpError,LimitExceeded,NotBoundError,ResourceError,
+    VersionMismatch}: gone
+kombu.log.{DISABLE_TRACEBACKS,Log,LogMixin,get_loglevel,naive_format_parts,safeify_format,setup_logging}: gone
+kombu.messaging.Consumer.recover: gone
+kombu.mixins.ConsumerMixin.maybe_conn_error: gone
+kombu.mixins.ConsumerProducerMixin: gone
+kombu.parse_url: gone
+kombu.pidbox.Mailbox.__init__: parameter producer_pool gone
+kombu.pidbox.Mailbox.{producer_or_acquire,producer_pool}: gone
+kombu.utils.compat.{coro,detect_environment,nested,reraise}: gone
+kombu.utils.debug.Logwrapped: gone
+kombu.utils.encoding.{default_encode,default_encoding,default_encoding_file,from_utf8,get_default_encoding_file,
+    set_default_encoding_file}: gone
+kombu.utils.encoding.{safe_repr,safe_str}: parameter errors gone
+kombu.utils.functional.{ChannelPromise,accepts_argument,fxrangemax,maybe_promise,promise,shufflecycle}: gone
+kombu.utils.text.{escape_regex,fmatch_best,fmatch_iter}: gone
+kombu.utils.url.{get_logger,parse_ssl_cert_reqs,parse_url,ssl_available}: gone
+kombu.utils.{EqualityDict,cached_property,emergency_dump_state,fileno,fxrange,fxrangemax,maybe_fileno,maybe_list,
+    nested,reprcall,retry_over_time}: gone
+kombu.utils.{collections,div,scheduling,time}: module gone
+'''
+
+[[difference]]
+cause = "kombu constructors take only what they implement"
+kind = "deliberate"
+reason = "An option that has no effect here is a TypeError instead of being dropped."
+docs = "reference/changelog.md#v6.0.0a6"
+api = '''
+kombu.entity.Exchange.__init__: no longer takes **kwargs
+kombu.entity.Queue.__init__: no longer takes **kwargs
+kombu.message.Message.__init__: no longer takes **kwargs
+kombu.messaging.Consumer.__init__: parameters auto_declare, tag_prefix gone
+'''
+
+[[difference]]
+cause = "Control and event queues are exclusive unless they are durable"
+kind = "deliberate"
+reason = "The effective default is that of Celery; None only tells it apart from an explicit True."
+docs = "reference/changelog.md#v6.0.0a4"
+api = '''
+kombu.pidbox.Mailbox.__init__: default of queue_exclusive: True -> None
+'''
+settings = '''
+{control_queue_exclusive,event_queue_exclusive}: default True -> None
+'''
+behaviour = '''
+control_queue_durable, queues of the remote control [True]: raises ImproperlyConfigured -> {'worker': {'exchange': 'celery.pidbox (fanout)', 'durable': True, 'exclusive': False, 'auto delete': False, 'expires': 10.0, 'message ttl': 300.0}, 'replies': {'exchange': 'reply.celery.pidbox (direct)', 'durable': True, 'exclusive': False, 'auto delete': False, 'expires': 10.0, 'message ttl': 300.0}}
+event_queue_durable, queue of an event receiver [True]: raises ImproperlyConfigured -> {'name': 'celeryev.n', 'accept': ['json'], 'exchange': 'celeryev (topic)', 'durable': True, 'exclusive': False, 'auto delete': False, 'expires': 60.0, 'message ttl': 5.0}
+'''
+
+[[difference]]
+cause = "Sending a signature does not change it"
+kind = "deliberate"
+reason = "Classic Celery keeps the ids of the first send in the signature, so a chain that is sent twice has the same ids twice."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+a signature after it was sent [chain] options: gone
+canvas on a worker [a chain sent twice]: 1 -> 2
+'''
+
+[[difference]]
+cause = "Each signature has its own arguments, options and tasks"
+kind = "deliberate"
+reason = "In classic Celery a change of one also changes others that were made from the same dict or list, and the dict or list itself."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+signatures that were made from one another [{chain of a list,group of a list}] kwargs tasks: [{'args': [0], 'is a': 'Signature', 'task': 'a'}, {'args': [1], 'is a': 'Signature', 'task': 'b'}, {'args': [2], 'is a': 'Signature', 'task': 'c'}] -> [{'is a': 'Signature', 'task': 'a', 'args': [0]}, {'is a': 'Signature', 'task': 'b', 'args': [1]}]
+signatures that were made from one another [from_dict] kwargs y: gone
+signatures that were made from one another [link, one list] options link: [{'args': [2], 'is a': 'Signature', 'task': 'c'}, {'args': [3], 'is a': 'Signature', 'task': 'd'}] -> [{'is a': 'Signature', 'task': 'c', 'args': [2]}]
+signatures that were made from one another [replace, options of the caller] priority: gone
+'''
+
+[[difference]]
+cause = "Messages of a chord hold chord_size"
+kind = "deliberate"
+reason = "Classic Celery reads this key too, so workers of both versions can share a chord."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+chord_size in the messages of a chord [three tasks] {a,b,c}: None -> 3
+'''
+
+[[difference]]
+cause = "Arguments, options and stamps that classic Celery loses on a canvas"
+kind = "deliberate"
+reason = "clone(args, kwargs) of a chain keeps both, and so does sending a chain that begins with a group. stamp(key=value) of a chord reaches its body, a group takes link_error, a chord without a header waits for its countdown, an option of None does not hide the one that was set, and chunks() keeps the options from set()."
+docs = "getting-started/migration.md#Behaviour that differs"
+api = '''
+celery.canvas.chain.clone: no longer takes *args
+'''
+behaviour = '''
+options and links of signatures [apply_async, link_error] group: raises TypeError -> {'result': 'GroupResult', 'message 1': {'headers': {'id': '<id 1>', 'root_id': '<id 1>', 'group': '<id 2>', 'task': 'a', 'group_index': 0, 'argsrepr': '(0,)', 'kwargsrepr': '{}', 'ignore_result': None}, 'args': [0], 'kwargs': {}, 'embedded': {'errbacks': [{'task': 'd', 'args': [3], 'kwargs': {}, 'options': {}, 'subtask_type': None, 'immutable': False}]}, 'properties': {'reply_to': '<id 3>'}}, 'message 2': {'headers': {'id': '<id 4>', 'root_id': '<id 4>', 'group': '<id 2>', 'task': 'b', 'group_index': 1, 'argsrepr': '(1,)', 'kwargsrepr': '{}', 'ignore_result': None}, 'args': [1], 'kwargs': {}, 'embedded': {'errbacks': [{'task': 'd', 'args': [3], 'kwargs': {}, 'options': {}, 'subtask_type': None, 'immutable': False}]}, 'properties': {'reply_to': '<id 3>'}}}
+options and links of signatures [stamp] chord kwargs body options: new, {'own': 'stamp', 'stamped_headers': ['own']}
+options of canvas functions [chain of a group, arguments] message 1 args: [0] -> [7, 0]
+options of canvas functions [chain of a group, arguments] message 1 headers argsrepr: (0,) -> (7, 0)
+options of canvas functions [chain of a group, arguments] message 2 args: [1] -> [7, 1]
+options of canvas functions [chain of a group, arguments] message 2 headers argsrepr: (1,) -> (7, 1)
+options of canvas functions [chain of a group, arguments] message {1,2} headers kwargsrepr: {} -> {'y': 1}
+options of canvas functions [chain of a group, arguments] message {1,2} kwargs y: new, 1
+options of canvas functions [chord, empty header and countdown] message 1 headers eta: new, 2031-01-02T03:04:10+00:00
+options of canvas functions [chunks, set] message 1 properties routing_key: new, other
+options of canvas functions [clone]: [{'is a': '_chain', 'kwargs': {'tasks': [{'args': [0], 'is a': 'Signature', 'task': 'a'}, {'args': [1], 'is a': 'Signature', 'task': 'b'}]}, 'subtask_type': 'chain', 'task': 'celery.chain'}, {'args': [7], 'is a': '_chord', 'kwargs': {'body': {'args': [2], 'is a': 'Signature', 'task': 'c'}, 'header': [{'args': [0], 'is a': 'Signature', 'task': 'a'}, {'args': [1], 'is a': 'Signature', 'task': 'b'}]}, 'subtask_type': 'chord', 'task': 'celery.chord'}] -> [{'is a': '_chain', 'task': 'celery.chain', 'kwargs': {'tasks': [{'is a': 'Signature', 'task': 'a', 'args': [7, 0]}, {'is a': 'Signature', 'task': 'b', 'args': [1]}]}, 'subtask_type': 'chain'}, {'is a': '_chord', 'task': 'celery.chord', 'args': [7], 'kwargs': {'header': [{'is a': 'Signature', 'task': 'a', 'args': [0]}, {'is a': 'Signature', 'task': 'b', 'args': [1]}], 'body': {'is a': 'Signature', 'task': 'c', 'args': [2]}}, 'subtask_type': 'chord'}]
+options of canvas functions [group, an option of None] message {1,2} properties routing_key: new, other
+stamps [stamp, headers] chord {message 1 embedded chord,message 2 embedded chord} options {link,link_error}: [{'args': [3], 'immutable': False, 'kwargs': {}, 'options': {}, 'subtask_type': None, 'task': 'd'}] -> [{'task': 'd', 'args': [3], 'kwargs': {}, 'options': {'own': 'value', 'stamped_headers': ['own']}, 'subtask_type': None, 'immutable': False}]
+stamps [stamp, headers] chord result kwargs body options {link,link_error}: [{'args': [3], 'is a': 'Signature', 'task': 'd'}] -> [{'is a': 'Signature', 'task': 'd', 'args': [3], 'options': {'own': 'value', 'stamped_headers': ['own']}}]
+stamps [stamp, headers] chord {result kwargs body,message 1 embedded chord,message 2 embedded chord} options own: new, value
+stamps [stamp, headers] chord {result kwargs body,message 1 embedded chord,message 2 embedded chord} options stamped_headers: new, ['own']
+'''
+
+[[difference]]
+cause = "The copy of a group has a list of tasks"
+kind = "deliberate"
+reason = "clone() copies the tasks too and collects them in a list. Classic Celery shares them, in a tuple. Only the repr shows it."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+what signatures become, and what they send [chain() of a group and a task] repr: %c((a(0), b(1)), 2) -> %c([a(0), b(1)], 2)
+what signatures become, and what they send [chord() of a group] repr: %c((a(0), b(1)), 2) -> %c([a(0), b(1)], 2)
+what signatures become, and what they send [empty group | task] repr: %a((), 0) -> %a([], 0)
+what signatures become, and what they send [group | chain] repr: %(c((a(0), b(1)), 2) | d(3)) -> %(c([a(0), b(1)], 2) | d(3))
+what signatures become, and what they send [group | group] repr: %celery.group((a(0), b(1)), tasks=(c(2), d(3))) -> %celery.group([a(0), b(1)], tasks=(c(2), d(3)))
+what signatures become, and what they send [group | task] repr: %c((a(0), b(1)), 2) -> %c([a(0), b(1)], 2)
+what signatures become, and what they send [task | group | task] repr: a(0) | %d((b(1), c(2)), 3) -> a(0) | %d([b(1), c(2)], 3)
+'''
+
+[[difference]]
+cause = "A receiver of task_prerun can stop the task"
+kind = "deliberate"
+reason = "Reject, Ignore and Retry count there as in the task. Classic Celery only logs them and runs the task."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+a receiver of task_prerun that raises [{Ignore,Reject,Retry}] {async,sync} body the body runs: True -> False
+a receiver of task_prerun that raises [{Ignore,Reject}] {async,sync} body state: SUCCESS -> PENDING
+a receiver of task_prerun that raises [Retry] {async,sync} body state: SUCCESS -> RETRY
+'''
+
+[[difference]]
+cause = "Tasks and eager results that classic Celery gets wrong"
+kind = "deliberate"
+reason = "The handlers run for an error that goes on to the caller, a positional-only argument is refused as a keyword before the task is sent, get() and exists() of an eager result work, get() of a known result also calls its callback with propagate=False, and a task without a result has no children."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+callbacks of get() [callback] AsyncResult, cached: [] -> [['1', 1]]
+an eager result [every case] exists: raises AttributeError("'NoneType' object has no attribute 'task_result_exists'") -> True
+definition of a task [typing] a positional-only argument as a keyword: 1 sent -> raises TypeError
+handlers of a task [fail, task_eager_propagates] {async,sync} body {after_return,on_failure}: new, called
+waiting for a result inside a task [get] {denied_join_result,in a task} get of an eager result: raises RuntimeError(<str>) -> 1
+what a task does with itself [trail, without a result] returns: list(True, True) -> list()
+'''
+
+[[difference]]
+cause = "Settings that classic Celery ignores when it sends a task"
+kind = "deliberate"
+reason = "strict_typing counts in the configuration, task_default_priority for a name that only the worker knows, and task_routes also when it is set later. Its patterns know ? and [ab]."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+definition of a task [typing] strict_typing in the configuration: raises TypeError -> 1 sent
+task_default_priority of a task that this process does not know [send_task]: None -> 7
+task_routes, functions and compiled patterns [new routes after the first message]: exchange '', routing key 'first', declares ['first'] -> exchange '', routing key 'second', declares ['second']
+task_routes, message [dict(tasks.[ab]dd=dict(queue='brackets'))]: exchange '', routing key 'celery', declares ['celery'] -> exchange '', routing key 'brackets', declares ['brackets']
+task_routes, message [dict(tasks.a?d=dict(queue='question mark'))]: exchange '', routing key 'celery', declares ['celery'] -> exchange '', routing key 'question mark', declares ['question mark']
+'''
+
+[[difference]]
+cause = "Expressions of crontab that classic Celery reads wrong"
+kind = "deliberate"
+reason = "One of which a part would be dropped is a ValueError. None and a space after a comma work."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+crontab [day_of_week, with a space]: raises ValueError -> {'hour': [0], 'minute': [0], 'day_of_week': [1, 3], 'day_of_month': 'every', 'month_of_year': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'repr': '<crontab: 0 0 * * mon, wed (m/h/dM/MY/d)>', 'next runs': ['2031-01-06T00:00:00+00:00', '2031-01-08T00:00:00+00:00', '2031-01-13T00:00:00+00:00']}
+crontab [minute, None]: raises TypeError -> {'hour': 'every', 'minute': 'every', 'day_of_week': [0, 1, 2, 3, 4, 5, 6], 'day_of_month': 'every', 'month_of_year': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'repr': '<crontab: * * * * * (m/h/dM/MY/d)>', 'next runs': ['2031-01-02T03:05:00+00:00', '2031-01-02T03:06:00+00:00', '2031-01-02T03:07:00+00:00']}
+crontab [minute, spaces around the steps]: {'day_of_month': 'every', 'day_of_week': [0, 1, 2, 3, 4, 5, 6], 'hour': 'every', 'minute': [1, 2, 3, 4, 5], 'month_of_year': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'next runs': ['2031-01-02T03:05:00+00:00', '2031-01-02T04:01:00+00:00', '2031-01-02T04:02:00+00:00'], 'repr': '<crontab: 1-5 / 2 * * * * (m/h/dM/MY/d)>'} -> raises ValueError
+crontab [minute, two ranges in one]: {'day_of_month': 'every', 'day_of_week': [0, 1, 2, 3, 4, 5, 6], 'hour': 'every', 'minute': [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 'month_of_year': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 'next runs': ['2031-01-02T03:10:00+00:00', '2031-01-02T03:11:00+00:00', '2031-01-02T03:12:00+00:00'], 'repr': '<crontab: 10-20-30 * * * * (m/h/dM/MY/d)>'} -> raises ValueError
+'''
+
+[[difference]]
+cause = "Messages, queues and URLs that classic Celery gets wrong"
+kind = "deliberate"
+reason = "A content type can have a charset, a gzip body can come from any program, Queue.from_dict() keeps the options of an Exchange, and as_uri() shows the virtual host as it was written."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+a connection that is not open yet [as_uri, virtual hosts]: ['amqp://u:**@h:1/a', 'amqp://u:**@h:1//', 'amqp://u:**@h:1//'] -> ['amqp://u:**@h:1/a', 'amqp://u:**@h:1//', 'amqp://u:**@h:1/%2F']
+compression of messages [a gzip file]: raises error -> abc
+queues [from_dict, exchange] auto_delete: False -> True
+queues [from_dict, exchange] durable: True -> False
+queues [from_dict, exchange] type: direct -> topic
+the content of messages, encoding and trust [content type with a charset]: ['str', '[1]'] -> ['list', 'list(1)']
+'''
+
+[[difference]]
+cause = "ssl_cert_reqs has the names of redis-py"
+kind = "deliberate"
+reason = "CERT_NONE and none mean the same, and both client libraries take the short form."
+docs = "user-guide/configuration.md#TLS"
+behaviour = '''
+redis_backend_use_ssl, connection to redis [dict(ssl_cert_reqs='CERT_NONE')] ssl_cert_reqs: CERT_NONE -> none
+redis_backend_use_ssl, connection to redis [dict(ssl_cert_reqs='CERT_REQUIRED', ssl_ca_certs=<str>)] ssl_cert_reqs: CERT_REQUIRED -> required
+'''
+
+[[difference]]
+cause = "Workers look for each other on PostgreSQL too"
+kind = "deliberate"
+reason = "Classic Celery has no such broker."
+docs = "getting-started/migration.md#Behaviour that differs"
+api = '''
+celery.worker.consumer.mingle.Mingle.compatible_transports: value set('amqp', 'gcpubsub', 'redis') -> set('amqp', 'gcpubsub', 'postgresql', 'redis')
+'''
+
+[[difference]]
+cause = "fallback_chord_unlock() of a backend takes countdown through **kwargs"
+kind = "deliberate"
+reason = "It passes all of them on to the task that unlocks the chord, so nothing is lost."
+docs = "getting-started/migration.md#Behaviour that differs"
+api = '''
+celery.backends.base.BaseKeyValueStoreBackend.fallback_chord_unlock: parameter countdown gone, swallowed by **kwargs
+'''
+
+[[difference]]
+cause = "Message signing"
+kind = "undecided"
+reason = "setup_security() raises NotImplementedError and says so. No page of the docs does. Bring it back, or list it as removed?"
+api = '''
+celery.app.base.Celery.setup_security: parameters allowed_serializers, key, key_password, cert, store, digest, serializer gone, swallowed by **kwargs
+celery.app.base.DEFAULT_SECURITY_DIGEST: gone
+celery.app.defaults.DEFAULT_SECURITY_DIGEST: gone
+celery.security: module gone
+'''
+settings = '''
+{security_cert_store,security_certificate,security_digest,security_key,security_key_password}: gone
+'''
+behaviour = '''
+configuration, other ways [setup_security, without keys]: raises ModuleNotFoundError -> raises NotImplementedError
+'''
+
+[[difference]]
+cause = "Abortable tasks"
+kind = "undecided"
+reason = "The docstring of celery.contrib.abortable says to revoke a task instead. No page of the docs does. Bring them back, or list them as removed?"
+api = '''
+celery.contrib.abortable.{ABORTED,AbortableTask}: gone
+'''
+
+[[difference]]
+cause = "Classes and functions inside the worker"
+kind = "deliberate"
+reason = "The worker is written anew for asyncio."
+docs = "getting-started/migration.md#What changed"
+api = '''
+celery.apps.worker.{active_thread_count,is_jython,is_pypy}: gone
+celery.bootsteps.IGNORE_ERRORS: gone
+celery.contrib.testing.worker.TestWorkController.{QueueHandler,logger_queue,pid,queue_listener}: gone
+celery.worker.components.Pool.stop: parameter parent renamed to w
+celery.worker.consumer.consumer.Consumer.create_task_handler: parameter promise gone
+celery.worker.request.IS_PYPY: gone
+celery.worker.state.task_accepted: parameters _all_total_count, add_request, add_active_request, add_to_total_count gone
+celery.worker.state.task_ready: parameters remove_request, discard_active_request, discard_reserved_request, discard_scheduled_request gone
+celery.worker.state.task_reserved: parameters add_request, add_reserved_request, discard_scheduled_request gone
+celery.worker.state.task_scheduled: parameters add_request, add_scheduled_request, all_reserved_requests, all_active_requests gone
+'''
+
+[[difference]]
+cause = "Producer.publish() ignores options for the message without a word"
+kind = "bug"
+reason = "content_type, content_encoding, mandatory, immediate and the timeouts land in **kwargs and have no effect (S13 of the compatibility report)."
+api = '''
+kombu.messaging.Producer.publish: parameters mandatory, immediate, content_type, content_encoding, timeout, confirm_timeout gone, swallowed by **kwargs
+'''
+behaviour = '''
+messages from a producer to a consumer [a text] content_type: gone
+messages from a producer to a consumer [bytes] {content_encoding,content_type}: gone
+'''
+
+[[difference]]
+cause = "A queue cannot have several bindings"
+kind = "bug"
+reason = "Queue(name, [binding(...), binding(...)]) from the routing guide of Celery fails later with an AttributeError, and bindings= is a TypeError (L6 of the compatibility report)."
+api = '''
+kombu.entity.Queue.__init__: parameters bindings, on_declared gone
+kombu.entity.Queue.{bindings,on_declared}: gone
+'''
+
+[[difference]]
+cause = "Broadcast() ignores its alias"
+kind = "bug"
+reason = "A route to the queue by its name makes a plain queue, so only one worker gets the task (S14 of the compatibility report)."
+api = '''
+kombu.common.Broadcast.__init__: parameter alias gone, swallowed by **kwargs
+'''
+behaviour = '''
+message for a queue that all workers have [Broadcast] exchange: 'all' -> ''
+message for a queue that all workers have [Broadcast] routing_key: celery -> all
+queues [Broadcast, queue] alias: gone
+queues [Broadcast, queue] routing_key: new, q
+'''
+
+[[difference]]
+cause = "Commands that classic Celery gets wrong"
+kind = "deliberate"
+reason = "No transport here can list bindings, --json prints only JSON, and the detached worker does not get --uid and --gid a second time."
+docs = "reference/changelog.md#v6.0.0a6"
+behaviour = '''
+celery list bindings [bindings]: [['Queue', 'Exchange', 'Routing', 'Key'], ['----------------', '----------------', '----------------'], ['one', 'celery', 'one'], ['two', 'celery', 'two']] -> exit code 1
+celery status --json [--json]: ['{"w1@example": {"ok": "pong"}}', '', '1 node online.'] -> ['{"w1@example": {"ok": "pong"}}']
+celery status --json [-j]: ['{"w1@example": {"ok": "pong"}}', '', '1 node online.'] -> ['{"w1@example": {"ok": "pong"}}']
+celery worker --detach [-D --uid nobody --gid nogroup] command: ['-m', 'celery', '-A', 'compat_project', 'worker', 'nobody', 'nogroup'] -> ['-m', 'celery', '-A', 'compat_project', 'worker']
+celery worker --detach [-D --uid=nobody --gid=nogroup] command: ['-m', 'celery', '-A', 'compat_project', 'worker', '--uid=nobody', '--gid=nogroup'] -> ['-m', 'celery', '-A', 'compat_project', 'worker']
+'''
+
+[[difference]]
+cause = "Small errors of the classic command line"
+kind = "deliberate"
+reason = "The question of celery purge has its space, and beat.cron_starting_deadline=60 after -- is read as a number."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+celery purge [n] output: ['WARNING:This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: n', 'Aborted!'] -> ['WARNING: This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: n', 'Aborted!']
+celery purge [y] output: ['WARNING:This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: y', 'Purged 1 message from 1 known task queue.'] -> ['WARNING: This will remove all tasks from queue: purged.', '         There is no undo for this operation!', '', '(to skip this prompt use the -f option)', 'Are you sure you want to delete all tasks? [y/N]: y', 'Purged 1 message from 1 known task queue.']
+the loader [the loader of an app] cmdline_config_parser, beat: raises KeyError -> {'beat_cron_starting_deadline': 60}
+'''
+
+[[difference]]
+cause = "The delivery mode of a kombu producer"
+kind = "bug"
+reason = "Producer.publish() sends no delivery mode, so RabbitMQ keeps the message in memory only and loses it at a restart (S13 of the compatibility report). The documented names transient and persistent are not translated and raise a ValueError on RabbitMQ (L5)."
+behaviour = '''
+messages from a producer to a consumer [a dict] property delivery_mode: gone
+messages from a producer to a consumer [transient] property delivery_mode: 1 -> transient
+task_default_delivery_mode, message of a task at the broker ['transient'] delivery_mode: 1 -> transient
+'''
+
+[[difference]]
+cause = "A message does not know its exchange and its routing key"
+kind = "bug"
+reason = "All transports but amqp give the name of the queue as the routing key, so the consumer of a topic exchange cannot see what the message is about."
+behaviour = '''
+messages from a producer to a consumer [a dict] exchange: 'e' -> ''
+messages from a producer to a consumer [a dict] routing_key: k -> a
+'''
+
+[[difference]]
+cause = "Queues are equal if only their names are"
+kind = "bug"
+reason = "Queue('a', routing_key='x') == Queue('a', routing_key='y') here. An exchange ignores its delivery mode in the same way."
+behaviour = '''
+exchanges [equality] delivery_mode: False -> True
+queues [equality] {not durable,other exchange,other routing key,queue_arguments}: False -> True
+'''
+
+[[difference]]
+cause = "Queue() writes its limits into the dict of the caller"
+kind = "bug"
+reason = "Queue(queue_arguments=d, max_priority=3) changes d, so a second queue that gets it has the limits too (S20 of the compatibility report)."
+behaviour = '''
+queues [arguments of the caller] x-expires: new, 5000
+queues [arguments of the caller] x-max-priority: new, 3
+'''
+
+[[difference]]
+cause = "control.add_consumer() refuses options of a queue"
+kind = "bug"
+reason = "Queue() does not know options such as queue_durable, so the worker answers with a TypeError and does not consume (S18 of the compatibility report)."
+behaviour = '''
+tasks in a queue that is added while the worker runs [options] answer of the worker: ['ok'] -> ['error']
+tasks in a queue that is added while the worker runs [options] result: 3 -> raises celery.exceptions.TimeoutError
+'''
+
+[[difference]]
+cause = "Receivers of the publish signals run in another thread"
+kind = "bug"
+reason = "Database connections and other thread locals of the caller are missing there, current_app is another app, and a receiver cannot send a task (S7 of the compatibility report)."
+behaviour = '''
+receivers of the publish signals [after_task_publish] can send a task: AsyncResult -> str
+receivers of the publish signals [before_task_publish] current_app: compat -> default
+receivers of the publish signals [{after_task_publish,before_task_publish}] in the thread of the caller: True -> False
+'''
+
+[[difference]]
+cause = "Receivers of the signals of a worker cannot send tasks"
+kind = "bug"
+reason = "delay() raises a RuntimeError on the event loop of the worker, and send() of the signal only logs it (S8 of the compatibility report)."
+behaviour = '''
+receivers of worker_ready [a task that it sends]: runs -> ['RuntimeError']
+'''
+
+[[difference]]
+cause = "Callbacks of result.then()"
+kind = "bug"
+reason = "A callback that is added to what then() returns gets the result, and not what the first callback returned. All callbacks run again if the result becomes ready twice, for example after forget()."
+behaviour = '''
+what results can do [a result] then: ['<AsyncResult: called back>', 'returned'] -> ['<AsyncResult: called back>', '<AsyncResult: called back>']
+what results can do [a result] then, on_ready again: 2 -> 4
+'''
+
+[[difference]]
+cause = "Several broker URLs"
+kind = "bug"
+reason = "A list or a text with ; is not taken apart, so the worker uses the wrong broker or fails (S3 of the compatibility report)."
+behaviour = '''
+broker_url, connection to the broker ['amqp://a//;amqp://b//'] read: amqp://a:5672/ -> amqp://a:5672/;amqp://b
+broker_url, connection to the broker ['amqp://a//;amqp://b//'] write: amqp://a:5672/ -> amqp://a:5672/;amqp://b
+broker_url, connection to the broker [list('amqp://a//', 'amqp://b//')]: {'read': 'amqp://a:5672/', 'write': 'amqp://a:5672/'} -> raises AttributeError
+'''
+
+[[difference]]
+cause = "broker_connection_timeout has no effect"
+kind = "bug"
+reason = "Nothing reads the setting, so a broker that does not answer blocks for as long as the network does."
+behaviour = '''
+broker_connection_timeout, connection to the broker [1.5]: 1.5 -> no such attribute
+broker_connection_timeout, connection to the broker [not set]: 4 -> no such attribute
+'''
+
+[[difference]]
+cause = "worker_enable_soft_shutdown_on_idle has no effect"
+kind = "bug"
+reason = "The configuration page describes it, but an idle worker does not wait."
+behaviour = '''
+worker_enable_soft_shutdown_on_idle, wait before a cold shutdown [True] idle: waits -> does not wait
+'''
+
+[[difference]]
+cause = "celery result does not wait and does not fail"
+kind = "bug"
+reason = "It prints an empty line for a task that is not done, and the text of the error with exit code 0 for one that failed."
+behaviour = '''
+celery result [failed]: raises ValueError -> [0, 'why']
+celery result [not_done]: waits -> [0, '']
+'''
+
+[[difference]]
+cause = "A failed chord raises the error of its task instead of ChordError"
+kind = "undecided"
+reason = "Decision 4 of the compatibility report. Our unit tests want it like this, but no page of the docs says so."
+behaviour = '''
+canvas on a worker [a failing chord]: ChordError -> KeyError
+'''
+
+[[difference]]
+cause = "What a worker answers to remote control"
+kind = "undecided"
+reason = "Tools such as Flower read these replies. The fields about the broker are fewer, a queue does not show its bindings, and what is not set is {} or False, or None instead of 0 for a priority."
+behaviour = '''
+replies to app.control.inspect() [active_queues] compat bindings: gone
+replies to app.control.inspect() [active_queues] compat exchange arguments: None -> {}
+replies to app.control.inspect() [active_queues] compat exchange passive: gone
+replies to app.control.inspect() [active_queues] compat no_declare: None -> False
+replies to app.control.inspect() [active_queues] compat {binding_arguments,consumer_arguments,queue_arguments}: None -> {}
+replies to app.control.inspect() [query_task] later scheduled delivery_info priority: 0 -> None
+replies to app.control.inspect() [scheduled] later request delivery_info priority: 0 -> None
+replies to app.control.inspect() [stats] broker {alternates,connect_timeout,credential_provider,failover_strategy,heartbeat,insist,
+    login_method,ssl,transport_options,uri_prefix,userid,virtual_host}: gone
+replies to app.control.inspect() [stats] broker {driver_name,driver_type,uri}: new, str
+replies to app.control.inspect() [stats] broker is_connected: new, bool
+'''
+
+[[difference]]
+cause = "New in Celery 5.7.0 and not here yet"
+kind = "undecided"
+reason = "Take them over, or say which do not apply to asyncio? 'auto' for the concurrency works, but means the size of the pool here and not the number of CPUs."
+api = '''
+celery.app.base.{W_DUPTASK,caller_stacklevel,frame_is_celery,task_callable_qualname}: gone
+celery.app.task.X_DEATH_HEADERS: gone
+celery.app.utils.sanitize_url: gone
+celery.apps.worker.SHUTDOWN_SOCKET_TIMEOUT: gone
+celery.backends.base.BaseKeyValueStoreBackend.chord_expires: gone
+celery.beat.BeatPidbox.{fanout_support,state}: gone
+celery.bin.worker.{AUTO_CONCURRENCY,is_auto_concurrency}: gone
+celery.utils.sysinfo.{AUTO_CONCURRENCY,CGROUP_ROOT,CpuBudget,PROC_SELF_CGROUP,available_cpu_count,cgroup_cpu_quota,
+    cpu_budget,is_auto_concurrency}: gone
+celery.utils.threads.bound_open_broker_sockets: gone
+celery.worker.consumer.connection.Connection.close_connection: gone
+celery.worker.consumer.consumer.COLLECT_SOCKET_TIMEOUT: gone
+celery.worker.consumer.consumer.Consumer.{call_soon_ack,qos_global,timer_entries_before_start,
+    timer_entries_registered}: gone
+celery.worker.consumer.events.reserved_requests: gone
+celery.worker.consumer.tasks.Tasks.qos_global: gone
+celery.worker.worker.SHUTDOWN_SOCKET_TIMEOUT: gone
+celery.worker.worker.WorkController.pool_start_method: gone
+kombu.exceptions.BatchPublishError: gone
+kombu.messaging.DEFAULT_BATCH_SIZE: gone
+kombu.messaging.Producer.{batch,supports_batch_publish}: gone
+'''
+settings = '''
+worker_concurrency: type any -> int
+{broker_pool_acquire_timeout,worker_pool_start_method}: gone
+'''
+commands = '''
+celery worker --concurrency: type text -> integer
+celery worker --pool-start-method: gone
+'''
+
+[[difference]]
+cause = "A broker URL has no default, and broker_host does not help"
+kind = "undecided"
+reason = "Classic falls back to amqp:// and to localhost. Here an app without a complete broker URL raises ValueError, and the docs do not say so."
+behaviour = '''
+broker_host, connection to the broker ['h']: amqp://h:5672/ -> raises ValueError
+broker_host, connection to the broker [not set]: amqp://localhost:5672/ -> raises ValueError
+broker_url, connection to the broker [not set]: {'read': 'amqp://localhost:5672/', 'write': 'amqp://localhost:5672/'} -> raises ValueError
+'''
+
+[[difference]]
+cause = "The soft shutdown belongs to SIGTERM instead of SIGQUIT"
+kind = "undecided"
+reason = "worker_soft_shutdown_timeout limits the warm shutdown here and the cold one in classic Celery. The architecture page describes ours, the migration page is silent (L12 of the compatibility report)."
+behaviour = '''
+worker_soft_shutdown_timeout, shutdown that waits [SIGQUIT]: waits -> does not wait
+worker_soft_shutdown_timeout, shutdown that waits [SIGTERM]: does not wait -> waits
+'''
+
+[[difference]]
+cause = "rpc:// result backend"
+kind = "undecided"
+reason = "The docs do not say that it is gone, and the setting result_persistent that belongs to it is still here."
+api = '''
+celery.app.backends.BACKEND_ALIASES[rpc]: gone
+celery.backends.rpc: module gone
+'''
+behaviour = '''
+result_backend, class of a backend that needs a server of its own ['rpc://']: RPCBackend -> not available
+result_persistent, rpc backend [True]: True -> raises ModuleNotFoundError
+result_persistent, rpc backend [not set]: False -> raises ModuleNotFoundError
+'''
+
+[[difference]]
+cause = "The commands amqp, events, graph, logtool, migrate, multi, shell and upgrade"
+kind = "undecided"
+reason = "The migration guide says that the command line is the same. Bring some back, or list them as removed?"
+api = '''
+celery.apps.multi: module gone
+celery.bin.celery.{amqp,events,graph,logtool,migrate,multi,shell,upgrade}: gone
+celery.bin.{amqp,events,graph,logtool,migrate,multi,shell,upgrade}: module gone
+celery.contrib.migrate: module gone
+celery.events.{cursesmon,dumper,snapshot}: module gone
+'''
+commands = '''
+celery {amqp,events,graph,logtool,migrate,multi,shell,upgrade}: gone
+'''
+
+[[difference]]
+cause = "Old names that Celery still offers"
+kind = "undecided"
+reason = "One line each would keep them working. Bring them back, or list them as removed?"
+api = '''
+celery.app.base.App: gone
+celery.app.base.Celery.{default_connection,default_producer}: gone
+celery.app.task.BaseTask: gone
+celery.app.task.Task.{subtask,subtask_from_request}: gone
+celery.app.utils.Settings.maybe_warn_deprecated_settings: gone
+celery.backends.base.Backend.get_status: gone
+celery.backends.base.BaseDictBackend: gone
+celery.canvas.{maybe_subtask,subtask}: gone
+celery.exceptions.{AlreadyRegistered,RetryTaskError,SystemTerminate}: gone
+celery.result.AsyncResult.{maybe_reraise,wait}: gone
+celery.result.EagerResult.wait: gone
+celery.result.ResultSet.maybe_reraise: gone
+celery.signals.task_sent: gone
+celery.utils.iso8601: module gone
+celery.utils.{gen_unique_id,get_cls_by_name,get_full_cls_name}: gone
+celery.{execute,log,messaging,registry,subtask}: gone
+kombu.BrokerConnection: gone
+kombu.connection.BrokerConnection: gone
+'''
+
+[[difference]]
+cause = "Names that a star import no longer brings"
+kind = "undecided"
+reason = "They are still there, but no longer in __all__. Nobody wrote down why."
+api = '''
+celery.platforms.{DaemonContext,fd_by_path,get_errno_name,get_fdmax,parse_gid,parse_uid,
+    pyimplementation}: no longer in __all__
+kombu.entity.maybe_delivery_mode: no longer in __all__
+kombu.messaging.{Exchange,Queue}: no longer in __all__
+kombu.utils.uuid: no longer in __all__
+'''
+
+[[difference]]
+cause = "Signals of the pools that are gone"
+kind = "undecided"
+reason = "They could never be sent here, but importing them fails. Keep the names as signals that are never sent?"
+api = '''
+celery.signals.{eventlet_pool_apply,eventlet_pool_postshutdown,eventlet_pool_preshutdown,eventlet_pool_started,
+    worker_before_create_process}: gone
+'''
+
+[[difference]]
+cause = "Remote debugger and Sphinx extension"
+kind = "undecided"
+reason = "Removed without a word in the docs."
+api = '''
+celery.apps.worker.install_rdb_handler: gone
+celery.contrib.{rdb,sphinx}: module gone
+'''
+
+[[difference]]
+cause = "kombu used directly: attributes and methods of a connection"
+kind = "undecided"
+reason = "Decision 7 of the compatibility report: is kombu used directly part of the promise?"
+api = '''
+kombu.connection.Connection.Consumer: default of queues: None -> none, now required
+kombu.connection.Connection.SimpleQueue: parameter queue_args gone, swallowed by **kwargs
+kombu.connection.Connection.__init__: default of hostname: 'localhost' -> 'redis://localhost:6379'
+kombu.connection.Connection.as_uri: parameters mask, getfields gone
+kombu.connection.Connection.default_channel: property -> method
+kombu.connection.Connection.{ChannelPool,Pool,SimpleBuffer,__copy__,__reduce__,alt,autoretry,collect,
+    completes_cycle,connect_timeout,connection,create_transport,credential_provider,cycle,declared_entities,ensure,
+    failover_strategies,failover_strategy,get_heartbeat_interval,get_manager,get_transport_cls,heartbeat,
+    heartbeat_check,host,hostname,insist,login_method,manager,maybe_close_channel,maybe_switch_next,password,port,
+    recoverable_channel_errors,recoverable_connection_errors,resolve_aliases,revive,ssl,supports_heartbeats,switch,
+    transport_cls,transport_options,uri_prefix,userid,virtual_host}: gone
+kombu.connection.Connection.{Consumer,Producer,ensure_connection}: no longer takes *args
+kombu.connection.Connection.{channel_errors,connection_errors}: can no longer be set
+kombu.connection.Connection.{drain_events,ensure_connection}: no longer takes **kwargs
+kombu.connection.{CERT_NONE,ChannelPool,ConnectionPool,PooledConnection,failover_strategies,is_connection,
+    maybe_channel,resolve_aliases}: gone
+'''
+
+[[difference]]
+cause = "kombu used directly: exchanges, queues and bindings"
+kind = "undecided"
+reason = "Decision 7 of the compatibility report: is kombu used directly part of the promise?"
+api = '''
+kombu.entity.Exchange.__init__: default of type: '' -> 'direct'
+kombu.entity.Exchange.__init__: positional order: self, name, type, channel -> self, name, type, durable, auto_delete, delivery_mode, arguments, no_declare, channel
+kombu.entity.Exchange.declare: parameters nowait, passive gone
+kombu.entity.Exchange.{Message,__call__,__copy__,__reduce__,as_dict,attrs,bind_to,binding,channel,delete,is_bound,
+    maybe_bind,passive,publish,revive,unbind_from,when_bound}: gone
+kombu.entity.Queue.__init__: positional order: self, name, exchange, routing_key, channel, bindings, on_declared -> self, name, exchange, routing_key, durable, exclusive, auto_delete, queue_arguments, binding_arguments, consumer_arguments, no_declare, expires, message_ttl, max_length, max_length_bytes, max_priority, no_ack, channel, alias
+kombu.entity.Queue.delete: positional order: self, if_unused, if_empty, nowait -> self, channel, if_unused, if_empty
+kombu.entity.Queue.from_dict: parameter queue renamed to name
+kombu.entity.Queue.get: positional order: self, no_ack, accept -> self, channel, no_ack, accept
+kombu.entity.Queue.{ContentDisallowed,__call__,__copy__,__reduce__,attrs,bind_to,cancel,channel,consume,is_bound,
+    maybe_bind,queue_bind,queue_declare,queue_unbind,revive,unbind_from,when_bound}: gone
+kombu.entity.Queue.{declare,delete,purge}: parameter nowait gone
+kombu.entity.binding.{__copy__,__reduce__,as_dict,attrs}: gone
+kombu.entity.binding.{bind,declare,unbind}: parameter nowait gone
+kombu.entity.binding: base class kombu.abstract.Object gone
+kombu.entity.{Exchange,Queue}: base class kombu.abstract.MaybeChannelBound gone
+kombu.entity.{INTERNAL_EXCHANGE_PREFIX,pretty_bindings}: gone
+'''
+behaviour = '''
+exchanges [defaults] arguments: None -> {}
+exchanges [text]: ['Exchange a(topic)', '<unbound Exchange a(topic)>'] -> ["Exchange 'a'(topic)", "<Exchange 'a' type=topic>"]
+queues [as_dict] bindings: gone
+queues [defaults] {binding_arguments,consumer_arguments,queue_arguments}: None -> {}
+queues [defaults] exchange: '' -> None
+queues [defaults] no_declare: None -> False
+queues [defaults] routing_key: '' -> 'a'
+queues [text]: ['<unbound Queue a -> <unbound Exchange e(direct)> -> k>', '<unbound Queue a -> <unbound Exchange e(direct)> -> k>'] -> ["Queue 'a'", "<Queue 'a'>"]
+'''
+
+[[difference]]
+cause = "kombu used directly: producers and consumers take a connection first, not a channel"
+kind = "undecided"
+reason = "Decision 7 of the compatibility report. Producer(channel) and Consumer(channel, ...) as in the kombu docs fail."
+api = '''
+kombu.messaging.Consumer.__init__: default of no_ack: None -> False
+kombu.messaging.Consumer.__init__: new required parameter connection
+kombu.messaging.Consumer.__init__: positional order: self, channel, queues, no_ack, auto_declare, callbacks, on_decode_error, on_message, accept, prefetch_count, tag_prefix -> self, connection, queues, channel, callbacks, no_ack, accept, prefetch_count, on_message, on_decode_error
+kombu.messaging.Consumer.consume: parameter no_ack gone
+kombu.messaging.Consumer.consuming_from: parameter queue renamed to queue_name
+kombu.messaging.Consumer.qos: parameters prefetch_size, apply_global gone
+kombu.messaging.Consumer.queues: can no longer be set
+kombu.messaging.Consumer.{ContentDisallowed,accept,auto_declare,callbacks,channel,connection,flow,no_ack,on_message,
+    prefetch_count,receive,revive,tag_prefix}: gone
+kombu.messaging.Producer.__init__: new required parameter connection
+kombu.messaging.Producer.__init__: parameter on_return gone
+kombu.messaging.Producer.__init__: positional order: self, channel, exchange, routing_key, serializer, auto_declare, compression, on_return -> self, connection, channel, exchange, routing_key, serializer, compression, auto_declare
+kombu.messaging.Producer.publish: default of priority: 0 -> None
+kombu.messaging.Producer.publish: positional order: self, body, routing_key, delivery_mode, mandatory, immediate, priority, content_type, content_encoding, serializer, headers, compression, exchange, retry, retry_policy, declare, expiration, timeout, confirm_timeout -> self, body, routing_key, exchange, serializer, compression, headers, priority, expiration, delivery_mode, declare, retry, retry_policy
+kombu.messaging.Producer.revive: parameter channel gone
+kombu.messaging.Producer.{__reduce__,channel,connection,maybe_declare,on_return,release}: gone
+kombu.mixins.ConsumerMixin.get_consumers: parameter Consumer renamed to ConsumerFactory
+kombu.mixins.ConsumerMixin.{channel_errors,connection_errors}: gone
+kombu.simple.SimpleBase: gone
+kombu.simple.SimpleBuffer.exchange_opts: value dict('auto_delete': True, 'delivery_mode': 'transient', 'durable': False) -> dict('auto_delete': True, 'durable': False, 'type': 'direct')
+kombu.simple.SimpleQueue.__init__: new required parameter connection
+kombu.simple.SimpleQueue.__init__: parameter queue_args gone
+kombu.simple.SimpleQueue.__init__: positional order: self, channel, name, no_ack, queue_opts, queue_args, exchange_opts, serializer, compression, accept -> self, connection, name, no_ack, queue_opts, exchange_opts, serializer, compression, accept, channel
+kombu.simple.SimpleQueue.{__bool__,__len__,buffer,channel,consumer,producer,queue,queue_args}: gone
+kombu.simple.{SimpleBuffer,SimpleQueue}: base class kombu.simple.SimpleBase gone
+'''
+
+[[difference]]
+cause = "kombu used directly: pools, helpers and old modules"
+kind = "undecided"
+reason = "Decision 7 of the compatibility report: is kombu used directly part of the promise?"
+api = '''
+kombu.common.Broadcast: base class kombu.abstract.MaybeChannelBound gone
+kombu.common.Broadcast.attrs: gone
+kombu.common.maybe_declare: no longer takes **kwargs
+kombu.common.maybe_declare: parameter retry gone
+kombu.common.{declaration_cached,insured,revive_connection,serializers}: gone
+kombu.exceptions.TimeoutError: gone
+kombu.exceptions.{ChannelError,ConnectionError,InconsistencyError}: base class amqp.exceptions.AMQPError gone
+kombu.pidbox.Node.__init__: default of mailbox: None -> none, now required
+kombu.pidbox.Node.__init__: parameter mailbox is now keyword-only
+kombu.{abstract,compat,pools,resource}: module gone
+kombu.{connections,producers,uuid}: gone
+'''
+
+[[difference]]
+cause = "Values and helpers that differ in a detail"
+kind = "undecided"
+reason = "Nobody wrote down why. A look is enough: accept them all, or name those to repair."
+api = '''
+celery.backends.asynchronous.AsyncBackendMixin.iter_native: positional order: self, result, no_ack -> self, result, timeout, interval, no_ack, on_message, on_interval
+celery.backends.asynchronous.AsyncBackendMixin.wait_for_pending: positional order: self, result, callback, propagate -> self, result, timeout, interval, callback, propagate, on_interval, on_message
+celery.canvas.Signature.__class_getitem__: classmethod -> attribute
+celery.bin.base.ISO8601DateTime.name: value 'iso-86091' -> 'iso-8601'
+celery.bin.base.ISO8601DateTimeOrFloat.name: value 'iso-86091 or float' -> 'iso-8601 or float'
+celery.platforms.get_fdmax: default of default: None -> 1024
+celery.schedules.CRON_DAYS_IN_MONTH: value dict(10: 31, 11: 30, 12: 31, 1: 31, 2: 29, 3: 31, 4: 30, 5: 31, 6: 30, 7: 31, 8: 31, 9: 30) -> <mappingproxy>
+celery.utils.term.imgcat: no longer takes **kwargs
+celery.utils.time.ffwd.__init__: no longer takes **kwargs
+celery.worker.state.Persistent.protocol: value 4 -> 5
+celery.worker.state.pickle_protocol: value 4 -> 5
+kombu.exceptions.reraise: parameter tp renamed to _tp
+kombu.serialization.pickle_protocol: value 4 -> 5
+kombu.utils.functional.LRUCache.__setitem__: parameter value renamed to item
+kombu.utils.objects.cached_property.__init__: default of fget: None -> none, now required
+kombu.utils.objects.cached_property.attrname: gone
+'''
+settings = '''
+result_compression: type str -> string
+'''
+commands = '''
+celery call --eta: type iso-86091 -> iso-8601
+celery call --expires: type iso-86091 or float -> iso-8601 or float
+'''
+behaviour = '''
+an entry of the schedule [an entry] repr: <ScheduleEntry: a tasks.add(1, y=2) <freq: 30.00 seconds> -> <ScheduleEntry: a tasks.add(1, y=2) <freq: 30.00 seconds>>
+exceptions of Celery [SoftTimeLimitExceeded] {as made,pickled} str: SoftTimeLimitExceeded(3,) -> 3
+exceptions of Celery [TimeLimitExceeded] {as made,pickled} str: TimeLimitExceeded(3,) -> 3
+exceptions that reach the caller [every case] SoftTimeLimitExceeded str: SoftTimeLimitExceeded(3,) -> 3
+exceptions that reach the caller [every case] TimeLimitExceeded str: TimeLimitExceeded(3,) -> 3
+messages from a producer to a consumer [a dict] property priority: gone
+task_default_delivery_mode, message of a task at the broker [every case] priority: gone
+the configuration as text and as a table [an app] {humanize,table} broker_url: 'amqp://user:********@example:5672//' -> 'amqp://user:********@example//'
+the configuration as text and as a table [an app] {humanize,table} result_backend: 'cache+memory://' -> 'cache+memory:///'
+the content of messages, encoding and trust [pickle, accepted by its name]: raises ContentDisallowed -> ['list', 'list(1)']
+the loader [the loader of an app] cmdline_config_parser worker_concurrency: '5' -> 5
+what sets of results can do [a set] then: [] -> [2]
+'''
+
+[[difference]]
+cause = "Helpers of celery that are gone without a word in the docs"
+kind = "undecided"
+reason = "Are they part of the promise? If not, one line in the migration guide settles all of them."
+api = '''
+celery.backends.base.Backend.on_backend_retryable_error: gone
+celery.backends.base.DisabledBackend.get_task_meta_for: gone
+celery.beat.ScheduleEntry.next: gone
+celery.beat.Scheduler.connection: gone
+celery.events.dispatcher.EventDispatcher.publisher: gone
+celery.events.state.PYPY: gone
+celery.events.state.State.{task_event,worker_event}: gone
+celery.fixups.django.DjangoWorkerFixup.worker: gone
+celery.platforms.DaemonContext.redirect_to_null: gone
+celery.platforms.{DAEMON_WORKDIR,EX_USAGE,PIDFile,SIGMAP,SIGNAMES,get_signal,ignore_signal,initgroups,
+    install_signal_handler,reset_signal,set_pdeathsig,setgid,setgroups,setuid,signal_name}: gone
+celery.utils.annotations: module gone
+celery.utils.collections.{BufferMap,Evictable,Messagebuffer}: gone
+celery.utils.debug.signals: gone
+celery.utils.sysinfo.df: gone
+celery.utils.term.ITERM_PROFILE: gone
+celery.utils.threads.LocalStack.{__call__,__class_getitem__}: gone
+celery.utils.threads.USE_FAST_LOCALS: gone
+'''
+
+[[difference]]
+cause = "Helpers of kombu that are gone without a word in the docs"
+kind = "undecided"
+reason = "Are they part of the promise? If not, one line in the migration guide settles all of them."
+api = '''
+kombu.compression.brotli: gone
+kombu.message.IS_PYPY: gone
+kombu.serialization.prepare_accept_content: parameter name_to_type gone
+kombu.utils.{amq_manager,eventio}: module gone
+'''

@@ -91,4 +91,6 @@ nav:
       - Producers and Consumers: reference/kombu-messaging.md
       - Exchanges and Queues: reference/kombu-entities.md
       - Simple Interface: reference/kombu-simple.md
+  - Development:
+      - Compatibility Tests: development/compatibility.md
   - Changelog: reference/changelog.md
