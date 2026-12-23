@@ -62,6 +62,8 @@ CHORD_CLAIM_RENEW_INTERVAL = 2
 #: Seconds a finished chord stays marked done so a late redelivery of a
 #: header task cannot dispatch the body again.
 CHORD_DONE_EXPIRES = 300
+#: Seconds in which adding a task to a chord may be tried again without counting it twice.
+CHORD_ADD_EXPIRES = 3600
 
 #: Seconds the async listener waits for a notification before checking liveness.
 LISTENER_CHECK_INTERVAL = 30.0
@@ -1229,14 +1231,19 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 return
 
     def add_to_chord(self, chord_id: Any, result: Any) -> None:
-        with self._get_sync_pool().connection() as conn:
-            conn.execute(
-                self._sql.add_to_chord,
-                {
-                    "gid": _id_to_str(chord_id),
-                    "expires": self._chord_expires_seconds(),
-                },
-            )
+        # One mark for all tries, so that a commit whose reply was lost counts once.
+        params = {
+            "gid": _id_to_str(chord_id),
+            "expires": self._chord_expires_seconds(),
+            "mark": _id_to_str(self.get_key_for_group(chord_id, f".t.{uuid()}")),
+            "mark_ttl": CHORD_ADD_EXPIRES,
+        }
+
+        def add() -> None:
+            with self._get_sync_pool().connection() as conn:
+                conn.execute(self._sql.add_to_chord, params)
+
+        self._with_store_retry(add)
 
     def _chord_record_and_claim_sync(
         self,
@@ -1917,10 +1924,15 @@ class _Statements:
             " WHERE group_id = %(gid)s"
         )
         self.add_to_chord = q(
-            "INSERT INTO {chord} (group_id, total_diff, expires_at)"
-            " VALUES (%(gid)s, 1,"
+            "WITH mark AS ("
+            " INSERT INTO {result} (key, payload, expires_at)"
+            " VALUES (%(mark)s, '', now() + %(mark_ttl)s * interval '1 second')"
+            " ON CONFLICT (key) DO NOTHING RETURNING key)"
+            " INSERT INTO {chord} (group_id, total_diff, expires_at)"
+            " SELECT %(gid)s, 1,"
             "  CASE WHEN %(expires)s::double precision > 0"
-            "   THEN now() + %(expires)s * interval '1 second' END)"
+            "   THEN now() + %(expires)s * interval '1 second' END"
+            " FROM mark"
             " ON CONFLICT (group_id) DO UPDATE"
             " SET size = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"

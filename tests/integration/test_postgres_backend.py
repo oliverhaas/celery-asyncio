@@ -1546,6 +1546,33 @@ def test_add_to_chord_resets_expired_done_chord_row(make_app, prefix):
     assert unexpired is True
 
 
+def test_a_task_is_added_to_a_chord_once_when_the_reply_is_lost(make_app, prefix, monkeypatch):
+    backend = make_app().backend
+    group_id = str(uuid.uuid4())
+    backend.set_chord_size(group_id, 1)
+    pool = backend._get_sync_pool()
+    lost_replies = [psycopg.OperationalError("connection lost")]
+
+    @contextlib.contextmanager
+    def lossy_connection():
+        with pool.connection() as conn:
+            yield conn
+        if lost_replies:
+            raise lost_replies.pop()
+
+    monkeypatch.setattr(backend, "_get_sync_pool", lambda: Mock(connection=lossy_connection))
+    token = _store_retry.set((10.0, None))
+    try:
+        backend.add_to_chord(group_id, None)
+    finally:
+        _store_retry.reset(token)
+        monkeypatch.undo()
+
+    assert lost_replies == []
+    with psycopg.connect(POSTGRES_URL) as conn:
+        assert conn.execute(f'SELECT total_diff FROM "{prefix}chord"').fetchall() == [(1,)]
+
+
 @pytest.mark.asyncio(loop_scope="function")
 async def test_aon_chord_part_return_failure_does_not_block_event_loop(make_app, monkeypatch):
     app = make_app()
