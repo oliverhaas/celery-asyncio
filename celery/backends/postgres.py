@@ -73,10 +73,6 @@ MAX_RECONNECT_DELAY = 10.0
 MAX_NOTIFY_PAYLOAD_BYTES = 7900
 #: Longest identifier PostgreSQL keeps: table, index and LISTEN/NOTIFY channel names.
 MAX_CHANNEL_LENGTH = 63
-#: Seconds a caller that waits for a result goes on while the server is gone, as during a restart.
-RESTART_TIMEOUT = 30.0
-#: Seconds between its tries to read the result meanwhile.
-REREAD_INTERVAL = 0.5
 
 #: Pools inherited across os.fork() are kept alive here so neither GC nor
 #: finalizers call PQfinish() on sockets still owned by the parent process.
@@ -588,37 +584,6 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
     # ---- waiting via LISTEN/NOTIFY with polling fallback (sync) -----------
 
-    def _reread(self, deadline: float | None, read: Callable[[], Any]) -> Any:
-        """Return ``read()`` in the middle of a wait, which goes on when the server restarts."""
-        give_up = time.monotonic() + RESTART_TIMEOUT
-        while True:
-            try:
-                return read()
-            except Exception as exc:
-                delay = self._reread_delay(exc, deadline, give_up)
-            time.sleep(delay)
-
-    async def _areread(self, deadline: float | None, read: Callable[[], Any]) -> Any:
-        """Async version of _reread."""
-        give_up = time.monotonic() + RESTART_TIMEOUT
-        while True:
-            try:
-                return await self._aread_until(deadline, read)
-            except Exception as exc:
-                delay = self._reread_delay(exc, deadline, give_up)
-            await asyncio.sleep(delay)
-
-    def _reread_delay(self, exc: Exception, deadline: float | None, give_up: float) -> float:
-        """Seconds until the next try to read after ``exc``, which is raised when there is none."""
-        now = time.monotonic()
-        if now >= give_up or not self.exception_safe_to_retry(exc):
-            raise exc
-        if deadline is None:
-            return REREAD_INTERVAL
-        if now >= deadline:
-            raise CeleryTimeoutError("The operation timed out.") from exc
-        return min(REREAD_INTERVAL, deadline - now)
-
     def _open_sync_listener(self) -> Any:
         conn = None
         try:
@@ -676,7 +641,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         poll = self._poll_interval(timeout, interval)
 
         read = partial(self.get_task_meta, task_id_str)
-        meta = read()
+        meta = self._read_until(deadline, read)
         if on_message is not None:
             on_message(meta)
         if meta["status"] in states.READY_STATES:
@@ -690,7 +655,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         try:
             if listener is not None:
                 # Re-check after LISTEN so a result written before LISTEN is never missed.
-                post_meta = self._reread(deadline, read)
+                post_meta = self._read_until(deadline, read)
                 if post_meta != meta:
                     meta = post_meta
                     if on_message is not None:
@@ -721,7 +686,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     sleep_for = poll if remaining is None else min(poll, remaining)
                     time.sleep(sleep_for)
 
-                meta = self._reread(deadline, read)
+                meta = self._read_until(deadline, read)
                 if on_message is not None:
                     on_message(meta)
                 if meta["status"] in states.READY_STATES:
@@ -764,7 +729,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
         deadline = None if timeout is None else time.monotonic() + timeout
         keys = list(ids)
-        ready = self._mget_to_results(self.mget([self.get_key_for_task(k) for k in keys]), keys, READY_STATES)
+        values = self._read_until(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
+        ready = self._mget_to_results(values, keys, READY_STATES)
         cache.update(ready)
         ids.difference_update({_id_to_str(v) for v in ready})
         for key, value in ready.items():
@@ -788,7 +754,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             if listener is not None:
                 # Re-check after LISTEN without counting as an extra iteration.
                 keys = list(ids)
-                values = self._reread(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
+                values = self._read_until(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
                 ready = self._mget_to_results(values, keys, READY_STATES)
                 cache.update(ready)
                 ids.difference_update({_id_to_str(v) for v in ready})
@@ -823,7 +789,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     time.sleep(sleep_for)
 
                 keys = list(ids)
-                values = self._reread(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
+                values = self._read_until(deadline, partial(self.mget, [self.get_key_for_task(k) for k in keys]))
                 ready = self._mget_to_results(values, keys, READY_STATES)
                 cache.update(ready)
                 ids.difference_update({_id_to_str(v) for v in ready})
@@ -947,7 +913,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             state.ensure_listener()
             if state.listening:
                 waiter.reset()
-                post_meta = await self._areread(deadline, read)
+                post_meta = await self._aread_until(deadline, read)
                 if post_meta != meta:
                     meta = post_meta
                     if on_message is not None:
@@ -975,7 +941,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 waiter.reset()
                 if not timed_out and not notified:
                     if catchup:
-                        post_meta = await self._areread(deadline, read)
+                        post_meta = await self._aread_until(deadline, read)
                         if post_meta != meta:
                             meta = post_meta
                             if on_message is not None:
@@ -983,7 +949,7 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                             if meta["status"] in states.READY_STATES:
                                 return meta
                     continue
-                meta = await self._areread(deadline, read)
+                meta = await self._aread_until(deadline, read)
                 if on_message is not None:
                     on_message(meta)
                 if meta["status"] in states.READY_STATES:
@@ -1054,7 +1020,9 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
 
         async def _collect_ready() -> None:
             poll_keys = list(ids)
-            values = await self._areread(deadline, partial(self.amget, [self.get_key_for_task(k) for k in poll_keys]))
+            values = await self._aread_until(
+                deadline, partial(self.amget, [self.get_key_for_task(k) for k in poll_keys])
+            )
             found = self._mget_to_results(values, poll_keys, READY_STATES)
             cache.update(found)
             for key, value in found.items():

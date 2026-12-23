@@ -322,15 +322,9 @@ and filesystem backends, where that task or `celery.chord_unlock` reads each
 result again. Valkey/Redis and PostgreSQL keep what the header tasks returned
 and read it in one step, so the setting does not limit that step.
 
-On Valkey/Redis it only sets the lease on the start of the body: twice the
-setting, at least 5 seconds. When the worker that starts the body dies, another
-copy of a header task can start it after the lease. On PostgreSQL the setting
-does nothing: that copy waits up to 8 seconds for the worker, and then starts
-the body.
-The worker that starts the body holds a lease. When it dies, another copy of a
-header task can start the body after the lease. On PostgreSQL the lease is twice
-this setting, at least 5 seconds. On Valkey/Redis it is always 6 seconds, and
-the worker renews it until the body is sent.
+There, the worker that starts the body holds a lease of 6 seconds, which it
+renews until the body is sent. When it dies, another copy of a header task can
+start the body after the lease.
 
 ### Retries during an outage
 
@@ -360,8 +354,8 @@ the connection. With a `timeout` they raise `TimeoutError` when it ends first,
 or up to a second later. For `aget()`, a PostgreSQL server that accepts a query
 and never answers it can add 10 seconds. `get()` can also take longer when the
 host of Valkey/Redis does not answer a new connection, which
-`redis_socket_connect_timeout` limits. On PostgreSQL, `get()` does not wait
-through an outage, and its timeout only counts while the server answers.
+`redis_socket_connect_timeout` limits, or when PostgreSQL accepts a query and
+does not answer it.
 
 The 20 seconds are the default `retry_policy` of the backend. On Valkey/Redis,
 `result_backend_transport_options` can change it:

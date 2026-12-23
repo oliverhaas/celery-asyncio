@@ -197,6 +197,22 @@ async def test_a_wait_for_results_survives_a_restart_of_the_server(make_app, pro
     await waiting.backend.aclose()
 
 
+@pytest.mark.parametrize("is_group", [False, True])
+async def test_get_waits_for_a_server_that_is_away(make_app, proxy, is_group):
+    waiting, storing = make_app(url=proxy.url), make_app()
+    result = task_result = AsyncResult(str(uuid.uuid4()), app=waiting)
+    if is_group:
+        result = GroupResult(str(uuid.uuid4()), [task_result], app=waiting)
+    storing.backend.mark_as_done(task_result.id, 42)
+
+    proxy.go_away()
+    wait = asyncio.create_task(asyncio.to_thread(result.get, timeout=20))
+    await asyncio.sleep(2)
+    proxy.come_back()
+
+    assert await wait == ([42] if is_group else 42)
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_get_without_a_server_fails_within_its_timeout(make_app, is_async):
     parts = urlsplit(POSTGRES_URL)
