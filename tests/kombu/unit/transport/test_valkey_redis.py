@@ -57,6 +57,7 @@ def _make_transport(**opts) -> Transport:
     transport._options = opts
     transport._client = MagicMock()
     transport._client.xrevrange = AsyncMock(return_value=[])
+    transport._client.register_script.return_value = AsyncMock(return_value=0)
     transport._subclient = MagicMock()
     transport._channels = []
     transport._connected = True
@@ -3277,6 +3278,22 @@ class TestPutMessageFanout:
         # Should call pexpire for queue TTL
         assert mock_pipe.pexpire.call_count >= 2  # queue_key + index_key
 
+    @pytest.mark.parametrize(
+        ("message_ttls", "expected"),
+        [({}, [("message:t", 2 * 30_000 + 1000 * valkey_redis.MESSAGE_LIFETIME_MARGIN)]), ({"q1": 5_000}, [])],
+    )
+    async def test_a_message_outlives_its_queue_with_expires_for_a_limited_time(self, message_ttls, expected):
+        ch = _make_channel()
+        ch._expires["q1"] = 30_000
+        ch._message_ttls = message_ttls
+        pipe = AsyncMock()
+        ch.client.pipeline = MagicMock(return_value=_AsyncContext(pipe))
+
+        await ch._put_message("q1", b'{"body": "test", "properties": {"delivery_tag": "t"}, "headers": {}}')
+
+        ttls = [sent.args for sent in pipe.pexpire.await_args_list]
+        assert [args for args in ttls if args[0].startswith(MESSAGE_KEY_PREFIX)] == expected
+
     async def test_put_message_native_delayed(self):
         ch = _make_channel()
 
@@ -3342,8 +3359,23 @@ class TestRefreshQueueExpires:
         ch.client.pipeline = MagicMock(return_value=PipeCtx())
         await ch._refresh_queue_expires()
 
-        # 2 queues x 2 keys (queue + index) = 4 pexpire calls
-        assert mock_pipe.pexpire.call_count == 4
+        # 2 queues x 2 keys (queue + index) x (NX + GT) = 8 pexpire calls
+        assert mock_pipe.pexpire.call_count == 8
+
+    async def test_a_channel_asks_for_a_renewal_once_per_interval_and_lifetime(self, monkeypatch):
+        ch = _make_channel()
+        ch.client.pipeline = MagicMock(return_value=_AsyncContext(AsyncMock()))
+        script = ch.client.register_script.return_value
+        later = valkey_redis.MESSAGE_RENEWAL_INTERVAL + 3
+        calls = []
+        for now, expires in ((1, 60), (2, 60), (3, 120), (4, 60), (later, 60)):
+            monkeypatch.setattr(valkey_redis, "monotonic", lambda now=now: now)
+            await ch.declare_queue(Queue("q1", expires=expires))
+            calls.append(script.await_count)
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+
+        assert calls == [1, 1, 2, 2, 3]
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ import pytest
 
 from kombu import Connection, Consumer, Exchange, Queue
 from kombu.exceptions import InconsistencyError
+from kombu.transport import valkey_redis
 from kombu.utils.json import dumps as json_dumps
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
@@ -538,6 +539,23 @@ class TestBindingLifetime:
 
         await channel.publish(JSON_MESSAGE, exchange=exchange_name, routing_key="nobody.listens")
 
+    async def test_a_deleted_exchange_does_not_get_its_bindings_back(self, channel):
+        await channel.queue_purge("test_deleted_ex_q")
+        await channel.declare_exchange(Exchange("test_deleted_ex", type="topic"))
+        for exchange in ("test_deleted_ex", "test_kept_ex"):
+            await channel.queue_bind("test_deleted_ex_q", exchange, "a.b")
+
+        await channel.exchange_delete("test_deleted_ex")
+        await channel.declare_exchange(Exchange("test_deleted_ex", type="topic"))
+        await channel.publish(json_dumps({"body": "1"}).encode(), "test_deleted_ex", "a.b")
+
+        try:
+            assert await channel.get("test_deleted_ex_q") is None
+            assert await channel.client.exists(channel._binding_key("test_deleted_ex")) == 0
+            assert [exchange for exchange, _ in channel._binding_members["test_deleted_ex_q"]] == ["test_kept_ex"]
+        finally:
+            await channel.exchange_delete("test_kept_ex")
+
     async def test_a_publish_restores_a_binding_the_table_lost(self, channel):
         exchange_name = "test_binding_restore"
         exchange = Exchange(exchange_name, type="topic")
@@ -562,6 +580,87 @@ JSON_MESSAGE = (
     b'{"body": {"v": "x"}, "content-type": "application/json", '
     b'"content-encoding": "utf-8", "properties": {}, "headers": {}}'
 )
+
+
+class TestMessageLifetime:
+    @pytest.fixture(autouse=True)
+    def short_lifetimes(self, monkeypatch):
+        monkeypatch.setattr(valkey_redis, "MIN_QUEUE_EXPIRES", 600)
+        monkeypatch.setattr(valkey_redis, "MESSAGE_LIFETIME_MARGIN", 0.4)
+        monkeypatch.setattr(valkey_redis, "MESSAGE_RENEWAL_INTERVAL", 0.2)
+        monkeypatch.setattr(valkey_redis, "MESSAGE_RENEWAL_BATCH", 50)
+
+    async def test_messages_live_as_long_as_their_queue_and_not_much_longer(self):
+        name, backlog = "test_message_lifetime", 300
+        async with Connection(REDIS_URL) as conn:
+            channel = await conn.default_channel()
+            await channel.queue_purge(name)
+            await channel.declare_queue(Queue(name, expires=0.6))
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key=name)
+            unacked = await channel.get(name, no_ack=False)
+            delayed = json_dumps({"body": "x", "properties": {"delivery_tag": "delayed", "eta": time() + 3600}})
+            await channel.publish(delayed.encode(), exchange="", routing_key=name)
+            for _ in range(backlog):
+                await channel.publish(JSON_MESSAGE, exchange="", routing_key=name)
+            index_key = channel._messages_index_key(name)
+            keys = [channel._message_key(tag.decode()) for tag in await channel.client.zrange(index_key, 0, -1)]
+            lifetime = await channel.client.pttl(channel._message_key("delayed")) / 1000
+
+            await asyncio.sleep(lifetime * 2)
+
+            assert await channel.client.exists(*keys) == len(keys) == backlog + 2
+            for tag in (unacked.delivery_tag, "delayed"):
+                await expire_visibility(channel, name, tag)
+            await run_sweep(channel, name)
+            received = [await channel.get(name, no_ack=False) for _ in keys]
+            assert None not in received
+            assert {unacked.delivery_tag, "delayed"} < {message.delivery_tag for message in received}
+
+        async with Connection(REDIS_URL) as conn:
+            client = (await conn.default_channel()).client
+            left = [index_key, *keys]
+            assert await client.exists(*left) == len(left)
+            await asyncio.sleep(lifetime + 1)
+            assert await client.exists(*left) == 0
+
+    async def test_a_declare_renews_the_messages_unless_another_did_for_this_x_expires(self, monkeypatch):
+        monkeypatch.setattr(valkey_redis, "MESSAGE_RENEWAL_INTERVAL", 60)
+        name, renewed = "test_message_renewal", []
+        async with Connection(REDIS_URL) as conn:
+            channel = await conn.default_channel()
+            await channel.queue_purge(name)
+            await channel.client.delete(channel._messages_renewed_key(name))
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key=name)
+            [tag] = await channel.client.zrange(channel._messages_index_key(name), 0, -1)
+            for expires in (30, 30, 60, 30):
+                await channel.client.pexpire(channel._message_key(tag.decode()), 5_000)
+                await (await conn.channel()).declare_queue(Queue(name, expires=expires))
+                renewed.append(await channel.client.pttl(channel._message_key(tag.decode())) > 5_000)
+            await channel.queue_delete(name)
+
+        assert renewed == [True, False, True, False]
+
+    async def test_a_queue_keeps_the_longest_x_expires_of_its_processes(self):
+        name, ttls = "test_longest_expires", []
+        async with Connection(REDIS_URL) as conn:
+            short, long = await conn.channel(), await conn.channel()
+            await short.queue_delete(name)
+            await short.publish(JSON_MESSAGE, exchange="", routing_key=name)
+
+            async def note_ttls():
+                keys = short._queue_key(name), short._messages_index_key(name)
+                ttls.append([round(await short.client.ttl(key), -1) for key in keys])
+
+            for channel, expires in ((short, 30), (long, 60)):
+                await channel.declare_queue(Queue(name, expires=expires))
+                await note_ttls()
+            await short._refresh_queue_expires()
+            await note_ttls()
+            await short.publish(JSON_MESSAGE, exchange="", routing_key=name)
+            await note_ttls()
+            await short.queue_delete(name)
+
+        assert ttls == [[30, 30], [60, 60], [60, 60], [60, 60]]
 
 
 async def run_sweep(channel, queue):

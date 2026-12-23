@@ -37,7 +37,8 @@ Transport Options
   requeue_check_interval``. Lower it alongside a low ``visibility_timeout``, which on its
   own cannot make restores happen sooner than the sweep.
 * ``queue_expires``: Fallback ``x-expires`` in seconds for queues declared without one,
-  which also puts the same TTL on fanout streams (default: None, queues live until deleted)
+  which also puts the same TTL on fanout streams (default: None, queues live until deleted).
+  The messages of a queue that expired go away after twice that time and a week
 * ``message_ttl``: TTL for per-message hashes in seconds (-1 = no TTL)
 * ``stream_maxlen``: Maximum stream length for fanout streams (default: 10000)
 * ``fanout_prefix``: Prefix for fanout stream keys (default: '/{db}.')
@@ -68,9 +69,10 @@ import math
 import urllib.parse
 import uuid
 from collections import deque
+from contextvars import ContextVar
 from functools import cache, partial
 from pathlib import Path
-from time import time
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from kombu.exceptions import ConnectionError, InconsistencyError
@@ -89,6 +91,7 @@ from kombu.transport.base import Transport as BaseTransport
 from kombu.transport.base import decode_envelope, topic_match
 from kombu.utils.json import dumps as json_dumps
 from kombu.utils.json import loads as json_loads
+from kombu.utils.url import maybe_sanitize_url, url_to_parts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -99,6 +102,9 @@ if TYPE_CHECKING:
 __all__ = ("Channel", "Transport")
 
 logger = get_logger("kombu.transport.valkey_redis")
+
+#: The task that runs a consumer's callback, seen by whatever the callback starts.
+_delivering_task: ContextVar[asyncio.Task | None] = ContextVar("delivering_task", default=None)
 
 
 class IterationOutcome(NamedTuple):
@@ -126,6 +132,7 @@ class SweepStats(NamedTuple):
 QUEUE_KEY_PREFIX = "queue:"
 MESSAGE_KEY_PREFIX = "message:"
 MESSAGES_INDEX_PREFIX = "messages_index:"
+MESSAGES_RENEWED_PREFIX = "messages_renewed:"
 BINDING_KEY_PREFIX = "_kombu.binding."
 
 PRIORITY_SCORE_MULTIPLIER = 10**13
@@ -160,6 +167,18 @@ DROPPED_REPORT_LIMIT = 10
 # them behind cannot refresh: a celery control client has no event loop, and its
 # reply queue's 10s x-expires is shorter than the call the binding must outlive.
 MIN_BINDING_LIFETIME = 300
+
+# How much longer than twice its queue's x-expires a message lives, in seconds. Only a
+# renewal extends it, and 6.0.0a8 and older have none, although they keep the queue alive.
+# So a week: for a rollback, for old and new processes side by side, and for workers that
+# are off for some days.
+MESSAGE_LIFETIME_MARGIN = 7 * 24 * 3600
+# Seconds between two renewals. Short, so that most of the week is left after the last one.
+MESSAGE_RENEWAL_INTERVAL = 3600
+# How long a renewal that stopped halfway keeps other channels from starting one, in seconds.
+MESSAGE_RENEWAL_CLAIM = 60
+# Messages renewed in one script run, which blocks Redis for about 0.5 ms.
+MESSAGE_RENEWAL_BATCH = 250
 
 # Default server-side block duration for BZMPOP/XREAD inside a single consumer
 # iteration. Overridable via the `block_timeout` transport option.
@@ -198,11 +217,12 @@ BINDING_SEP = "\x06\x16"
 # ---------------------------------------------------------------------------
 
 _PACKAGE_DIR = Path(__file__).parent
-_ENQUEUE_DUE_MESSAGES_LUA = (_PACKAGE_DIR / "transport_enqueue_due_messages.lua").read_text()
-_REQUEUE_MESSAGE_LUA = (_PACKAGE_DIR / "transport_requeue_message.lua").read_text()
-_CONSUME_MESSAGE_LUA = (_PACKAGE_DIR / "transport_consume_message.lua").read_text()
-_ACK_MESSAGE_LUA = (_PACKAGE_DIR / "transport_ack_message.lua").read_text()
-_CONVERT_BINDINGS_LUA = (_PACKAGE_DIR / "transport_convert_bindings.lua").read_text()
+_ENQUEUE_DUE_MESSAGES_LUA = (_PACKAGE_DIR / "transport_enqueue_due_messages.lua").read_text(encoding="utf-8")
+_REQUEUE_MESSAGE_LUA = (_PACKAGE_DIR / "transport_requeue_message.lua").read_text(encoding="utf-8")
+_CONSUME_MESSAGE_LUA = (_PACKAGE_DIR / "transport_consume_message.lua").read_text(encoding="utf-8")
+_ACK_MESSAGE_LUA = (_PACKAGE_DIR / "transport_ack_message.lua").read_text(encoding="utf-8")
+_CONVERT_BINDINGS_LUA = (_PACKAGE_DIR / "transport_convert_bindings.lua").read_text(encoding="utf-8")
+_RENEW_MESSAGES_LUA = (_PACKAGE_DIR / "transport_renew_messages.lua").read_text(encoding="utf-8")
 
 # ---------------------------------------------------------------------------
 # Valkey/Redis error tuples (from ALL installed libraries for catch-all)
@@ -246,9 +266,9 @@ def _queue_score(priority: int, timestamp: float | None = None) -> float:
 
 def _parse_db_from_url(url: str) -> str:
     """Extract database number from Redis URL."""
-    parsed = urllib.parse.urlparse(url)
-    path = parsed.path.strip("/")
-    return path or "0"
+    # The client libraries parse the URL as well, but show the password when that fails.
+    path = url_to_parts(url).path or ""
+    return path.strip("/") or "0"
 
 
 @cache
@@ -310,6 +330,9 @@ class Channel:
     # shadows the class default, so each channel keeps its own handle.
     _enqueue_script = _requeue_script = _consume_script = _ack_script = None
     _convert_bindings_script = None
+    _renew_messages_script = None
+    _renew_task: asyncio.Task | None = None
+    _delivery_tag_counter = 0
 
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
@@ -346,7 +369,6 @@ class Channel:
         # Set whenever the prefetch window can have room again; a consume
         # iteration facing a full window waits on it.
         self._slot_freed = asyncio.Event()
-        self._delivery_tag_counter = 0
         # Acks waiting to be sent to Redis together, and the tasks sending the
         # batches that are on their way.
         self._ack_batch: tuple[list[tuple[str, str]], asyncio.Future] | None = None
@@ -355,6 +377,7 @@ class Channel:
         # Per-queue TTL state
         self._expires: dict[str, int] = {}  # queue → TTL ms
         self._message_ttls: dict[str, int] = {}  # queue → message TTL ms
+        self._renewed: dict[str, tuple[int, float]] = {}  # queue → (lifetime ms, monotonic time of the next renewal)
 
         # Config from transport options
         opts = transport._options
@@ -433,6 +456,9 @@ class Channel:
     def _messages_index_key(self, queue: str) -> str:
         return self._prefixed(f"{MESSAGES_INDEX_PREFIX}{queue}")
 
+    def _messages_renewed_key(self, queue: str) -> str:
+        return self._prefixed(f"{MESSAGES_RENEWED_PREFIX}{queue}")
+
     def _binding_key(self, exchange: str) -> str:
         return self._prefixed(f"{BINDING_KEY_PREFIX}{exchange}")
 
@@ -454,6 +480,23 @@ class Channel:
                 Channel._warned_queue_expires_clamp = True
             expires_ms = MIN_QUEUE_EXPIRES
         return expires_ms
+
+    def _message_lifetime_ms(self, queue: str) -> int | None:
+        """TTL that removes the messages of a queue some time after the queue expired.
+
+        None for a queue that stays, and for one whose messages have a TTL of their own.
+        """
+        expires_ms = self._expires.get(queue)
+        if expires_ms is None or self._message_ttl >= 0 or queue in self._message_ttls:
+            return None
+        return 2 * expires_ms + int(MESSAGE_LIFETIME_MARGIN * 1000)
+
+    async def _extend_queue(self, pipe: Any, queue: str) -> None:
+        """Put the x-expires of a queue on its keys, unless another process set a longer one."""
+        for key in (self._queue_key(queue), self._messages_index_key(queue)):
+            # GT declines on a key without a TTL, so that one gets it from NX.
+            await pipe.pexpire(key, self._expires[queue], nx=True)
+            await pipe.pexpire(key, self._expires[queue], gt=True)
 
     # ---- binding lifetime --------------------------------------------------
 
@@ -577,6 +620,13 @@ class Channel:
             )
         return self._convert_bindings_script
 
+    async def _get_renew_messages_script(self):
+        if self._renew_messages_script is None:
+            self._renew_messages_script = self.client.register_script(
+                _RENEW_MESSAGES_LUA,
+            )
+        return self._renew_messages_script
+
     # ---- exchange operations -----------------------------------------------
 
     async def declare_exchange(self, exchange: Exchange) -> None:
@@ -589,6 +639,13 @@ class Channel:
 
     async def exchange_delete(self, exchange: str) -> None:
         self._exchanges.pop(exchange, None)
+        # Its bindings go with it, or the next publish restores them.
+        for queue, members in list(self._binding_members.items()):
+            kept = {(bound, member) for bound, member in members if bound != exchange}
+            if kept:
+                self._binding_members[queue] = kept
+            else:
+                del self._binding_members[queue]
         await self.client.delete(self._binding_key(exchange))
 
     # ---- queue operations --------------------------------------------------
@@ -630,12 +687,20 @@ class Channel:
             # The refresh interval is derived from the smallest TTL, so it has
             # to be recomputed whenever the set of TTLs changes.
             self._update_expires_task()
+            if x_expires is not None:
+                # The first refresh can be too late for what is left of the TTL.
+                async with self.client.pipeline(transaction=False) as pipe:
+                    await self._extend_queue(pipe, name)
+                    await pipe.execute()
 
         x_message_ttl = arguments.get("x-message-ttl")
         if x_message_ttl is None:
             self._message_ttls.pop(name, None)
         else:
             self._message_ttls[name] = int(x_message_ttl)
+
+        # Not only from the timer: a producer may never live long enough for it.
+        await self._renew_messages(name)
 
         if getattr(queue, "auto_delete", False):
             self.auto_delete_queues.add(name)
@@ -768,6 +833,7 @@ class Channel:
 
         self._expires.pop(queue, None)
         self._message_ttls.pop(queue, None)
+        self._renewed.pop(queue, None)
         self.auto_delete_queues.discard(queue)
         self._binding_members.pop(queue, None)
 
@@ -1029,8 +1095,11 @@ class Channel:
             if queue in self._message_ttls:
                 queue_ttl_s = self._message_ttls[queue] // 1000
                 effective_ttl = queue_ttl_s if effective_ttl < 0 else min(effective_ttl, queue_ttl_s)
+            lifetime_ms = self._message_lifetime_ms(queue)
             if effective_ttl >= 0:
                 await pipe.expire(message_key, effective_ttl)
+            elif lifetime_ms is not None:
+                await pipe.pexpire(message_key, lifetime_ms)
 
             # Messages index (visibility tracking)
             await pipe.zadd(index_key, {delivery_tag: queue_at})
@@ -1041,9 +1110,7 @@ class Channel:
 
             # Queue TTL
             if queue in self._expires:
-                ttl_ms = self._expires[queue]
-                await pipe.pexpire(queue_key, ttl_ms)
-                await pipe.pexpire(index_key, ttl_ms)
+                await self._extend_queue(pipe, queue)
                 # Publishing keeps the route alive (producers run no refresh
                 # timer); GT never pulls back another channel's longer deadline.
                 stale_at = self._binding_stale_at(queue, now=now)
@@ -1754,6 +1821,7 @@ class Channel:
                     )
                     body = message.body
 
+                _delivering_task.set(asyncio.current_task())
                 try:
                     result = callback(body, message)
                     if asyncio.iscoroutine(result):
@@ -2023,6 +2091,9 @@ class Channel:
                 if self._closed:
                     break
                 await self._refresh_queue_expires()
+                # On its own, as a large backlog takes longer than a short x-expires.
+                if self._renew_task is None or self._renew_task.done():
+                    self._renew_task = asyncio.ensure_future(self._renew_all_messages())
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -2170,9 +2241,8 @@ class Channel:
         now = time()
         touch: set[tuple[str, str]] = set()
         async with self.client.pipeline(transaction=False) as pipe:
-            for queue, ttl_ms in self._expires.items():
-                await pipe.pexpire(self._queue_key(queue), ttl_ms)
-                await pipe.pexpire(self._messages_index_key(queue), ttl_ms)
+            for queue in self._expires:
+                await self._extend_queue(pipe, queue)
                 # GT, as in _put_message: never pull a deadline backwards that
                 # another channel pushed further out.
                 stale_at = self._binding_stale_at(queue, now=now)
@@ -2184,6 +2254,46 @@ class Channel:
         # PEXPIRE GT declines on a key that lost its TTL.
         for exchange, queue in touch:
             await self._touch_binding_key(exchange, queue)
+
+    async def _renew_all_messages(self) -> None:
+        for queue in list(self._expires):
+            try:
+                await self._renew_messages(queue)
+            except Exception:
+                logger.warning(
+                    "Failed to renew the messages of queue %s, will retry with the next refresh",
+                    queue,
+                    exc_info=True,
+                )
+
+    async def _renew_messages(self, queue: str) -> None:
+        """Renew the TTL of all messages of a queue with x-expires, unless a channel did so lately."""
+        lifetime_ms = self._message_lifetime_ms(queue)
+        if lifetime_ms is None:
+            return
+        # Celery declares the queue with every publish, so not a script call each time.
+        renewed_ms, renew_at = self._renewed.get(queue, (0, 0.0))
+        if renewed_ms >= lifetime_ms and monotonic() < renew_at:
+            return
+        script = await self._get_renew_messages_script()
+        cursor = 0
+        while True:
+            cursor = int(
+                await script(
+                    keys=[self._messages_index_key(queue), self._messages_renewed_key(queue)],
+                    args=[
+                        cursor,
+                        MESSAGE_RENEWAL_BATCH,
+                        lifetime_ms,
+                        self._prefixed(MESSAGE_KEY_PREFIX),
+                        int(MESSAGE_RENEWAL_INTERVAL * 1000),
+                        int(MESSAGE_RENEWAL_CLAIM * 1000),
+                    ],
+                )
+            )
+            if not cursor:
+                self._renewed[queue] = (lifetime_ms, monotonic() + MESSAGE_RENEWAL_INTERVAL)
+                return
 
     # ---- get() and close() ------------------------------------------------
 
@@ -2239,7 +2349,12 @@ class Channel:
         # Let iterations finish within `block_timeout` so an in-flight pop is
         # delivered, then cancel a hung one; the visibility sweep recovers what that strands.
         # One that failed already is included, or asyncio logs its error as never retrieved.
-        consumer_tasks = [t for t in (self._consume_iter_task, self._xread_iter_task) if t is not None]
+        # One whose callback closes the channel, as a publish that reconnects does, waits for this.
+        consumer_tasks = [
+            t
+            for t in (self._consume_iter_task, self._xread_iter_task)
+            if t is not None and t is not _delivering_task.get()
+        ]
         if consumer_tasks:
             drain_timeout = self._block_timeout + CLOSE_DRAIN_HEADROOM
             try:
@@ -2264,7 +2379,9 @@ class Channel:
         self._xread_iter_task = None
 
         # Cancel periodic tasks
-        periodic_tasks = [t for t in (self._enqueue_task, self._heartbeat_task, self._expires_task) if t is not None]
+        periodic_tasks = [
+            t for t in (self._enqueue_task, self._heartbeat_task, self._expires_task, self._renew_task) if t is not None
+        ]
         for periodic_task in periodic_tasks:
             periodic_task.cancel()
         await asyncio.gather(*periodic_tasks, return_exceptions=True)
@@ -2476,7 +2593,7 @@ class Transport(BaseTransport):
 
             self._client, self._subclient = clients
             self._connected = True
-            logger.debug("Connected via %s at %s (dual clients)", self._lib.__name__, self._url)
+            logger.debug("Connected via %s at %s (dual clients)", self._lib.__name__, maybe_sanitize_url(self._url))
 
     async def close(self) -> None:
         async with self._lock:
