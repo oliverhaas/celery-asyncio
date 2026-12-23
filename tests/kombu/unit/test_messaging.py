@@ -384,17 +384,16 @@ class test_Consumer:
                 assert consumer._running
             assert not consumer._running
 
-    async def test_purge(self):
+    async def test_purge_declares_the_queues_and_counts_their_messages(self):
         async with Connection("memory://") as conn:
-            q = Queue("test_q")
-            async with conn.Producer() as p:
-                await p.publish({"a": 1}, routing_key="test_q")
-                await p.publish({"b": 2}, routing_key="test_q")
+            queue = Queue("test_purge", Exchange("test_purge"), routing_key="key")
+            consumer = conn.Consumer([queue])
+            assert await consumer.purge() == 0
 
-            consumer = conn.Consumer([q])
-            await consumer._ensure_channel()
-            count = await consumer.purge()
-            assert count >= 0  # Exact count depends on transport
+            async with conn.Producer(exchange=queue.exchange) as producer:
+                await producer.publish({"a": 1}, routing_key="key")
+                await producer.publish({"b": 2}, routing_key="key")
+            assert await consumer.purge() == 2
 
     async def test_multiple_callbacks(self):
         received1 = []

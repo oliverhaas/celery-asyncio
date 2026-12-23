@@ -683,12 +683,14 @@ class Consumer:
 
     @must_await
     async def purge(self) -> int:
-        """Purge all queues.
+        """Purge all queues, which are declared first if ``auto_declare`` is set.
 
         Returns the total number of messages purged.
         """
         total = 0
         channel = await self._ensure_channel()
+        if self.auto_declare:
+            await self.declare()
         for queue in self.queues:
             total += await channel.queue_purge(queue.name)
         return total

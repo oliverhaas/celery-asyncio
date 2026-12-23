@@ -607,6 +607,9 @@
 
 #### Worker
 
+- `celery worker --purge` ended the worker at startup, and `app.control.purge()`
+  failed, when RabbitMQ did not have the queue yet. The queue is now declared
+  first, as in Celery
 - Stopping a sync task by a time limit, `revoke(terminate=True)` or a cold
   shutdown could freeze the whole worker, most often on free-threaded Python:
   when it hit the task while it wrote a log line, the lock of the log handler
