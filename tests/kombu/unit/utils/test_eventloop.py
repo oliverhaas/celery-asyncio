@@ -97,18 +97,29 @@ class test_LoopRunner:
         with pytest.raises(RuntimeError, match="asend_task"):
             runner.run(answer())
 
-    def test_blocks_its_own_loop_for_code_that_may(self, runner):
-        async def answer():
-            return asyncio.get_running_loop()
+    @pytest.mark.timeout(20)
+    def test_blocks_its_own_loop_for_code_that_may_at_any_depth(self, runner):
+        async def nested(depth):
+            with blocking_allowed():
+                below = runner.run(nested(depth - 1)) if depth else []
+            return [asyncio.get_running_loop(), *below]
+
+        own, *others = runner.run(nested(3))
+
+        assert own is runner.loop
+        assert len({own, *others}) == 4
+
+    @pytest.mark.timeout(20)
+    def test_refuses_to_wait_for_its_loop_while_that_waits_for_the_caller(self, runner):
+        async def connect():
+            with pytest.raises(RuntimeError, match="running on it"):
+                runner.run_from_any_thread(asyncio.sleep(0))
 
         async def on_the_runner():
             with blocking_allowed():
-                return runner.run(answer()), asyncio.get_running_loop()
+                runner.run(connect())
 
-        used, own = runner.run(asyncio.wait_for(on_the_runner(), 20))
-
-        assert own is runner.loop
-        assert used is not own
+        runner.run(on_the_runner())
 
     async def test_a_task_started_by_code_that_may_block_may_not(self, runner):
         async def block():

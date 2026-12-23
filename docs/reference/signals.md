@@ -3,6 +3,14 @@
 Celery uses signals to allow decoupled applications to receive
 notifications when actions occur elsewhere.
 
+The code that sends a signal waits for the receivers, and in an async program so
+does its event loop. A receiver can call `delay()` and the other sync methods
+there, for example one of `after_task_publish` when the program awaits
+`adelay()`. The loop then stands still until the task is sent, for a minute or
+more when the broker does not answer. To avoid that, `await other.adelay()` in
+the program before the call that sends the signal, or let the receiver start an
+asyncio task for it, with `asyncio.create_task(other.adelay())`.
+
 ## Task signals
 
 A `task_prerun` receiver can stop the task: when it raises `Ignore`, `Reject` or

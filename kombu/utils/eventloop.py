@@ -35,6 +35,8 @@ def current_loop() -> asyncio.AbstractEventLoop | None:
 
 class _ThreadState(threading.local):
     may_block = False
+    #: The loop of a :class:`LoopRunner` waits for this thread.
+    holds_runner = False
 
 
 _state = _ThreadState()
@@ -127,6 +129,13 @@ class _Executor(ThreadPoolExecutor):
             return future
 
 
+def _run_apart[R](coro: Coroutine[Any, Any, R]) -> R:
+    """Run `coro` in this thread, for the loop of a :class:`LoopRunner` that waits for it."""
+
+    _state.holds_runner = True
+    return asyncio.run(coro)
+
+
 class LoopRunner:
     """Runs coroutines on one event loop kept alive in a daemon thread."""
 
@@ -190,10 +199,10 @@ class LoopRunner:
             coro.close()
             raise
         loop = current_loop()
-        if loop is not None and loop is self._loop:
-            # A worker embedded in this process blocks its own loop, so the coroutine needs another.
+        if _state.holds_runner or (loop is not None and loop is self._loop):
+            # The caller blocks the background loop, so the coroutine needs another one, and so does what it calls.
             with concurrent.futures.ThreadPoolExecutor(1) as executor:
-                return executor.submit(contextvars.copy_context().run, asyncio.run, coro).result()
+                return executor.submit(contextvars.copy_context().run, _run_apart, coro).result()
         return self.run_from_any_thread(coro)
 
     def refuse_in_running_loop(self) -> None:
@@ -219,7 +228,7 @@ class LoopRunner:
         """
 
         loop = self.loop
-        if current_loop() is loop:
+        if _state.holds_runner or current_loop() is loop:
             coro.close()
             raise RuntimeError(
                 "Cannot block on the background loop from a coroutine running on it. "
