@@ -2118,6 +2118,34 @@ class test_publish_signals:
         assert announced == []
 
 
+class test_overridden_send_task:
+    async def test_it_also_sends_what_an_async_caller_sends(self):
+        class TenantApp(Celery):
+            def send_task(self, name, args=None, kwargs=None, **options):
+                headers = {"tenant": "acme", "seen": sorted(options)}
+                return super().send_task(name, args, kwargs, headers=headers, **options)
+
+        app = TenantApp(set_as_current=False, broker="memory://")
+        connection = app.connection_for_write()
+
+        result = await app.asend_task("t.tenant", (1,), connection=connection, queue="tenant")
+
+        message = await (await connection.default_channel()).get("tenant", no_ack=True)
+        assert message.headers["id"] == result.id
+        assert message.headers["tenant"] == "acme"
+        assert message.headers["seen"] == ["connection", "queue"]
+
+    async def test_an_own_asend_task_is_left_alone(self):
+        class Both(Celery):
+            def send_task(self, *args, **kwargs):
+                raise AssertionError("not for an async caller")
+
+            async def asend_task(self, *args, **kwargs):
+                return "sent"
+
+        assert await Both(set_as_current=False).asend_task("t") == "sent"
+
+
 class test_defaults:
     def test_strtobool(self):
         for s in ("false", "no", "0"):

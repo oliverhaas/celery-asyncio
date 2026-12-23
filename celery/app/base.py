@@ -16,6 +16,7 @@ import weakref
 from collections import UserDict, defaultdict, deque
 from collections.abc import Coroutine, Mapping
 from contextlib import nullcontext
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from operator import attrgetter
 from urllib.parse import urlparse
@@ -56,6 +57,7 @@ from celery.utils.imports import gen_task_name, instantiate, qualname, symbol_by
 from celery.utils.log import get_logger
 from celery.utils.objects import mro_lookup
 from celery.utils.promises import starpromise
+from celery.utils.threads import call_in_thread
 from celery.utils.time import subtract_datetimes, timezone, to_utc
 
 
@@ -379,6 +381,19 @@ def pydantic_wrapper(
     return wrapper
 
 
+#: Set in a `send_task` that runs in a thread for `asend_task`: the loop that waits for it.
+_asend_task_loop: ContextVar[asyncio.AbstractEventLoop | None] = ContextVar("asend_task_loop", default=None)
+
+
+async def _asend_task_with_send_task(app, *args, **kwargs):
+    """:meth:`Celery.asend_task` of an app class that only overrides :meth:`Celery.send_task`."""
+    token = _asend_task_loop.set(asyncio.get_running_loop())
+    try:
+        return await call_in_thread(functools.partial(app.send_task, *args, **kwargs))
+    finally:
+        _asend_task_loop.reset(token)
+
+
 class PendingConfiguration(UserDict, AttributeDictMixin):
     # `app.conf` will be of this type before being explicitly configured,
     # meaning the app can keep any configuration set directly
@@ -507,6 +522,16 @@ class Celery:
 
     #: Signal sent after app has been finalized.
     on_after_finalize = None
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+        def depth(method):
+            return next(depth for depth, base in enumerate(cls.__mro__) if method in vars(base))
+
+        if depth("send_task") < depth("asend_task"):
+            # The override counts for a task that an async caller sends, too.
+            cls.asend_task = functools.wraps(cls.asend_task)(_asend_task_with_send_task)
 
     def __init__(
         self,
@@ -1284,7 +1309,12 @@ class Celery:
         # its database transaction, its thread locals and a nested delay() work.
         publish, published = self.amqp.prepare_publish(name, message, **options)
         coro = self._publish_with(publish, task_id, ignore_result, producer, connection)
-        runner.run(coro)
+        loop = _asend_task_loop.get()
+        if loop is not None and loop.is_running():
+            # The producer or the connection given to asend_task() only works on its loop.
+            asyncio.run_coroutine_threadsafe(coro, loop).result()
+        else:
+            runner.run(coro)
         published()
 
     def send_task(
