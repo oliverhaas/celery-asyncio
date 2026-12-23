@@ -351,6 +351,27 @@ class test_AsyncResult:
         assert none_res.get() is None
         assert none_res.state == states.SUCCESS
 
+    @pytest.mark.parametrize("propagate", [False, True])
+    @pytest.mark.parametrize("task", ["task1", "task3"], ids=["success", "failure"])
+    @pytest.mark.parametrize("method", ["get", "aget"])
+    async def test_a_cached_result_calls_the_callback_as_a_fetched_one_does(self, method, task, propagate):
+        async def values_given_to_the_callback(result):
+            callback = Mock()
+            try:
+                value = getattr(result, method)(callback=callback, propagate=propagate)
+                if method == "aget":
+                    await value
+            except KeyError:
+                pass
+            return callback.call_args_list
+
+        cached = self.app.AsyncResult(getattr(self, task)["id"])
+        assert cached.ready()
+
+        fetched = await values_given_to_the_callback(self.app.AsyncResult(cached.id))
+        assert len(fetched) == (task == "task1" or not propagate)
+        assert repr(await values_given_to_the_callback(cached)) == repr(fetched)
+
     def test_get_when_ignored(self):
         result = self.app.AsyncResult(uuid())
         result.ignored = True

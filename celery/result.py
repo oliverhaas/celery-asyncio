@@ -233,8 +233,7 @@ class AsyncResult(ResultBase):
             _on_interval.then(on_interval)
 
         if self._cache:
-            if propagate:
-                self.maybe_throw(callback=callback)
+            self.maybe_throw(propagate=propagate, callback=callback)
             return False, _on_interval, self.result
 
         return True, _on_interval, None
@@ -359,12 +358,11 @@ class AsyncResult(ResultBase):
 
         .. code-block:: pycon
 
-            >>> from celery.result import ResultBase
             >>> from proj.tasks import A
 
             >>> result = A.delay(10)
-            >>> [v for v in result.collect()
-            ...  if not isinstance(v, (ResultBase, tuple))]
+            >>> [value for child, value in result.collect()
+            ...  if not child.children]
             [0, 1, 4, 9, 16, 25, 36, 49, 64, 81]
 
         Note:
