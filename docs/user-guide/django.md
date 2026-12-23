@@ -63,7 +63,7 @@ loop workers x loop concurrency + sync workers
 
 That is 11 with the defaults (1 x 10 + 1). Add the numbers of all workers and web processes, and keep the sum below `max_connections` of the server, which is 100 by default in PostgreSQL. With `--loop-concurrency=1000`, a burst of async tasks that use the ORM needs 1000 connections, and the tasks above the limit of the server fail. Run tasks that need such a high concurrency in a worker of their own, with a separate queue, and keep the ORM out of them.
 
-An error callback (`link_error`) with the arguments `request, exc, traceback` runs inside the worker. For an async task it runs in another thread than the task, so a callback that uses the ORM opens a second connection, which the worker closes when the callback ends. If async tasks have such callbacks, count the loop concurrency twice, also for the `max_size` of a connection pool.
+An error callback (`link_error`) with the arguments `request, exc, traceback` runs inside the worker, like the hooks of a task (`on_success`, `on_failure`, ...) and the receivers of its signals. For an async task the plain functions among them run in another thread than the task, so one that uses the ORM opens a second connection, which the worker closes when the function ends. If async tasks have such functions, count the loop concurrency twice, also for the `max_size` of a connection pool.
 
 A task that has queried once holds its connection until it ends. Before a long wait, it can give the connection back (with `CONN_MAX_AGE = 0`, the default):
 

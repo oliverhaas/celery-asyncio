@@ -359,6 +359,8 @@ results that workers of the other version store.
   sends, unless the class overrides `asend_task()` too. It then runs in a
   thread. A `send_task` that is patched into an app or a class that exists
   counts only for the sync calls
+- Hooks, signal receivers and error callbacks can be `async def`. Celery never
+  runs the body of such a function
 - An override of `Task.apply_async()` also counts for `adelay()` and
   `aapply_async()`, unless the class overrides `aapply_async()` too. It then
   runs in a thread, or on the event loop if it is an `async def`

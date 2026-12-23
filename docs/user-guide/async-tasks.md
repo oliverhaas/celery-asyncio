@@ -82,6 +82,35 @@ async def retrying_task(self, url):
         raise self.retry(countdown=5)
 ```
 
+## Hooks and signal receivers
+
+The hooks of a task (`before_start`, `on_success`, `on_failure`, `on_retry`, `after_return`), the receivers of the signals around its body (`task_prerun`, `task_success`, `task_failure`, `task_retry`, `task_postrun`) and the error callbacks with the arguments `request, exc, traceback` can be plain functions or `async def`:
+
+```python
+from celery import Task, signals
+
+class Notifying(Task):
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        report_failure.delay(task_id)
+
+@signals.task_prerun.connect
+async def count_start(task_id, **kwargs):
+    await redis.incr("started")
+```
+
+Around an async task:
+
+- A plain hook or receiver runs in a thread, so it can block and send tasks with `delay()`. The task waits for it, and the other tasks of the loop go on.
+- An `async def` hook or receiver runs on the event loop, like the task. It needs no thread, and must not block.
+- They run in the same order as for a sync task. The task sees the context variables that a `task_prerun` receiver or `before_start` sets. It does not see a `threading.local`, because it runs in another thread. Keep such state in a `ContextVar`, or in a dict with the task id as key.
+- An error callback always runs in a thread. An `async def` one gets an event loop of its own there.
+
+Around a sync task, an `async def` hook or receiver runs to its end in the thread of the task, in an event loop of its own. It cannot use a connection that another loop opened.
+
+To open and close such a resource once per loop worker, use `async def` receivers of `worker_process_init` and `worker_process_shutdown`. Both run on the event loop that later runs the async tasks.
+
+`on_success`, `on_failure`, `on_retry` and `after_return` run after the worker has stored the outcome of the task. An error in one of them is logged and does not change the outcome.
+
 ## Many calls in one task
 
 `task.map()` and `task.starmap()` call the task several times in one message, and `task.chunks()` does so in one message for each chunk. As in Celery, the calls of a message run one after the other, also for an async task. They share an event loop in a sync worker thread, not the loop of the loop worker. For calls that run at the same time, or that use a connection of the loop worker, send a `group`.

@@ -2,19 +2,23 @@
 # https://github.com/celery/celery
 """Implementation of the Observer pattern."""
 
-import sys
+import asyncio
+import inspect
 import threading
 import warnings
 import weakref
+from functools import partial
+from itertools import groupby
 from weakref import WeakMethod
 
 from kombu.utils.functional import retry_over_time
 
 from celery.exceptions import CDeprecationWarning
 from celery.local import PromiseProxy, Proxy
-from celery.utils.eventloop import blocking_allowed
+from celery.utils.eventloop import blocking_allowed, current_loop
 from celery.utils.functional import fun_accepts_kwargs
 from celery.utils.log import get_logger
+from celery.utils.threads import call_in_thread, run_coroutine
 from celery.utils.time import humanize_seconds
 
 __all__ = ("Signal",)
@@ -33,6 +37,37 @@ def _make_id(target):  # pragma: no cover
         # has to be part of the key or the second connect() is dropped (a staticmethod has none).
         return (id(getattr(target, "__self__", None)), id(target.__func__))
     return id(target)
+
+
+def runs_on_loop(receiver):
+    """Let :meth:`Signal.asend` call a sync receiver in the thread of the event loop: it is quick, or about that thread."""
+    receiver._runs_on_loop = True
+    return receiver
+
+
+def _is_for_loop(receiver):
+    return inspect.iscoroutinefunction(receiver) or getattr(receiver, "_runs_on_loop", False)
+
+
+def _call_receiver(receiver, *args, **kwargs):
+    """Call a receiver, and run an ``async def`` one to its end: on this thread's event loop if that is idle."""
+    # Celery calls the receivers of a worker on its event loop.
+    with blocking_allowed():
+        response = receiver(*args, **kwargs)
+    if not asyncio.iscoroutine(response):
+        return response
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = None
+    if loop is None or loop.is_running() or loop.is_closed():
+        return run_coroutine(response, getattr(kwargs.get("sender"), "app", None))
+    return loop.run_until_complete(response)
+
+
+def _receiver_failed(receiver, exc):
+    logger.error("Signal handler %r raised: %r", receiver, exc, exc_info=exc)
+    return exc
 
 
 def _boundmethod_safe_weakref(obj):
@@ -192,7 +227,7 @@ class Signal:  # pragma: no cover
                             logger.error(err_msg)
                             return interval
 
-                        return retry_over_time(retry_fun, Exception, args, kwargs, on_error)
+                        return retry_over_time(partial(_call_receiver, retry_fun), Exception, args, kwargs, on_error)
 
                     return _try_receiver_over_time
 
@@ -293,7 +328,8 @@ class Signal:  # pragma: no cover
         """Send signal from sender to all connected receivers.
 
         If any receiver raises an error, the exception is returned as the
-        corresponding response instead of propagating.
+        corresponding response instead of propagating. An ``async def``
+        receiver runs to its end.
 
         Arguments:
             sender (Any): The sender of the signal.
@@ -303,22 +339,56 @@ class Signal:  # pragma: no cover
         Returns:
             List: of tuple pairs: `[(receiver, response), … ]`.
         """
+        if not self.receivers or self.sender_receivers_cache.get(sender) is NO_RECEIVERS:
+            return []
+        return self._call_receivers(self._live_receivers(sender), sender, named)
+
+    async def asend(self, sender, **named):
+        """Send the signal from a coroutine, and return the same as :meth:`send`.
+
+        Awaits the ``async def`` receivers, and runs the others in a thread, where they may block.
+        """
+        return await self._asend(sender, named)
+
+    async def _asend(self, sender, named, drop_cancel=False):
+        """Send the signal; with `drop_cancel` a cancel only ends the ``async def`` receiver it interrupts."""
         responses = []
         if not self.receivers or self.sender_receivers_cache.get(sender) is NO_RECEIVERS:
             return responses
+        receivers = self._live_receivers(sender)
+        if current_loop() is None:
+            # The coroutine outlived its loop and is being closed, so it cannot wait any more.
+            return self._call_receivers(receivers, sender, named)
 
-        for receiver in self._live_receivers(sender):
-            try:
-                # Celery calls the receivers of a worker on its event loop.
-                with blocking_allowed():
-                    response = receiver(signal=self, sender=sender, **named)
-            except Exception as exc:
-                if not hasattr(exc, "__traceback__"):
-                    exc.__traceback__ = sys.exc_info()[2]
-                logger.exception("Signal handler %r raised: %r", receiver, exc)
-                responses.append((receiver, exc))
-            else:
+        for on_loop, some in groupby(receivers, _is_for_loop):
+            if not on_loop:
+                responses += await call_in_thread(
+                    self._call_receivers, list(some), sender, named, drop_cancel=drop_cancel
+                )
+                continue
+            for receiver in some:
+                try:
+                    with blocking_allowed():
+                        response = receiver(signal=self, sender=sender, **named)
+                    if asyncio.iscoroutine(response):
+                        response = await response
+                except asyncio.CancelledError as exc:
+                    if not drop_cancel:
+                        raise
+                    response = _receiver_failed(receiver, exc)
+                except Exception as exc:
+                    response = _receiver_failed(receiver, exc)
                 responses.append((receiver, response))
+        return responses
+
+    def _call_receivers(self, receivers, sender, named):
+        responses = []
+        for receiver in receivers:
+            try:
+                response = _call_receiver(receiver, signal=self, sender=sender, **named)
+            except Exception as exc:
+                response = _receiver_failed(receiver, exc)
+            responses.append((receiver, response))
         return responses
 
     def _clear_dead_receivers(self):

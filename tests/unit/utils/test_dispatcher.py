@@ -1,9 +1,12 @@
+import asyncio
 import gc
 import weakref
 
 import pytest
 
 from celery.utils.dispatch import Signal
+from celery.utils.dispatch.signal import runs_on_loop
+from celery.utils.eventloop import current_loop
 
 
 def garbage_collect():
@@ -304,3 +307,60 @@ class test_caching_senders:
         del sender
         garbage_collect()
         assert ref() is None
+
+
+class test_async_receivers:
+    @pytest.fixture
+    def signal(self):
+        signal = Signal(name="async", providing_args=["val"])
+
+        async def areceiver(val, **kwargs):
+            await asyncio.sleep(0)
+            return f"async {val}", current_loop()
+
+        async def failing(val, **kwargs):
+            raise KeyError(val)
+
+        def receiver(val, **kwargs):
+            return f"sync {val}", current_loop()
+
+        @runs_on_loop
+        def quick(val, **kwargs):
+            return f"quick {val}", current_loop()
+
+        for some in areceiver, failing, receiver, quick:
+            signal.connect(some, weak=False)
+        return signal
+
+    @pytest.mark.parametrize("loop_is_running", [False, True])
+    def test_send_runs_them_to_their_end(self, signal, loop_is_running):
+        async def send():
+            return signal.send(sender=None, val="x")
+
+        responses = asyncio.run(send()) if loop_is_running else signal.send(sender=None, val="x")
+
+        (first, _), error, (third, _), (fourth, _) = [response for _, response in responses]
+        assert [first, repr(error), third, fourth] == ["async x", "KeyError('x')", "sync x", "quick x"]
+
+    async def test_asend_awaits_them_and_calls_the_others_in_a_thread(self, signal):
+        loop = asyncio.get_running_loop()
+
+        first, error, third, fourth = [response for _, response in await signal.asend(sender=None, val="x")]
+
+        assert first == ("async x", loop)
+        assert repr(error) == "KeyError('x')"
+        assert third == ("sync x", None)
+        assert fourth == ("quick x", loop)
+
+    async def test_a_cancel_ends_asend(self, signal):
+        async def hang(**kwargs):
+            await asyncio.sleep(60)
+
+        signal.connect(hang, weak=False)
+        sending = asyncio.ensure_future(signal.asend(sender=None, val="x"))
+        done, _ = await asyncio.wait([sending], timeout=0.1)
+        assert not done
+        sending.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await sending

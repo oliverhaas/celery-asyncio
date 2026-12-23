@@ -14,7 +14,7 @@ from celery.concurrency.aio import TaskPool
 from celery.exceptions import ImproperlyConfigured
 from celery.fixups.django import DjangoFixup, DjangoWorkerFixup, FixupWarning, fixup
 from celery.local import Proxy
-from celery.utils.threads import call_in_thread
+from celery.utils.threads import call_in_thread, run_coroutine
 from tests.unit import conftest
 
 
@@ -487,6 +487,18 @@ class test_DjangoWorkerFixup_async_tasks(FixupCase):
         await asyncio.create_task(worker_fixup.run_async_task(call_in_thread, query))
 
         query.assert_called_once_with()
+        assert db.open == []
+
+    @pytest.mark.parametrize("in_a_loop", [False, True])
+    def test_an_async_function_that_sync_code_runs_leaves_no_connection_open(self, worker_fixup, db, in_a_loop):
+        self.app._async_task_wrapper = worker_fixup.run_async_task
+
+        async def caller():
+            return run_coroutine(sync_to_async(db.query)(), self.app)
+
+        thread = asyncio.run(caller()) if in_a_loop else run_coroutine(sync_to_async(db.query)(), self.app)
+
+        assert isinstance(thread, threading.Thread)
         assert db.open == []
 
     async def test_two_tasks_use_the_database_at_once(self, worker_fixup, db):

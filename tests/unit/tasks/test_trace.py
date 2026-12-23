@@ -46,6 +46,7 @@ from celery.exceptions import (
     Retry,
 )
 from celery.states import PENDING
+from celery.utils.eventloop import current_loop
 from celery.worker.state import successful_requests
 
 
@@ -205,7 +206,7 @@ class test_trace(TraceCase):
         assert (retval, info) == (4, None)
         add.backend.mark_as_failure.assert_not_called()
         on_task_success.assert_called_once()
-        logger.exception.assert_called_once()
+        logger.error.assert_called_once()
 
     @pytest.mark.parametrize("hook", ["on_success", "after_return"])
     @pytest.mark.parametrize(("eager", "exc"), [(True, KeyError("hook")), (False, Reject("hook", requeue=True))])
@@ -1263,7 +1264,7 @@ class test_async_trace(TraceCase):
         assert (retval, info) == (4, None)
         add.backend.amark_as_failure.assert_not_called()
         on_task_success.assert_called_once()
-        logger.exception.assert_called_once()
+        logger.error.assert_called_once()
 
     @pytest.mark.parametrize("hook", ["on_success", "after_return"])
     @pytest.mark.parametrize(("eager", "exc"), [(True, KeyError("hook")), (False, Reject("hook", requeue=True))])
@@ -1611,6 +1612,137 @@ class test_async_trace(TraceCase):
 
         assert retval == 4
 
+    async def test_dedup_reads_the_stored_state_in_a_thread(self):
+        self.app.conf.worker_deduplicate_successful_tasks = True
+        self.add.acks_late = True
+        loops = []
+
+        def state():
+            loops.append(current_loop())
+            return PENDING
+
+        with patch("celery.app.trace.AsyncResult") as result:
+            type(result.return_value).state = PropertyMock(side_effect=state)
+            await self.atrace(
+                self.add, (2, 2), {}, eager=False, request={"id": "id-1", "delivery_info": {"redelivered": True}}
+            )
+
+        assert loops == [None]
+
+
+class test_hooks_and_receivers_of_an_async_task(TraceCase):
+    HOOKS = ("before_start", "on_success", "on_failure", "on_retry", "after_return")
+    SIGNALS = ("task_prerun", "task_success", "task_failure", "task_retry", "task_postrun")
+
+    @pytest.fixture
+    def make_task(self):
+        """Return a function that creates an async task with hooks and receivers, given by name."""
+        connected = []
+
+        def make_task(body, **observers):
+            hooks = {name: observers[name] for name in self.HOOKS if name in observers}
+            task = self.app.task(body, shared=False, **hooks)
+            task.backend = Mock(
+                amark_as_done=AsyncMock(), amark_as_failure=AsyncMock(), amark_as_retry=AsyncMock(), name="backend"
+            )
+            for name in self.SIGNALS:
+                if name in observers:
+                    signal = getattr(signals, name)
+                    signal.connect(observers[name], sender=task, weak=False)
+                    connected.append((signal, observers[name], task))
+            return task
+
+        yield make_task
+        for signal, receiver, task in connected:
+            signal.disconnect(receiver, sender=task)
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    @pytest.mark.parametrize(
+        "error, end",
+        [
+            (None, ["on_success", "task_success", "after_return"]),
+            (KeyError("foo"), ["on_failure", "task_failure", "after_return"]),
+            (Retry("later"), ["on_retry", "task_retry"]),
+        ],
+        ids=["success", "failure", "retry"],
+    )
+    async def test_they_run_in_order_where_they_can_send_tasks(self, make_task, variant, error, end):
+        steps = []
+
+        def observe(name):
+            def observer(*args, **kwargs):
+                self.add.delay(1, 1)
+                steps.append(name)
+
+            async def aobserver(*args, **kwargs):
+                await self.add.adelay(1, 1)
+                steps.append(name)
+
+            return observer if variant == "sync" else aobserver
+
+        async def body():
+            steps.append("body")
+            if error is not None:
+                raise error
+
+        task = make_task(body, **{name: observe(name) for name in self.HOOKS + self.SIGNALS})
+
+        await atrace(self.app, task, eager=False)
+
+        assert steps == ["task_prerun", "before_start", "body", *end, "task_postrun"]
+
+    @pytest.mark.parametrize(("variant", "name"), [("sync", "on_success"), ("async", "task_postrun")])
+    async def test_a_cancel_after_the_body_keeps_the_outcome(self, make_task, variant, name):
+        loop = asyncio.get_running_loop()
+
+        async def cancel():
+            tracing.cancel()
+
+        def observer(*args, **kwargs):
+            asyncio.run_coroutine_threadsafe(cancel(), loop).result(5)
+
+        async def aobserver(*args, **kwargs):
+            tracing.cancel()
+            await asyncio.sleep(60)
+
+        async def body():
+            return "result"
+
+        task = make_task(body, **{name: observer if variant == "sync" else aobserver})
+        tracing = asyncio.ensure_future(atrace(self.app, task, eager=False))
+
+        assert await tracing == ("result", None)
+        task.backend.amark_as_done.assert_awaited_once()
+        task.backend.amark_as_failure.assert_not_called()
+
+    async def test_a_cancel_before_the_body_ends_the_task(self, make_task):
+        body = Mock()
+
+        async def before_start(*args):
+            tracing.cancel()
+            await asyncio.sleep(60)
+
+        async def run():
+            body()
+
+        tracing = asyncio.ensure_future(atrace(self.app, make_task(run, before_start=before_start), eager=False))
+        await asyncio.wait([tracing], timeout=5)
+
+        assert tracing.done()
+        body.assert_not_called()
+
+    @pytest.mark.parametrize("error", [None, KeyError("foo"), Retry("later")], ids=["success", "failure", "retry"])
+    async def test_a_task_without_them_starts_no_thread(self, make_task, error):
+        async def body():
+            if error is not None:
+                raise error
+
+        with patch.object(asyncio.get_running_loop(), "run_in_executor") as run_in_executor:
+            _, info = await atrace(self.app, make_task(body), eager=False)
+
+        assert (info and info.retval) is error
+        run_in_executor.assert_not_called()
+
 
 @pytest.mark.parametrize("build", [build_tracer, build_async_tracer], ids=["sync", "async"])
 class test_both_tracers(TraceCase):
@@ -1670,6 +1802,56 @@ class test_both_tracers(TraceCase):
         assert info.state == states.FAILURE
         assert isinstance(info.retval, expected)
         body.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "hook, error, state",
+        [("on_failure", KeyError("foo"), states.FAILURE), ("on_retry", Retry("later"), states.RETRY)],
+    )
+    def test_a_raising_hook_keeps_the_failure_or_retry(self, build, guarded, body, hook, error, state):
+        body.side_effect = error
+        setattr(guarded, hook, Mock(side_effect=RuntimeError("hook")))
+        postrun = Mock()
+        signals.task_postrun.connect(postrun, sender=guarded)
+        try:
+            info = self.trace(build, guarded).info
+        finally:
+            signals.task_postrun.disconnect(postrun, sender=guarded)
+
+        backend = guarded.backend
+        assert (info.state, info.retval) == (state, error)
+        assert backend.mark_as_failure.call_count + backend.amark_as_failure.call_count == (state == states.FAILURE)
+        assert backend.mark_as_retry.call_count + backend.amark_as_retry.call_count == (state == states.RETRY)
+        assert postrun.call_args.kwargs["state"] == state
+
+    def test_postrun_of_an_async_body_that_exits_gets_no_return_value(self, build):
+        @self.app.task(shared=False)
+        async def exiting():
+            raise SystemExit(3)
+
+        postrun = Mock()
+        signals.task_postrun.connect(postrun, sender=exiting)
+        try:
+            with pytest.raises(SystemExit):
+                self.trace(build, exiting)
+        finally:
+            signals.task_postrun.disconnect(postrun, sender=exiting)
+
+        assert postrun.call_args.kwargs["retval"] is None
+
+    def test_an_async_hook_of_a_sync_task_runs_to_its_end(self, build):
+        ended = []
+
+        async def on_success(self_, retval, task_id, args, kwargs):
+            await asyncio.sleep(0)
+            ended.append(retval)
+
+        @self.app.task(shared=False, on_success=on_success)
+        def add(x, y):
+            return x + y
+
+        self.trace(build, add, (1, 2))
+
+        assert ended == [3]
 
     def test_propagate_runs_the_failure_hooks(self, build):
         exc = KeyError("foo")
@@ -1790,6 +1972,7 @@ class test_TraceInfo(TraceCase):
             store_errors=self.add_cast.store_errors_even_if_ignored,
             call_errbacks=True,
             report_outcome=None,
+            eager=False,
         )
 
     def test_handle_error_state_for_eager_task(self):
@@ -1803,6 +1986,7 @@ class test_TraceInfo(TraceCase):
             store_errors=False,
             call_errbacks=True,
             report_outcome=None,
+            eager=True,
         )
 
     def test_handle_error_for_eager_saved_to_backend(self):
@@ -1818,6 +2002,7 @@ class test_TraceInfo(TraceCase):
             store_errors=True,
             call_errbacks=True,
             report_outcome=None,
+            eager=True,
         )
 
     @patch("celery.app.trace.ExceptionInfo")
@@ -1850,6 +2035,7 @@ class test_TraceInfo_async(TraceCase):
             store_errors=self.add_cast.store_errors_even_if_ignored,
             call_errbacks=True,
             report_outcome=None,
+            eager=False,
         )
 
     async def test_ahandle_error_state_for_eager_task(self):
@@ -1863,6 +2049,7 @@ class test_TraceInfo_async(TraceCase):
             store_errors=False,
             call_errbacks=True,
             report_outcome=None,
+            eager=True,
         )
 
     async def test_ahandle_error_for_eager_saved_to_backend(self):
@@ -1877,6 +2064,7 @@ class test_TraceInfo_async(TraceCase):
             store_errors=True,
             call_errbacks=True,
             report_outcome=None,
+            eager=True,
         )
 
     async def test_ahandle_error_state_dispatches_a_retry(self):

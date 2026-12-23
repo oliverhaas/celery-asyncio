@@ -57,7 +57,7 @@ from celery.utils.serialization import (
     get_pickled_exception,
     raise_with_context,
 )
-from celery.utils.threads import call_in_thread
+from celery.utils.threads import call_in_thread, run_coroutine
 from celery.utils.time import get_exponential_backoff_interval
 
 __all__ = ("BaseBackend", "KeyValueStoreBackend", "DisabledBackend")
@@ -385,7 +385,9 @@ class Backend:
                     and self._errback_arity_greater(errback, 1)
                 ):
                     try:
-                        errback(request, exc, traceback)
+                        result = errback(request, exc, traceback)
+                        if asyncio.iscoroutine(result):
+                            run_coroutine(result, self.app)
                     except Exception:
                         # One errback blowing up must not cost the remaining
                         # ones their turn. The old-style path below already

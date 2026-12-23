@@ -1312,6 +1312,24 @@ class test_Request(RequestCase):
         job.on_timeout(soft=False, timeout=1335)
         job.acknowledge.assert_not_called()
 
+    def test_on_hard_timeout_runs_async_hooks(self, patching):
+        patching("celery.worker.request.error")
+        ran = []
+
+        async def on_failure(exc, *args):
+            await asyncio.sleep(0)
+            ran.append(("on_failure", type(exc)))
+
+        async def after_return(state, *args):
+            await asyncio.sleep(0)
+            ran.append(("after_return", state))
+
+        job = self.xRequest()
+        with patch.multiple(job.task, on_failure=on_failure, after_return=after_return):
+            job.on_timeout(soft=False, timeout=1337)
+
+        assert ran == [("on_failure", TimeLimitExceeded), ("after_return", states.FAILURE)]
+
     def test_on_hard_timeout_acks_on_failure_or_timeout(self, patching):
         error = patching("celery.worker.request.error")
 

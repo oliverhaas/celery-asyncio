@@ -15,6 +15,7 @@ from threading import TIMEOUT_MAX as THREAD_TIMEOUT_MAX
 from threading import get_ident
 
 from celery.local import Proxy
+from celery.utils.eventloop import current_loop
 
 __all__ = (
     "bgThread",
@@ -24,6 +25,7 @@ __all__ = (
     "call_in_own_thread",
     "call_in_thread",
     "get_ident",
+    "run_coroutine",
 )
 
 
@@ -31,8 +33,15 @@ __all__ = (
 thread_cleanup: ContextVar[Callable[[], None] | None] = ContextVar("thread_cleanup", default=None)
 
 
+class _ThreadCall(asyncio.Future):
+    """What the caller of :func:`call_in_thread` waits for: a cancel must not resume it before the call is done."""
+
+    def cancel(self, msg=None):
+        return False
+
+
 async def call_in_thread(fn, /, *args, drop_cancel=False, executor=None):
-    """Run blocking `fn` in a thread, with the caller's context, current app and active exception.
+    """Run blocking `fn` in a thread, in the caller's context and with its current app and active exception.
 
     A cancelled caller still waits for the call; with `drop_cancel` it then gets the result all the same.
     The thread is one of `executor`, or else of the event loop.
@@ -65,18 +74,27 @@ async def call_in_thread(fn, /, *args, drop_cancel=False, executor=None):
             if (clean_up := thread_cleanup.get()) is not None:
                 clean_up()
 
-    # Not wrapped in a task: that would pass a SystemExit on to the loop, and the loop cancels
-    # its tasks when it closes.
-    future = loop.run_in_executor(executor, copy_context().run, call)
-    cancelled = None
-    while not future.done():
+    # Not a copy, so that the caller sees the context variables that `fn` sets.
+    task = asyncio.current_task()
+    context = copy_context() if task is None else task.get_context()
+    done = _ThreadCall(loop=loop)
+
+    def start():
+        # Not wrapped in a task: that would pass a SystemExit on to the loop, and the loop cancels
+        # its tasks when it closes.
         try:
-            await asyncio.wait([future])
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-    if cancelled is not None and not drop_cancel:
-        raise cancelled
-    return future.result()
+            loop.run_in_executor(executor, context.run, call).add_done_callback(done.set_result)
+        except Exception as exc:
+            done.set_exception(exc)
+
+    # One thread at a time can be in a context, and the caller leaves it when it waits.
+    loop.call_soon(start, context=copy_context())
+    try:
+        await done
+    except asyncio.CancelledError:
+        if not drop_cancel:
+            raise
+    return done.result().result()
 
 
 async def call_in_own_thread(fn, /, *args):
@@ -89,6 +107,18 @@ async def call_in_own_thread(fn, /, *args):
         return await call_in_thread(fn, *args, executor=executor)
     finally:
         executor.shutdown(wait=False)
+
+
+def run_coroutine(coroutine, app=None):
+    """Run `coroutine` from sync code in an event loop of its own, and return its result."""
+    wrapper = getattr(app, "_async_task_wrapper", None)
+    # The one of the Django fixup closes the database connections that the coroutine opens.
+    coro = coroutine if wrapper is None else wrapper(lambda: coroutine)
+    if current_loop() is None:
+        return asyncio.run(coro)
+    # A running loop leaves nowhere to run it in this thread.
+    with ThreadPoolExecutor(1) as executor:
+        return executor.submit(copy_context().run, asyncio.run, coro).result()
 
 
 class bgThread(threading.Thread):

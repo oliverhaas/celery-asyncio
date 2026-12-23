@@ -7,8 +7,6 @@ errors are recorded, handlers are applied and so on.
 """
 
 import asyncio
-import concurrent.futures
-import contextvars
 import inspect
 import logging
 import os
@@ -43,12 +41,12 @@ from celery.exceptions import (
     TaskPredicate,
 )
 from celery.result import AsyncResult
-from celery.utils.eventloop import current_loop
 from celery.utils.log import get_logger
 from celery.utils.nodenames import gethostname
 from celery.utils.objects import mro_lookup
 from celery.utils.saferepr import saferepr
 from celery.utils.serialization import get_pickleable_etype, get_pickleable_exception, get_pickled_exception
+from celery.utils.threads import call_in_thread, run_coroutine
 
 # ## ---
 # This is the heart of the worker, the inner loop so to speak.
@@ -238,17 +236,82 @@ def prerun_refusal(responses, req):
     return None
 
 
-def run_failure_hooks(task, req, exc):
-    """Run the hooks of a failed eager task whose exception goes to the caller."""
-    for name, args in (
+def _call_hook(task, hook, *args):
+    """Call a hook of a sync task; an ``async def`` one runs to its end in an event loop of its own."""
+    result = hook(*args)
+    if asyncio.iscoroutine(result):
+        run_coroutine(result, task.app)
+
+
+async def _acall_hook(hook, *args, drop_cancel=False):
+    """Call a hook of an async task: an ``async def`` one on the event loop, another one in a thread as it may block."""
+    if getattr(hook, "__module__", None) == BaseTask.__module__:
+        # Not overridden, so it does nothing.
+        return
+    if inspect.iscoroutinefunction(hook):
+        await hook(*args)
+        return
+    result = await call_in_thread(hook, *args, drop_cancel=drop_cancel)
+    if asyncio.iscoroutine(result):
+        await result
+
+
+def _call_end_hook(task, req, name, *args, eager=False):
+    """Call a hook of a task whose outcome is stored: its error must not record another one."""
+    try:
+        _call_hook(task, getattr(task, name), *args)
+    except Reject, MemoryError:
+        raise
+    except Exception as exc:
+        # Eager callers still see the error.
+        if eager:
+            raise
+        _log_hook_error(task, req, name, exc)
+        traceback_clear(exc)
+
+
+async def _acall_end_hook(task, req, name, *args, eager=False):
+    """Async version of :func:`_call_end_hook`."""
+    try:
+        await _acall_hook(getattr(task, name), *args, drop_cancel=not eager)
+    except Reject, MemoryError:
+        raise
+    except (Exception, asyncio.CancelledError) as exc:
+        if eager:
+            raise
+        _log_hook_error(task, req, name, exc)
+        traceback_clear(exc)
+
+
+def _log_hook_error(task, req, name, exc):
+    logger.error("Task %s[%s] %s handler raised: %r", get_task_name(req, task.name), req.id, name, exc, exc_info=exc)
+
+
+def _failure_hooks(req, exc):
+    """Return the hooks of a failed eager task whose exception goes to the caller, with their arguments."""
+    return (
         ("on_failure", (exc, req.id, req.args, req.kwargs, ExceptionInfo())),
         ("after_return", (FAILURE, exc, req.id, req.args, req.kwargs, None)),
-    ):
+    )
+
+
+def run_failure_hooks(task, req, exc):
+    """Run the hooks of a failed eager task whose exception goes to the caller."""
+    for name, args in _failure_hooks(req, exc):
         try:
-            getattr(task, name)(*args)
+            _call_hook(task, getattr(task, name), *args)
         except Exception as hook_exc:
             # The caller has to get the error of the task, not this one.
-            logger.exception("Task %s[%s] %s handler raised: %r", get_task_name(req, task.name), req.id, name, hook_exc)
+            _log_hook_error(task, req, name, hook_exc)
+
+
+async def arun_failure_hooks(task, req, exc):
+    """Async version of :func:`run_failure_hooks`."""
+    for name, args in _failure_hooks(req, exc):
+        try:
+            await _acall_hook(getattr(task, name), *args)
+        except Exception as hook_exc:
+            _log_hook_error(task, req, name, hook_exc)
 
 
 class TraceInfo:
@@ -277,6 +340,7 @@ class TraceInfo:
             store_errors=store_errors,
             call_errbacks=call_errbacks,
             report_outcome=None if eager else task_outcome.get(),
+            eager=eager,
         )
 
     def handle_reject(self, task, req, **kwargs):
@@ -285,7 +349,7 @@ class TraceInfo:
     def handle_ignore(self, task, req, **kwargs):
         self._log_error(task, req, ExceptionInfo())
 
-    def handle_retry(self, task, req, store_errors=True, report_outcome=None, **kwargs):
+    def handle_retry(self, task, req, store_errors=True, report_outcome=None, eager=False, **kwargs):
         """Handle retry exception."""
         # the exception raised is the Retry semi-predicate,
         # and it's exc' attribute is the original exception raised (if any).
@@ -303,7 +367,7 @@ class TraceInfo:
                 )
             if report_outcome is not None:
                 report_outcome((1, einfo, None))
-            task.on_retry(reason.exc, req.id, req.args, req.kwargs, einfo)
+            _call_end_hook(task, req, "on_retry", reason.exc, req.id, req.args, req.kwargs, einfo, eager=eager)
             signals.task_retry.send(sender=task, request=req, reason=reason, einfo=einfo)
             info(
                 LOG_RETRY,
@@ -322,7 +386,7 @@ class TraceInfo:
             if tb is not None:
                 del tb
 
-    def handle_failure(self, task, req, store_errors=True, call_errbacks=True, report_outcome=None):
+    def handle_failure(self, task, req, store_errors=True, call_errbacks=True, report_outcome=None, eager=False):
         """Handle exception."""
         orig_exc = self.retval
         tb_ref = None
@@ -352,7 +416,7 @@ class TraceInfo:
             if report_outcome is not None:
                 report_outcome((1, einfo, None))
 
-            task.on_failure(exc, req.id, req.args, req.kwargs, einfo)
+            _call_end_hook(task, req, "on_failure", exc, req.id, req.args, req.kwargs, einfo, eager=eager)
             signals.task_failure.send(
                 sender=task,
                 task_id=req.id,
@@ -392,9 +456,10 @@ class TraceInfo:
             store_errors=store_errors,
             call_errbacks=call_errbacks,
             report_outcome=None if eager else task_outcome.get(),
+            eager=eager,
         )
 
-    async def ahandle_retry(self, task, req, store_errors=True, report_outcome=None, **kwargs):
+    async def ahandle_retry(self, task, req, store_errors=True, report_outcome=None, eager=False, **kwargs):
         """Async version of handle_retry."""
         type_, _, tb = sys.exc_info()
         einfo = None
@@ -410,8 +475,10 @@ class TraceInfo:
                 )
             if report_outcome is not None:
                 report_outcome((1, einfo, None))
-            task.on_retry(reason.exc, req.id, req.args, req.kwargs, einfo)
-            signals.task_retry.send(sender=task, request=req, reason=reason, einfo=einfo)
+            await _acall_end_hook(task, req, "on_retry", reason.exc, req.id, req.args, req.kwargs, einfo, eager=eager)
+            await signals.task_retry._asend(
+                task, {"request": req, "reason": reason, "einfo": einfo}, drop_cancel=not eager
+            )
             info(
                 LOG_RETRY,
                 {
@@ -426,7 +493,7 @@ class TraceInfo:
             if tb is not None:
                 del tb
 
-    async def ahandle_failure(self, task, req, store_errors=True, call_errbacks=True, report_outcome=None):
+    async def ahandle_failure(self, task, req, store_errors=True, call_errbacks=True, report_outcome=None, eager=False):
         """Async version of handle_failure."""
         orig_exc = self.retval
         tb_ref = None
@@ -450,15 +517,18 @@ class TraceInfo:
             if report_outcome is not None:
                 report_outcome((1, einfo, None))
 
-            task.on_failure(exc, req.id, req.args, req.kwargs, einfo)
-            signals.task_failure.send(
-                sender=task,
-                task_id=req.id,
-                exception=exc,
-                args=req.args,
-                kwargs=req.kwargs,
-                traceback=exc.__traceback__,
-                einfo=einfo,
+            await _acall_end_hook(task, req, "on_failure", exc, req.id, req.args, req.kwargs, einfo, eager=eager)
+            await signals.task_failure._asend(
+                task,
+                {
+                    "task_id": req.id,
+                    "exception": exc,
+                    "args": req.args,
+                    "kwargs": req.kwargs,
+                    "traceback": exc.__traceback__,
+                    "einfo": einfo,
+                },
+                drop_cancel=not eager,
             )
             self._log_error(task, req, einfo)
             traceback_clear(exc)
@@ -835,18 +905,12 @@ def build_tracer(
                         if refusal is not None:
                             raise refusal
                         if task_before_start:
-                            task_before_start(uuid, args, kwargs)
+                            _call_hook(task, task_before_start, uuid, args, kwargs)
 
-                        R = retval = fun(*args, **kwargs)
-                        if asyncio.iscoroutine(retval):
-                            # A running loop leaves nowhere to run the body, so
-                            # it goes to a thread that carries this context.
-                            if current_loop() is None:
-                                R = retval = asyncio.run(retval)
-                            else:
-                                context = contextvars.copy_context()
-                                with concurrent.futures.ThreadPoolExecutor(1) as pool:
-                                    R = retval = pool.submit(context.run, asyncio.run, retval).result()
+                        result = fun(*args, **kwargs)
+                        if asyncio.iscoroutine(result):
+                            result = run_coroutine(result, app)
+                        R = retval = result
                     except EagerReplaced as exc:
                         R = retval = exc.result
                     finally:
@@ -919,22 +983,8 @@ def build_tracer(
                         if outcome is not None:
                             outcome((0, Rstr, T))
                         if task_on_success:
-                            try:
-                                task_on_success(retval, uuid, args, kwargs)
-                            except Reject, MemoryError:
-                                raise
-                            except Exception as exc:
-                                # SUCCESS is stored: a FAILURE now would run the errbacks of a
-                                # task that succeeded. Eager callers still see the error.
-                                if eager:
-                                    raise
-                                logger.exception(
-                                    "Task %s[%s] on_success handler raised: %r",
-                                    get_task_name(task_request, name),
-                                    uuid,
-                                    exc,
-                                )
-                                traceback_clear(exc)
+                            # SUCCESS is stored: a FAILURE now would run the errbacks of a task that succeeded.
+                            _call_end_hook(task, task_request, "on_success", retval, uuid, args, kwargs, eager=eager)
                         if success_receivers:
                             send_success(sender=task, result=retval, runtime=T)
                         if _does_info:
@@ -953,28 +1003,9 @@ def build_tracer(
                 # -* POST *-
                 if state not in IGNORE_STATES:
                     if task_after_return:
-                        try:
-                            task_after_return(
-                                state,
-                                retval,
-                                uuid,
-                                args,
-                                kwargs,
-                                None,
-                            )
-                        except Reject, MemoryError:
-                            raise
-                        except Exception as exc:
-                            # The outcome is stored already, so this must not record a second one.
-                            if eager:
-                                raise
-                            logger.exception(
-                                "Task %s[%s] after_return handler raised: %r",
-                                get_task_name(task_request, name),
-                                uuid,
-                                exc,
-                            )
-                            traceback_clear(exc)
+                        _call_end_hook(
+                            task, task_request, "after_return", state, retval, uuid, args, kwargs, None, eager=eager
+                        )
             finally:
                 try:
                     if postrun_receivers:
@@ -1042,15 +1073,13 @@ def build_async_tracer(
     """Return an async function that traces task execution.
 
     This is the async version of build_tracer for use with aapply().
-    It always uses task.arun() which either:
-    - Runs the user's async implementation if they override arun()
-    - Wraps run() with sync_to_async if arun() is not overridden
-
     See build_tracer for full documentation.
     """
-    # A custom __call__ is what the sync tracer calls, so running arun() past it
-    # here left the same task behaving differently under the two tracers.
-    fun = task if task_has_custom(task, "__call__") else None
+    if task_has_custom(task, "__call__"):
+        fun = task
+    else:
+        # arun() takes a sync body to a thread.
+        fun = task.run if inspect.iscoroutinefunction(task.run) else task.arun
 
     loader = loader or app.loader
     deduplicate_successful_tasks = (
@@ -1099,7 +1128,7 @@ def build_async_tracer(
     async def on_error(request, exc, state=FAILURE, call_errbacks=True):
         if propagate:
             if state == FAILURE:
-                run_failure_hooks(task, request, exc)
+                await arun_failure_hooks(task, request, exc)
             raise
         I = Info(state, exc)
         R = await I.ahandle_error_state(
@@ -1177,7 +1206,7 @@ def build_async_tracer(
                 r = AsyncResult(task_request.id, app=app)
 
                 try:
-                    state = r.state
+                    state = await call_in_thread(getattr, r, "state")
                 except BackendGetMetaError:
                     pass
                 else:
@@ -1258,7 +1287,8 @@ def build_async_tracer(
                 refusal = None
                 if prerun_receivers:
                     refusal = prerun_refusal(
-                        send_prerun(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs), task_request
+                        await signals.task_prerun.asend(sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs),
+                        task_request,
                     )
                 loader_task_init(uuid, task)
                 if track_started and refusal is None:
@@ -1298,16 +1328,12 @@ def build_async_tracer(
                         if refusal is not None:
                             raise refusal
                         if task_before_start:
-                            task_before_start(uuid, args, kwargs)
+                            await _acall_hook(task_before_start, uuid, args, kwargs)
 
-                        if fun is None:
-                            # arun() runs the user's async body, or wraps a sync
-                            # one with sync_to_async.
-                            R = retval = await task.arun(*args, **kwargs)
-                        else:
-                            R = retval = fun(*args, **kwargs)
-                            if inspect.isawaitable(retval):
-                                R = retval = await retval
+                        result = fun(*args, **kwargs)
+                        if inspect.isawaitable(result):
+                            result = await result
+                        R = retval = result
                     except EagerReplaced as exc:
                         R = retval = exc.result
                     finally:
@@ -1376,24 +1402,14 @@ def build_async_tracer(
                         if outcome is not None:
                             outcome((0, Rstr, T))
                         if task_on_success:
-                            try:
-                                task_on_success(retval, uuid, args, kwargs)
-                            except Reject, MemoryError:
-                                raise
-                            except Exception as exc:
-                                # SUCCESS is stored: a FAILURE now would run the errbacks of a
-                                # task that succeeded. Eager callers still see the error.
-                                if eager:
-                                    raise
-                                logger.exception(
-                                    "Task %s[%s] on_success handler raised: %r",
-                                    get_task_name(task_request, name),
-                                    uuid,
-                                    exc,
-                                )
-                                traceback_clear(exc)
+                            # SUCCESS is stored: a FAILURE now would run the errbacks of a task that succeeded.
+                            await _acall_end_hook(
+                                task, task_request, "on_success", retval, uuid, args, kwargs, eager=eager
+                            )
                         if success_receivers:
-                            send_success(sender=task, result=retval, runtime=T)
+                            await signals.task_success._asend(
+                                task, {"result": retval, "runtime": T}, drop_cancel=not eager
+                            )
                         if _does_info:
                             info(
                                 LOG_SUCCESS,
@@ -1410,33 +1426,23 @@ def build_async_tracer(
                 # -* POST *-
                 if state not in IGNORE_STATES:
                     if task_after_return:
-                        try:
-                            task_after_return(
-                                state,
-                                retval,
-                                uuid,
-                                args,
-                                kwargs,
-                                None,
-                            )
-                        except Reject, MemoryError:
-                            raise
-                        except Exception as exc:
-                            # The outcome is stored already, so this must not record a second one.
-                            if eager:
-                                raise
-                            logger.exception(
-                                "Task %s[%s] after_return handler raised: %r",
-                                get_task_name(task_request, name),
-                                uuid,
-                                exc,
-                            )
-                            traceback_clear(exc)
+                        await _acall_end_hook(
+                            task, task_request, "after_return", state, retval, uuid, args, kwargs, None, eager=eager
+                        )
             finally:
                 try:
                     if postrun_receivers:
-                        send_postrun(
-                            sender=task, task_id=uuid, task=task, args=args, kwargs=kwargs, retval=retval, state=state
+                        await signals.task_postrun._asend(
+                            task,
+                            {
+                                "task_id": uuid,
+                                "task": task,
+                                "args": args,
+                                "kwargs": kwargs,
+                                "retval": retval,
+                                "state": state,
+                            },
+                            drop_cancel=not eager,
                         )
                 finally:
                     pop_task()
@@ -1458,7 +1464,7 @@ def build_async_tracer(
             # here (upstream 865922abd).
             raise
         except Exception as exc:
-            _signal_internal_error(task, uuid, args, kwargs, request, exc)
+            await call_in_thread(_signal_internal_error, task, uuid, args, kwargs, request, exc, drop_cancel=not eager)
             if eager:
                 raise
             R = report_internal_error(task, exc)

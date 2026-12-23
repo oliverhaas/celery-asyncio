@@ -17,7 +17,7 @@ from kombu.utils.objects import cached_property
 
 from celery import current_app, signals, states
 from celery.app.task import Context, _publish_from_any_context
-from celery.app.trace import fast_trace_task, task_has_custom, trace_task, trace_task_ret
+from celery.app.trace import _call_end_hook, fast_trace_task, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
 from celery.exceptions import (
     ExceptionInfo,
@@ -557,7 +557,7 @@ class Request:
             exc = Retry(message=reason)
             call_blocking(self.task.backend.mark_as_retry, self.id, exc, request=self._context)
 
-            self.task.on_retry(exc, self.id, self.args, self.kwargs, None)
+            _call_end_hook(self.task, self._context, "on_retry", exc, self.id, self.args, self.kwargs, None)
             send_retry(self.task, request=self._context, einfo=None)
             return
 
@@ -710,10 +710,9 @@ class Request:
                     except TimeLimitExceeded:
                         einfo = ExceptionInfo()
 
-                    self.task.on_failure(exc, self.id, self.args, self.kwargs, einfo)
-
-                    if task_has_custom(self.task, "after_return"):
-                        self.task.after_return(states.FAILURE, exc, self.id, self.args, self.kwargs, None)
+                    hook_args = exc, self.id, self.args, self.kwargs
+                    _call_end_hook(self.task, self._context, "on_failure", *hook_args, einfo)
+                    _call_end_hook(self.task, self._context, "after_return", states.FAILURE, *hook_args, None)
 
                     self._send_task_failure(exc, exc.__traceback__, einfo)
 

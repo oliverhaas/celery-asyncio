@@ -1,5 +1,7 @@
+import asyncio
 import contextvars
 import threading
+import time
 import traceback
 from unittest.mock import patch
 
@@ -7,7 +9,8 @@ import pytest
 from asgiref.sync import sync_to_async
 
 from celery import _state
-from celery.utils.threads import Local, LocalManager, LocalStack, bgThread, call_in_thread
+from celery.utils.eventloop import current_loop
+from celery.utils.threads import Local, LocalManager, LocalStack, bgThread, call_in_thread, run_coroutine
 from tests.unit import conftest
 
 
@@ -52,6 +55,59 @@ class test_call_in_thread:
         assert app is self.app
         assert "fail_in_caller" in report
         assert after is before
+
+    async def test_the_caller_sees_the_context_variables_that_the_call_sets(self):
+        var = contextvars.ContextVar("var", default="default")
+
+        token = await call_in_thread(var.set, "set")
+        seen = var.get()
+        await call_in_thread(var.reset, token)
+
+        assert (seen, var.get()) == ("set", "default")
+
+    @pytest.mark.parametrize("drop_cancel", [False, True])
+    async def test_a_cancelled_caller_waits_for_the_call(self, drop_cancel):
+        started, ended = threading.Event(), []
+
+        def work():
+            started.set()
+            time.sleep(0.1)
+            ended.append(True)
+            return "result"
+
+        caller = asyncio.ensure_future(call_in_thread(work, drop_cancel=drop_cancel))
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        caller.cancel()
+        [outcome] = await asyncio.gather(caller, return_exceptions=True)
+
+        assert ended == [True]
+        if drop_cancel:
+            assert outcome == "result"
+        else:
+            assert isinstance(outcome, asyncio.CancelledError)
+
+
+class test_run_coroutine:
+    @pytest.mark.parametrize("in_a_loop", [False, True])
+    def test_it_runs_to_its_end_with_or_without_a_running_loop(self, in_a_loop):
+        var = contextvars.ContextVar("var")
+        var.set("caller")
+        loops = []
+
+        async def coroutine():
+            await asyncio.sleep(0)
+            loops.append(current_loop())
+            return var.get()
+
+        async def caller():
+            loops.append(current_loop())
+            return run_coroutine(coroutine())
+
+        result = asyncio.run(caller()) if in_a_loop else run_coroutine(coroutine())
+
+        assert result == "caller"
+        assert len(set(loops)) == 1 + in_a_loop
 
 
 class test_Local:

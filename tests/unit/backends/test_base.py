@@ -729,6 +729,33 @@ class test_BaseBackend_dict:
 
         assert called == ["failing", "ok"]
 
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    async def test_an_async_new_style_errback_runs_to_its_end(self, variant):
+        b = BaseBackend(app=self.app)
+        b._store_result = Mock()
+        called = []
+
+        @self.app.task(shared=False)
+        async def failing_errback(request, exc, traceback):
+            await asyncio.sleep(0)
+            called.append("failing")
+            raise RuntimeError("errback failed")
+
+        @self.app.task(shared=False)
+        async def ok_errback(request, exc, traceback):
+            await asyncio.sleep(0)
+            called.append(exc)
+
+        exc = KeyError()
+        request = Context(id="id", errbacks=[failing_errback.signature(), ok_errback.signature()])
+
+        if variant == "sync":
+            b.mark_as_failure("id", exc, request=request)
+        else:
+            await b.amark_as_failure("id", exc, request=request)
+
+        assert called == ["failing", exc]
+
     @patch("celery.backends.base.group")
     def test_old_style_errback_with_a_stored_arg_is_called_with_the_task_id(self, mock_group):
         b = BaseBackend(app=self.app)

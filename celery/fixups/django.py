@@ -20,6 +20,7 @@ from kombu.utils.objects import cached_property
 from celery import _state, signals
 from celery.exceptions import FixupWarning, ImproperlyConfigured
 from celery.local import Proxy
+from celery.utils.dispatch.signal import runs_on_loop
 from celery.utils.log import get_logger
 from celery.utils.threads import thread_cleanup
 
@@ -192,18 +193,21 @@ class DjangoWorkerFixup:
         self.close_cache()
         return self
 
+    # Both for the connections of the thread that the task's body runs in.
+    @runs_on_loop
     def on_task_prerun(self, sender: Task, **kwargs: Any) -> None:
         """Called before every task."""
         if not getattr(sender.request, "is_eager", False):
             self.close_database()
 
+    @runs_on_loop
     def on_task_postrun(self, sender: Task, **kwargs: Any) -> None:
         # See https://groups.google.com/group/django-users/browse_thread/thread/78200863d0c07c6d/
         if not getattr(sender.request, "is_eager", False):
             self.close_database()
             self.close_cache()
 
-    async def run_async_task(self, run: Callable[..., Coroutine[Any, Any, None]], *args: Any) -> None:
+    async def run_async_task(self, run: Callable[..., Coroutine[Any, Any, Any]], *args: Any) -> Any:
         """Run an async task with its own thread for the ORM, as Django runs an ASGI request.
 
         Only that thread can close the connections that the async ORM opens in it.
@@ -216,7 +220,7 @@ class DjangoWorkerFixup:
         # Its errbacks run in a thread of the event loop, where no task ends to close their connections.
         thread_cleanup.set(self._close_task_database)
         try:
-            await run(*args)
+            return await run(*args)
         finally:
             # An asyncio task that outlives this one must not use a thread that has ended.
             executors[context] = SyncToAsync.single_thread_executor

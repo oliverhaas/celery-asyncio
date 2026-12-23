@@ -2281,6 +2281,28 @@ class test_process_signals:
         assert stopped[0]["pid"] == os.getpid()
         assert stopped[0]["exitcode"] == 0
 
+    def test_an_async_receiver_runs_on_the_loop_of_the_loop_worker(self):
+        loops = []
+
+        async def receiver(**kwargs):
+            await asyncio.sleep(0)
+            loops.append(asyncio.get_running_loop())
+
+        async def job_loop():
+            return asyncio.get_running_loop()
+
+        for signal in signals.worker_process_init, signals.worker_process_shutdown:
+            signal.connect(receiver)
+        worker = LoopWorker(concurrency=1, app=Mock(), index=0)
+        worker.start()
+        try:
+            loops.append(asyncio.run_coroutine_threadsafe(job_loop(), worker._loop).result(5))
+        finally:
+            worker.stop()
+
+        assert len(loops) == 3
+        assert len(set(loops)) == 1
+
     def test_every_loop_worker_of_a_pool_is_signalled_with_the_worker_hostname(self):
         app = Mock()
         pool = TaskPool(10, app=app, loop_workers=2, initargs=(app, "worker@example.com"))

@@ -202,12 +202,14 @@ class LoopWorker:
         self._loop.set_default_executor(self.executor)
         asyncio.set_event_loop(self._loop)
         self._app.set_current()
-        # Signalled from inside the loop so that start() returns once
-        # run_forever() is spinning, not merely once the loop object exists.
-        self._loop.call_soon(self._ready.set)
         exitcode = 1
         try:
-            signals.worker_process_init.send(sender=self._hostname)
+            try:
+                signals.worker_process_init.send(sender=self._hostname)
+            finally:
+                # Signalled from inside the loop so that start() returns once
+                # run_forever() is spinning, not while an async def receiver runs on the loop.
+                self._loop.call_soon(self._ready.set)
             self._run_until(self._loop, lambda: self._stopped)
             self._complete(self._loop, self._finish_reports())
             exitcode = 0
@@ -215,12 +217,15 @@ class LoopWorker:
             # Only the owning thread can close the loop, and an unclosed one
             # leaks its self-pipe until __del__ raises from the GC.
             try:
-                self._complete(self._loop, self._cancel_leftovers())
+                try:
+                    self._complete(self._loop, self._cancel_leftovers())
+                finally:
+                    # An async def receiver closes on the loop what one of worker_process_init opened on it.
+                    signals.worker_process_shutdown.send(sender=self._hostname, pid=os.getpid(), exitcode=exitcode)
                 self._complete(self._loop, self._loop.shutdown_asyncgens())
                 self._close_leftovers(self._loop)
             finally:
                 self._loop.close()
-                signals.worker_process_shutdown.send(sender=self._hostname, pid=os.getpid(), exitcode=exitcode)
 
     def _run_until(self, loop: asyncio.AbstractEventLoop, done: Callable[[], bool]) -> None:
         """Run the loop until it is stopped and ``done()``.
