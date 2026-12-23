@@ -62,8 +62,8 @@ def test_add(celery_worker, add):
     assert add.delay(2, 3).get(timeout=10) == 5
 ```
 
-Without the `reload()` the worker answers with
-`Received unregistered task of type 'add'` and the result never arrives.
+Without the `reload()` the worker logs
+`Received unregistered task of type 'add'`, and `get()` raises `NotRegistered`.
 
 A task of another `Celery()` app is sent to the broker of that app, so the
 fixture worker does not get it. Declare it with `@shared_task`, or define it on
@@ -81,9 +81,11 @@ def celery_includes():
 ## Async tasks
 
 Calling an `async def` task directly returns a coroutine, so a test that
-exercises the body without a broker has to await it:
+exercises the body without a broker has to await it. pytest needs a plugin for
+such a test, for example `pytest-asyncio`:
 
 ```python
+@pytest.mark.asyncio
 async def test_add_body(add):
     assert await add(2, 3) == 5
 ```

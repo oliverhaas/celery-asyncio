@@ -43,7 +43,7 @@ Full documentation at [oliverhaas.github.io/celery-asyncio](https://oliverhaas.g
 ## Requirements
 
 - Python 3.14+
-- Valkey 8+ or Redis 7+ or RabbitMQ 4+
+- Valkey 8+, Redis 7+, RabbitMQ 4+ or PostgreSQL
 
 ## Attribution
 

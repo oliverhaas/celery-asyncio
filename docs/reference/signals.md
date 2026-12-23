@@ -36,6 +36,8 @@ error is logged, and the task runs.
         - worker_ready
         - worker_shutdown
         - worker_shutting_down
+        - worker_process_init
+        - worker_process_shutdown
         - celeryd_init
         - celeryd_after_setup
       show_root_heading: false

@@ -9,8 +9,8 @@ This project is **exploratory**. It is not affiliated with or endorsed by the Ce
 - **Native asyncio worker** with hybrid thread pool for mixed async/sync workloads
 - **`async def` tasks** run directly on the event loop, no thread overhead
 - **Sync tasks** run in a thread pool alongside async tasks in the same worker
-- **Valkey/Redis and AMQP transports** via the bundled asyncio `kombu` package
-- **Familiar CLI** (`celery -A app worker`, `celery inspect`, `celery beat`), minus the flags that only applied to the prefork pool
+- **Valkey/Redis, AMQP and PostgreSQL transports** via the bundled asyncio `kombu` package
+- **Familiar CLI** (`celery -A app worker`, `celery inspect`, `celery beat`), minus [some commands](getting-started/migration.md#removed-commands) and the flags of the prefork pool
 - **Celery Flower** for monitoring, installed with `--no-deps` alongside the `flower` extra ([how](getting-started/quickstart.md))
 - **Django 6.0 Tasks** support via [django-tasks-celery](https://github.com/oliverhaas/django-tasks-celery)
 - **Targeting Python 3.14t** free-threading for true parallelism
@@ -40,7 +40,7 @@ Both `add` (async) and `multiply` (sync) run in the same worker. Async tasks run
 ## Requirements
 
 - Python 3.14+
-- Valkey 8+ or Redis 7+ or RabbitMQ 4+
+- Valkey 8+, Redis 7+, RabbitMQ 4+ or PostgreSQL
 
 ## License
 

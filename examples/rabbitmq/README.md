@@ -8,7 +8,7 @@ Celery app using RabbitMQ (AMQP) as broker with Valkey/Redis as result backend.
 - Basic task execution (sync and async)
 - Native `async def` tasks on the asyncio event loop
 - Delayed delivery via `countdown` and `eta`
-- Task priority (AMQP 0-9)
+- Task priority, with `task_queue_max_priority`
 - Automatic retries on failure
 - Event monitoring via Flower
 - RabbitMQ management UI
@@ -21,8 +21,7 @@ docker compose up -d
 
 # 2. Install dependencies (from repo root)
 cd ../..
-uv venv && uv sync --group dev
-uv pip install aio-pika
+uv venv && uv sync --group dev --extra flower
 cd examples/rabbitmq
 
 # 3. Start the worker (with -E to enable events)
@@ -43,7 +42,7 @@ PYTHONPATH=. uv run python load.py 1000 --fast  # 1000 fast async tasks
 
 ```bash
 # --no-deps, because flower requires upstream celery from PyPI, which would
-# install over this package. The [flower] extra carries its other dependencies.
+# install over this package. The flower extra from the setup carries its other dependencies.
 uv pip install flower --no-deps
 
 PYTHONPATH=. uv run python -m celery -A celeryapp flower

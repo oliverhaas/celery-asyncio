@@ -60,16 +60,22 @@ The consumer loop in the main thread:
 
 ## Bootsteps
 
-The worker startup/shutdown sequence uses async bootsteps. Each step's `start()` and `stop()` methods are coroutines:
+The worker startup/shutdown sequence uses async bootsteps. The `start()` and `stop()` methods of a `StartStopStep` are coroutines:
 
 ```python
-class MyStep(bootsteps.Step):
+from celery import bootsteps
+
+class MyStep(bootsteps.StartStopStep):
     async def start(self, parent):
         ...
 
     async def stop(self, parent):
         ...
+
+app.steps["worker"].add(MyStep)
 ```
+
+A plain `bootsteps.Step` has only `create()`, which runs when the worker is made.
 
 A `ConsumerStep` consumes messages of its own in the worker:
 

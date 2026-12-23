@@ -40,7 +40,6 @@ held by a task of another app, as in a registry shared through
         - delay
         - apply
         - retry
-        - reject
         - on_success
         - on_failure
         - on_retry

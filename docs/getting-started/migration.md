@@ -129,7 +129,8 @@ do instead. They have no effect:
 - `broker_pool_limit` and `broker_pool_acquire_timeout`. There is no producer
   pool; a connection belongs to the loop that opened it
 - `broker_failover_strategy` and `broker_native_delayed_delivery_queue_type`
-- `result_exchange` and `result_exchange_type`
+- `result_exchange`, `result_exchange_type` and `result_persistent`, which were
+  for the `rpc` result backend
 - `security_key`, `security_key_password`, `security_certificate`,
   `security_cert_store` and `security_digest`. Messages are not signed
 - The settings of the result backends that are gone: `database_*`,
@@ -263,8 +264,8 @@ result.get(timeout=10)
 
 In a coroutine, so also in an async task or an async view, use the async forms,
 which start with an `a`. There `delay()`, `apply_async()` and `revoke()` raise a
-`RuntimeError`, and `get()`, `state` and `ready()` block the event loop until
-the result backend answers:
+`RuntimeError`, and `get()`, `state` and `ready()` block the event loop, so
+every other coroutine waits too:
 
 ```python
 result = await add.adelay(2, 3)
@@ -333,8 +334,8 @@ await result.aget(timeout=10)
 
 ### Small details
 
-- A message that is sent without a priority has no `priority` property. Celery
-  writes 0
+- A message that is sent without a priority has no `priority` property, except
+  on RabbitMQ. Celery writes 0
 - `kombu.serialization.loads(accept=[...])` takes the names of serializers too,
   such as `"pickle"`, and not only content types
 - Pickle writes protocol 5, and Celery 4. The environment variable

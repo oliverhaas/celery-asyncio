@@ -112,9 +112,31 @@ app.conf.beat_schedule = {
 
 ## Priority
 
-Task priority is supported on both Valkey/Redis and AMQP transports:
+A task with a higher number runs sooner. Valkey, Redis and PostgreSQL take 0 to
+255 without any setup:
 
 ```python
-# Higher number = executed sooner (0-255 for Valkey/Redis, 0-9 for AMQP)
-async_task.apply_async(args=(42,), priority=255)
+async_task.apply_async(args=(42,), priority=9)
+```
+
+RabbitMQ ignores the priority unless the queue was declared with a maximum. Set
+one for all queues, or `max_priority` of a single `Queue`:
+
+```python
+app.conf.task_queue_max_priority = 10
+```
+
+RabbitMQ refuses to change this for a queue that exists, so delete the queue
+first. Quorum queues need no maximum. They know the levels 0 to 31 from RabbitMQ
+4.3 on, and before that only two, normal (0 to 4) and high.
+
+## Routing
+
+`queue` is all that most tasks need. `exchange` names a direct exchange only
+together with a `routing_key`. Without one it is ignored, as in Celery, and the
+task goes to its queue:
+
+```python
+async_task.apply_async(args=(42,), queue="images")
+async_task.apply_async(args=(42,), exchange="media", routing_key="image")
 ```

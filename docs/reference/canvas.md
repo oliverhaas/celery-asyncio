@@ -16,8 +16,6 @@ Canvas primitives for composing task workflows.
         - link
         - link_error
         - freeze
-        - s
-        - si
 
 ## chain
 

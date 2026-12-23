@@ -19,7 +19,7 @@ docker compose up -d
 
 # 2. Install dependencies (from repo root)
 cd ../..
-uv venv && uv sync --group dev
+uv venv && uv sync --group dev --extra flower
 cd examples/simple
 
 # 3. Start the worker (with -E to enable events)
@@ -67,7 +67,7 @@ All tasks completed successfully!
 
 ```bash
 # --no-deps, because flower requires upstream celery from PyPI, which would
-# install over this package. The [flower] extra carries its other dependencies.
+# install over this package. The flower extra from the setup carries its other dependencies.
 uv pip install flower --no-deps
 
 # Start Flower
