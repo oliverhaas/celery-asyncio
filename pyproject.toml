@@ -64,7 +64,7 @@ valkey = ["valkey>=6.1.0"]
 # psycopg 3 needs libpq: install "psycopg[binary]" too where no system libpq is present.
 postgres = ["psycopg[pool]>=3.2"]
 redis = ["redis>=7.1.0"]
-# 9.5 is the floor CI runs against; nothing verifies the 9.0-9.4 aiormq/pamqp line.
+# CI only tests the version that the dev group below pins, not the lower end of this range.
 amqp = ["aio-pika<11,>=9.5.0"]
 # Optimized C parsers
 hiredis = ["redis[hiredis]>=7.1.0"]
@@ -103,9 +103,6 @@ dev = [
   "pytest-timeout==2.4.0",
   "pytest-xdist==3.9.0",
   "pytest-flakefinder==1.1.0",
-  # tests/integration/test_native_delayed_delivery_binding.py reads RabbitMQ's
-  # management API over HTTP.
-  "requests==2.34.2",
   # Optional-extra packages: installed so the transports, serializers and
   # optional runtime helpers they carry are both type-checked and exercised by
   # the suite instead of skipped. ephem covers the solar schedules in
@@ -404,75 +401,6 @@ suppress-none-returning = true
   "UP045",
 ]
 "tests/integration/**" = [
-  "A",
-  "ANN",
-  "ARG",
-  "ASYNC110",
-  "B",
-  "B007",
-  "B018",
-  "B020",
-  "B024",
-  "B026",
-  "B027",
-  "COM818",
-  "DTZ",
-  "E402",
-  "E721",
-  "E741",
-  "E742",
-  "ERA001",
-  "EXE",
-  "FIX",
-  "G",
-  "I001",
-  "INP001",
-  "ISC002",
-  "N",
-  "PERF",
-  "PGH003",
-  "PGH004",
-  "PLC0205",
-  "PLC0206",
-  "PLE0704",
-  "PLR",
-  "PLR0206",
-  "PLR0911",
-  "PLR0915",
-  "PLR1714",
-  "PLW0127",
-  "PLW0129",
-  "PLW1508",
-  "PT",
-  "PTH",
-  "RET503",
-  "RET504",
-  "RET505",
-  "RSE102",
-  "RUF002",
-  "RUF003",
-  "RUF006",
-  "RUF013",
-  "RUF015",
-  "RUF022",
-  "RUF043",
-  "RUF046",
-  "S",
-  "SIM",
-  "SIM117",
-  "SLOT",
-  "SLOT000",
-  "T201",
-  "TC",
-  "TD",
-  "TID252",
-  "TRY",
-  "UP007",
-  "UP031",
-  "UP041",
-  "UP045",
-]
-"tests/smoke/**" = [
   "A",
   "ANN",
   "ARG",
