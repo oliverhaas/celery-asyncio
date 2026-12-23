@@ -36,8 +36,10 @@ Connection String
 Transport Options
 =================
 * ``data_folder_in`` - directory messages are read from (default: 'data_in').
-  Messages a consumer is working on are held in its ``inflight`` subdirectory
-  until they are acknowledged.
+  Messages a consumer is working on are held below its ``inflight`` subdirectory
+  until they are acknowledged. Those of a process that died go back to their
+  queue as soon as another one reads from the directory, at the latest after
+  ten seconds.
 * ``data_folder_out`` - directory messages are written to (default: 'data_out').
 * ``store_processed`` - if set to True, acknowledged messages are moved to
   ``processed_folder`` instead of being deleted (default: False).
@@ -53,12 +55,13 @@ import fcntl
 import os
 import re
 import tempfile
+import threading
 import uuid
 from collections import namedtuple
 from contextlib import suppress
 from pathlib import Path
-from time import monotonic_ns
-from typing import TYPE_CHECKING, Any, ClassVar
+from time import monotonic, monotonic_ns
+from typing import IO, TYPE_CHECKING, Any, ClassVar
 
 from kombu.exceptions import ChannelError, KombuError
 from kombu.log import get_logger
@@ -68,7 +71,7 @@ from kombu.utils.json import loads as json_loads
 
 from .base import Channel as BaseChannel
 from .base import Transport as BaseTransport
-from .base import decode_envelope, topic_match
+from .base import decode_envelope, delivery_info, topic_match
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -87,6 +90,8 @@ __version__ = ".".join(map(str, VERSION))
 #: ``<timestamp>_<uuid>.<queue>``, which orders the queue by publish time.
 MESSAGE_SUFFIX = ".msg"
 
+LOCK_SUFFIX = ".lock"
+
 #: Suffix of the file holding an exchange's bindings.
 CONTROL_SUFFIX = ".exchange"
 
@@ -95,8 +100,12 @@ CONTROL_SUFFIX = ".exchange"
 EXCHANGE_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]*\Z")
 
 #: Subdirectory of ``data_folder_in`` holding messages that have been handed to
-#: a consumer but not acknowledged yet.
+#: a consumer but not acknowledged yet, in one directory per channel. The channel
+#: holds a lock on the file ``<directory>.lock`` for as long as it lives.
 INFLIGHT_DIR = "inflight"
+
+#: Seconds between two looks for messages of channels that died.
+RECOVER_INTERVAL = 10.0
 
 #: In front of the first dot of a message file that has been delivered before.
 REDELIVERED_SUFFIX = "_redelivered"
@@ -145,7 +154,11 @@ class Channel(BaseChannel):
         # Filesystem options
         self._data_folder_in = Path(data_folder_in)
         self._data_folder_out = Path(data_folder_out)
-        self._inflight_folder = self._data_folder_in / INFLIGHT_DIR
+        self._inflight_folder = self._data_folder_in / INFLIGHT_DIR / self._channel_id
+        self._inflight_lock: IO | None = None
+        self._next_recovery = 0.0
+        #: Held by the thread that takes a message, and to close the channel.
+        self._claim_lock = threading.Lock()
         self._store_processed = store_processed
         self._processed_folder = Path(processed_folder)
         self._control_folder = Path(control_folder)
@@ -155,6 +168,7 @@ class Channel(BaseChannel):
 
         # Unacked messages (delivery_tag -> (queue, filepath))
         self._unacked: dict[str, tuple[str, Path]] = {}
+        self._prefetch_count = 0
         self._delivery_tag_counter = 0
 
     def _next_delivery_tag(self) -> str:
@@ -166,7 +180,6 @@ class Channel(BaseChannel):
         for folder in (
             self._data_folder_in,
             self._data_folder_out,
-            self._inflight_folder,
             self._control_folder,
         ):
             folder.mkdir(parents=True, exist_ok=True)
@@ -184,19 +197,10 @@ class Channel(BaseChannel):
             return
         self._closed = True
 
-        unacked = list(self._unacked.items())
         self._unacked.clear()
         self._consumers.clear()
-        for delivery_tag, (queue, filepath) in unacked:
-            try:
-                await asyncio.to_thread(self._requeue, filepath)
-            except OSError as exc:
-                logger.warning(
-                    "Cannot requeue message %s of queue %r: %r",
-                    delivery_tag,
-                    queue,
-                    exc,
-                )
+        # Not in a thread: a connection that nobody closed gets here when the process ends, without any.
+        self._leave_inflight()
 
     # Exchange operations
 
@@ -431,9 +435,10 @@ class Channel(BaseChannel):
             await self._put_message(routing_key, message)
             return
 
-        for binding in await self._load_exchange_bindings(exchange):
-            if binding.routing_key == routing_key:
-                await self._put_message(binding.queue, message)
+        # Once per queue, also if several of its bindings match.
+        bindings = await self._load_exchange_bindings(exchange)
+        for queue in dict.fromkeys(b.queue for b in bindings if b.routing_key == routing_key):
+            await self._put_message(queue, message)
 
     async def _fanout_publish(
         self,
@@ -441,8 +446,8 @@ class Channel(BaseChannel):
         message: bytes,
     ) -> None:
         """Publish to fanout exchange."""
-        for binding in await self._load_exchange_bindings(exchange):
-            await self._put_message(binding.queue, message)
+        for queue in dict.fromkeys(b.queue for b in await self._load_exchange_bindings(exchange)):
+            await self._put_message(queue, message)
 
     async def _topic_publish(
         self,
@@ -451,9 +456,9 @@ class Channel(BaseChannel):
         message: bytes,
     ) -> None:
         """Publish to topic exchange with pattern matching."""
-        for binding in await self._load_exchange_bindings(exchange):
-            if topic_match(routing_key, binding.routing_key):
-                await self._put_message(binding.queue, message)
+        bindings = await self._load_exchange_bindings(exchange)
+        for queue in dict.fromkeys(b.queue for b in bindings if topic_match(routing_key, b.routing_key)):
+            await self._put_message(queue, message)
 
     async def _put_message(self, queue: str, message: bytes) -> None:
         """Write a message to the filesystem."""
@@ -461,11 +466,69 @@ class Channel(BaseChannel):
         filepath = self._data_folder_out / f"{monotonic_ns():020d}_{uuid.uuid4()}.{queue}{MESSAGE_SUFFIX}"
 
         try:
-            await asyncio.to_thread(filepath.write_bytes, message)
+            await asyncio.to_thread(self._write, filepath, message)
         except OSError as e:
             raise ChannelError(f"Cannot write message to {filepath}: {e}") from e
 
+    @staticmethod
+    def _write(filepath: Path, message: bytes) -> None:
+        # Under the name of a message only once it is complete: consumers look all the time.
+        temporary = filepath.with_name(f"{filepath.name}.tmp")
+        try:
+            temporary.write_bytes(message)
+            temporary.replace(filepath)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
+
     # Moving a file into the inflight directory claims it and keeps it restorable until ack.
+
+    def _enter_inflight(self) -> None:
+        """Create the inflight directory of this channel, with the lock that says it is alive."""
+        if self._inflight_lock is None:
+            self._inflight_folder.mkdir(parents=True, exist_ok=True)
+            temporary = self._inflight_folder.with_suffix(".tmp")
+            lock = temporary.open("w")
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            # Nobody finds it before it is locked.
+            temporary.replace(self._inflight_folder.with_suffix(LOCK_SUFFIX))
+            self._inflight_lock = lock
+
+    def _leave_inflight(self) -> None:
+        with self._claim_lock:
+            if self._inflight_lock is not None:
+                with self._inflight_lock:
+                    self._give_back(self._inflight_folder)
+                self._inflight_lock = None
+
+    def _give_back(self, folder: Path) -> None:
+        """Put the messages of an inflight directory back in their queues and remove it."""
+        try:
+            for filepath in list(folder.iterdir()) if folder.exists() else ():
+                self._requeue(filepath)
+            with suppress(FileNotFoundError):
+                folder.rmdir()
+            folder.with_suffix(LOCK_SUFFIX).unlink(missing_ok=True)
+        except OSError as exc:
+            # The lock stays, so that a later look finds the rest.
+            logger.warning("Cannot requeue the messages in %s: %r", folder, exc)
+
+    def _recover(self) -> None:
+        """Put back what channels held that are gone without having been closed."""
+        if monotonic() < self._next_recovery:
+            return
+        self._next_recovery = monotonic() + RECOVER_INTERVAL
+        for path in self._inflight_folder.parent.glob(f"*{LOCK_SUFFIX}"):
+            if path.stem == self._channel_id:
+                continue
+            try:
+                with path.open("r+") as lock:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._give_back(path.with_suffix(""))
+            except FileNotFoundError, BlockingIOError:  # fmt: skip
+                continue  # somebody else is at it, or the channel is alive
+            except OSError as exc:
+                logger.warning("Cannot tell whether %s is in use: %r", path, exc)
 
     @staticmethod
     def _move(filepath: Path, folder: Path) -> Path | None:
@@ -482,9 +545,26 @@ class Channel(BaseChannel):
         with suppress(FileNotFoundError):
             filepath.replace(self._data_folder_in / f"{stem}.{rest}")
 
-    def _claim(self, filepath: Path) -> Path | None:
-        """Take a queued message, or None if another consumer got there first."""
-        return self._move(filepath, self._inflight_folder)
+    def _claim(self, queue: str) -> tuple[Path, bytes] | None:
+        """Take the oldest message of a queue that no other consumer gets first."""
+        with self._claim_lock:
+            if self._closed:
+                return None
+            self._enter_inflight()
+            self._recover()
+            for filepath in self._queued_files(queue):
+                claimed = self._move(filepath, self._inflight_folder)
+                if claimed is not None:
+                    try:
+                        return claimed, claimed.read_bytes()
+                    except OSError as e:
+                        raise ChannelError(f"Cannot read message from {claimed}: {e}") from e
+        return None
+
+    def _unclaim(self, claiming: asyncio.Future[tuple[Path, bytes] | None]) -> None:
+        """Put back a message whose reader has been cancelled."""
+        if not claiming.cancelled() and claiming.exception() is None and (claim := claiming.result()):
+            self._requeue(claim[0])
 
     def _retire(self, filepath: Path) -> None:
         """Dispose of a message that has been dealt with."""
@@ -500,23 +580,22 @@ class Channel(BaseChannel):
         accept: AbstractSet[str] | None = None,
     ) -> Message | None:
         """Get a single message from a queue."""
-        for filepath in await asyncio.to_thread(self._queued_files, queue):
-            claimed = await asyncio.to_thread(self._claim, filepath)
-            if claimed is None:
-                continue
+        claiming = asyncio.ensure_future(asyncio.to_thread(self._claim, queue))
+        try:
+            claim = await asyncio.shield(claiming)
+        except asyncio.CancelledError:
+            # The thread goes on all the same.
+            claiming.add_done_callback(self._unclaim)
+            raise
+        if claim is None or self._closed:
+            return None  # closing the channel has put it back
 
-            try:
-                data = await asyncio.to_thread(claimed.read_bytes)
-            except OSError as e:
-                raise ChannelError(f"Cannot read message from {claimed}: {e}") from e
-
-            message = self._create_message(queue, data, no_ack, accept, claimed)
-            if no_ack:
-                # Nothing will ever acknowledge it.
-                await asyncio.to_thread(self._retire, claimed)
-            return message
-
-        return None
+        claimed, data = claim
+        message = self._create_message(queue, data, no_ack, accept, claimed)
+        if no_ack:
+            # Nothing will ever acknowledge it.
+            await asyncio.to_thread(self._retire, claimed)
+        return message
 
     async def basic_consume(
         self,
@@ -524,6 +603,7 @@ class Channel(BaseChannel):
         callback: Callable[[Message], Any],
         consumer_tag: str | None = None,
         no_ack: bool = False,
+        arguments: dict | None = None,
     ) -> str:
         """Register a consumer for a queue."""
         if consumer_tag is None:
@@ -541,6 +621,14 @@ class Channel(BaseChannel):
         self._consumers.pop(consumer_tag, None)
         if self.no_ack_consumers is not None:
             self.no_ack_consumers.discard(consumer_tag)
+
+    async def basic_qos(self, prefetch_count: int = 0) -> None:
+        """Limit how many unacknowledged messages the channel holds, 0 for no limit."""
+        self._prefetch_count = prefetch_count
+
+    def _may_deliver(self, no_ack: bool) -> bool:
+        """Whether the prefetch count allows another message for a consumer."""
+        return no_ack or not self._prefetch_count or len(self._unacked) < self._prefetch_count
 
     async def drain_events(self, timeout: float | None = None) -> bool:
         """Deliver one queued message to its consumer.
@@ -576,7 +664,7 @@ class Channel(BaseChannel):
         for offset in range(len(consumers)):
             index = (start + offset) % len(consumers)
             tag, (queue, callback, no_ack) = consumers[index]
-            if tag not in self._consumers:
+            if tag not in self._consumers or not self._may_deliver(no_ack):
                 continue
             message = await self.get(queue, no_ack=no_ack)
             if message is None:
@@ -622,11 +710,11 @@ class Channel(BaseChannel):
             delivery_tag=delivery_tag,
             content_type=envelope.content_type,
             content_encoding=envelope.content_encoding,
-            delivery_info={
-                "exchange": "",
-                "routing_key": queue,
-                "redelivered": filepath is not None and filepath.name.partition(".")[0].endswith(REDELIVERED_SUFFIX),
-            },
+            delivery_info=delivery_info(
+                envelope,
+                queue,
+                redelivered=filepath is not None and filepath.name.partition(".")[0].endswith(REDELIVERED_SUFFIX),
+            ),
             properties=envelope.properties,
             headers=envelope.headers,
             accept=accept,
@@ -669,14 +757,13 @@ class Channel(BaseChannel):
             await asyncio.to_thread(self._retire, filepath)
 
     async def basic_recover(self, requeue: bool = True) -> None:
-        """Recover unacknowledged messages."""
+        """Put the unacknowledged messages back in their queues."""
+        if not requeue:
+            raise NotImplementedError("Does not support recover(requeue=False)")
         outstanding = list(self._unacked.values())
         self._unacked.clear()
         for _queue, filepath in outstanding:
-            if requeue:
-                await asyncio.to_thread(self._requeue, filepath)
-            else:
-                await asyncio.to_thread(self._retire, filepath)
+            await asyncio.to_thread(self._requeue, filepath)
 
 
 _Channel = Channel
@@ -735,6 +822,7 @@ class Transport(BaseTransport):
             await self.connect()
 
         channel = self._new_channel()
+        self._channels = [ch for ch in self._channels if not ch._closed]
         self._channels.append(channel)
         return channel
 

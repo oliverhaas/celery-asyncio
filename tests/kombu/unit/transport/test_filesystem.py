@@ -2,7 +2,11 @@
 
 import asyncio
 import logging
+import subprocess
+import sys
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -91,6 +95,18 @@ class test_publish_and_get:
 
         assert (await channel.get("star")).body == b"one"
         assert await channel.get("star") is None
+
+    @pytest.mark.parametrize("exchange_type", ["fanout", "topic"])
+    async def test_a_queue_with_two_matching_bindings_gets_one_copy(self, options, exchange_type):
+        channel = await make_channel(options)
+        await channel.declare_exchange(Exchange("two.ex", type=exchange_type))
+        await channel.queue_bind("q", "two.ex", "a.*")
+        await channel.queue_bind("q", "two.ex", "#.b")
+
+        await channel.publish(envelope("hi"), "two.ex", "a.b")
+
+        assert (await channel.get("q")).body == b"hi"
+        assert await channel.get("q") is None
 
     async def test_a_regex_metacharacter_in_a_topic_pattern_is_literal(self, options):
         channel = await make_channel(options)
@@ -302,7 +318,18 @@ class test_acknowledgement:
         await channel.basic_reject(message.delivery_tag, requeue=False)
 
         assert await channel.get("q") is None
-        assert list((data_folder / INFLIGHT_DIR).iterdir()) == []
+        assert list((data_folder / INFLIGHT_DIR).rglob("*.msg")) == []
+
+    async def test_recover_without_requeue_is_refused(self, options):
+        channel = await make_channel(options)
+        await channel.publish(envelope("hi"), "", "q")
+        message = await channel.get("q")
+
+        with pytest.raises(NotImplementedError):
+            await channel.basic_recover(requeue=False)
+
+        await message.requeue()
+        assert await channel.get("q") is not None
 
     async def test_recover_restores_everything_outstanding(self, options):
         channel = await make_channel(options)
@@ -323,7 +350,7 @@ class test_acknowledgement:
 
         await message.ack()
 
-        assert list((data_folder / INFLIGHT_DIR).iterdir()) == []
+        assert list((data_folder / INFLIGHT_DIR).rglob("*.msg")) == []
         assert await channel.get("q") is None
 
     async def test_ack_keeps_the_file_when_store_processed_is_set(self, options, tmp_path):
@@ -354,7 +381,7 @@ class test_acknowledgement:
 
         assert message.body == b"hi"
         assert channel._unacked == {}
-        assert list((data_folder / INFLIGHT_DIR).iterdir()) == []
+        assert list((data_folder / INFLIGHT_DIR).rglob("*.msg")) == []
 
     async def test_close_requeues_what_was_in_flight(self, options):
         channel = await make_channel(options)
@@ -364,6 +391,87 @@ class test_acknowledgement:
         await channel.close()
 
         assert (await (await make_channel(options)).get("q")).body == b"hi"
+
+    async def test_close_requeues_when_the_process_has_no_threads_left(self, options):
+        channel = await make_channel(options)
+        await channel.publish(envelope("hi"), "", "q")
+        assert await channel.get("q") is not None
+        await asyncio.get_running_loop().shutdown_default_executor()
+
+        await channel.close()
+
+        assert len(channel._queued_files("q")) == 1
+
+    async def test_what_a_killed_process_held_goes_back_to_its_queue(self, options):
+        code = """
+import asyncio, json, os, sys
+from kombu.transport.filesystem import Transport
+
+async def main():
+    channel = await Transport(**json.loads(sys.argv[1])).create_channel()
+    assert await channel.get("q") is not None
+    os._exit(0)
+
+asyncio.run(main())
+"""
+        options = {name: str(value) for name, value in options.items()}
+        channel = await make_channel(options)
+        await channel.publish(envelope("hi"), "", "q")
+        await asyncio.to_thread(subprocess.run, [sys.executable, "-c", code, json_dumps(options)], check=True)
+
+        message = await channel.get("q")
+        assert message.body == b"hi"
+        assert message.delivery_info["redelivered"] is True
+
+    async def test_what_a_living_channel_holds_stays_with_it(self, options):
+        holder = await make_channel(options)
+        await holder.publish(envelope("hi"), "", "q")
+        message = await holder.get("q")
+
+        assert await (await make_channel(options)).get("q") is None
+
+        await message.reject(requeue=True)
+        assert (await holder.get("q")).body == b"hi"
+
+    async def test_a_cancelled_get_loses_no_message(self, options, monkeypatch):
+        channel = await make_channel(options)
+        await channel.publish(envelope("hi"), "", "q")
+        reading, go_on = threading.Event(), threading.Event()
+        read_bytes = Path.read_bytes
+
+        def slow_read_bytes(path):
+            reading.set()
+            go_on.wait(10)
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", slow_read_bytes)
+        getting = asyncio.create_task(channel.get("q"))
+        await asyncio.to_thread(reading.wait, 10)
+        getting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await getting
+        go_on.set()
+
+        async with asyncio.timeout(10):
+            while (message := await channel.get("q")) is None:
+                await asyncio.sleep(0.01)
+        assert message.body == b"hi"
+
+    async def test_a_message_that_is_being_written_is_not_visible(self, options, monkeypatch):
+        channel = await make_channel(options)
+        seen = []
+        write_bytes = Path.write_bytes
+
+        def look_while_writing(path, data):
+            size = write_bytes(path, data[:5])
+            seen.extend(channel._queued_files("q"))
+            return size + write_bytes(path, data)
+
+        monkeypatch.setattr(Path, "write_bytes", look_while_writing)
+        await channel.publish(envelope("hi"), "", "q")
+
+        assert seen == []
+        assert (await channel.get("q")).body == b"hi"
 
 
 class test_drain_events:
@@ -375,6 +483,37 @@ class test_drain_events:
 
         assert await channel.drain_events(timeout=1) is True
         assert received == ["hi"]
+
+    async def test_the_prefetch_count_limits_the_unacknowledged_messages(self, options):
+        channel = await make_channel(options)
+        for body in ("one", "two", "three"):
+            await channel.publish(envelope(body), "", "q")
+        received = []
+        await channel.basic_qos(prefetch_count=1)
+        await channel.basic_consume("q", lambda body, message: received.append(message))
+
+        assert await channel.drain_events(timeout=0)
+        assert not await channel.drain_events(timeout=0)
+
+        waiting = asyncio.create_task(channel.drain_events(timeout=5))
+        await asyncio.sleep(0.01)
+        await received[0].ack()
+        assert await asyncio.wait_for(waiting, 0.5)
+        assert [message.body for message in received] == [b"one", b"two"]
+
+    async def test_the_prefetch_count_does_not_hold_back_a_consumer_that_does_not_acknowledge(self, options):
+        channel = await make_channel(options)
+        for queue in ("acks", "no_ack", "no_ack"):
+            await channel.publish(envelope("hi"), "", queue)
+        received = []
+        await channel.basic_qos(prefetch_count=1)
+        await channel.basic_consume("acks", lambda body, message: received.append("acks"))
+        await channel.basic_consume("no_ack", lambda body, message: received.append("no_ack"), no_ack=True)
+
+        while await channel.drain_events(timeout=0):
+            pass
+
+        assert received == ["acks", "no_ack", "no_ack"]
 
     async def test_timeout_zero_polls_without_blocking(self, options):
         channel = await make_channel(options)

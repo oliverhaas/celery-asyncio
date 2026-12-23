@@ -88,7 +88,7 @@ from kombu.transport._valkey_redis_compat import (
     resolve_lib,
 )
 from kombu.transport.base import Transport as BaseTransport
-from kombu.transport.base import decode_envelope, topic_match
+from kombu.transport.base import decode_envelope, delivery_info, topic_match
 from kombu.utils.json import dumps as json_dumps
 from kombu.utils.json import loads as json_loads
 from kombu.utils.url import maybe_sanitize_url, url_to_parts
@@ -1137,6 +1137,7 @@ class Channel:
         callback: Callable[[Message], Any],
         consumer_tag: str | None = None,
         no_ack: bool = False,
+        arguments: dict | None = None,
     ) -> str:
         if consumer_tag is None:
             consumer_tag = str(uuid.uuid4())
@@ -1782,11 +1783,7 @@ class Channel:
             delivery_tag=delivery_tag,
             content_type=envelope.content_type,
             content_encoding=envelope.content_encoding,
-            delivery_info={
-                "exchange": "",
-                "routing_key": queue,
-                "redelivered": delivery_count > 0,
-            },
+            delivery_info=delivery_info(envelope, queue, redelivered=delivery_count > 0),
             properties=envelope.properties,
             headers=headers,
             accept=accept,

@@ -90,7 +90,7 @@ from kombu.utils.json import loads as json_loads
 
 from .base import Channel as BaseChannel
 from .base import Transport as BaseTransport
-from .base import decode_envelope, topic_match
+from .base import decode_envelope, delivery_info, topic_match
 
 if TYPE_CHECKING:
     import psycopg
@@ -643,6 +643,7 @@ class Channel(BaseChannel):
         callback: Callable[..., Any],
         consumer_tag: str | None = None,
         no_ack: bool = False,
+        arguments: dict | None = None,
     ) -> str:
         if consumer_tag is None:
             consumer_tag = str(uuid.uuid4())
@@ -873,11 +874,7 @@ class Channel(BaseChannel):
             delivery_tag=tag,
             content_type=envelope.content_type,
             content_encoding=envelope.content_encoding,
-            delivery_info={
-                "exchange": "",
-                "routing_key": queue,
-                "redelivered": delivery_count > 1,
-            },
+            delivery_info=delivery_info(envelope, queue, redelivered=delivery_count > 1),
             properties=envelope.properties,
             headers=headers,
             accept=accept,

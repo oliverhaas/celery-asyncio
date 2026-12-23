@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
-from kombu import Connection
+from kombu import Connection, Exchange, Queue
 from kombu.exceptions import InconsistencyError
 from kombu.pidbox import Mailbox
 
@@ -152,6 +152,7 @@ async def _reply_content_type(serializer):
     async with Connection("memory://") as conn:
         mailbox = Mailbox("testns", type="fanout", serializer=serializer)(conn)
         channel = await conn.default_channel()
+        await Queue("replies", Exchange("reply.testns.pidbox"), "replies").declare(channel)
         node = mailbox.Node("worker-a1", channel=channel)
         await node.reply({"worker-a1": "pong"}, "reply.testns.pidbox", "replies", "ticket")
         message = await channel.get("replies", no_ack=True)

@@ -33,7 +33,7 @@ from kombu.message import Message
 
 from .base import Channel as BaseChannel
 from .base import Transport as BaseTransport
-from .base import decode_envelope, topic_match
+from .base import decode_envelope, delivery_info, topic_match
 
 if TYPE_CHECKING:
     from asyncio import AbstractEventLoop, Future
@@ -98,6 +98,9 @@ class Channel(BaseChannel):
 
         # Unacked messages (delivery_tag -> (queue, message_data))
         self._unacked: dict[str, tuple[str, bytes]] = {}
+        self._prefetch_count = 0
+        #: What drain_events() waits for, to wake it when an ack makes room.
+        self._draining: Future[None] | None = None
         self._delivery_tag_counter = 0
 
     def _next_delivery_tag(self) -> str:
@@ -280,17 +283,17 @@ class Channel(BaseChannel):
         message: bytes,
     ) -> None:
         """Publish to direct exchange."""
-        if exchange and exchange in self._bindings:
-            for queue, rk in self._bindings[exchange]:
-                if rk == routing_key:
-                    self._put(queue, message)
+        if exchange:
+            # Once per queue, also if several of its bindings match.
+            for queue in dict.fromkeys(queue for queue, rk in self._bindings.get(exchange, ()) if rk == routing_key):
+                self._put(queue, message)
         else:
             # Default exchange: routing_key is the queue name
             self._put(routing_key, message)
 
     def _fanout_publish(self, exchange: str, message: bytes) -> None:
         """Publish to fanout exchange."""
-        for queue, _ in self._bindings.get(exchange, ()):
+        for queue in dict.fromkeys(queue for queue, _ in self._bindings.get(exchange, ())):
             self._put(queue, message)
 
     def _topic_publish(
@@ -300,9 +303,9 @@ class Channel(BaseChannel):
         message: bytes,
     ) -> None:
         """Publish to topic exchange with pattern matching."""
-        for queue, pattern in self._bindings.get(exchange, ()):
-            if topic_match(routing_key, pattern):
-                self._put(queue, message)
+        bindings = self._bindings.get(exchange, ())
+        for queue in dict.fromkeys(queue for queue, pattern in bindings if topic_match(routing_key, pattern)):
+            self._put(queue, message)
 
     async def get(
         self,
@@ -322,6 +325,7 @@ class Channel(BaseChannel):
         callback: Callable[[Message], Any],
         consumer_tag: str | None = None,
         no_ack: bool = False,
+        arguments: dict | None = None,
     ) -> str:
         """Register a consumer for a queue."""
         if consumer_tag is None:
@@ -339,6 +343,20 @@ class Channel(BaseChannel):
         self._consumers.pop(consumer_tag, None)
         if self.no_ack_consumers is not None:
             self.no_ack_consumers.discard(consumer_tag)
+
+    async def basic_qos(self, prefetch_count: int = 0) -> None:
+        """Limit how many unacknowledged messages the channel holds, 0 for no limit."""
+        self._prefetch_count = prefetch_count
+        self._make_room()
+
+    def _may_deliver(self, no_ack: bool) -> bool:
+        """Whether the prefetch count allows another message for a consumer."""
+        return no_ack or not self._prefetch_count or len(self._unacked) < self._prefetch_count
+
+    def _make_room(self) -> None:
+        """Have a waiting drain look again, as the prefetch count may allow another message now."""
+        if self._draining is not None:
+            _wake(self._draining.get_loop(), self._draining)
 
     async def drain_events(self, timeout: float | None = None) -> bool:
         """Deliver one queued message to its consumer.
@@ -359,6 +377,7 @@ class Channel(BaseChannel):
             # Register before reading the queues: a message published in
             # between then resolves the waiter instead of going unnoticed.
             self._register_waiter(names, loop, waiter)
+            self._draining = waiter
             try:
                 if await self._deliver_ready():
                     return True
@@ -389,7 +408,7 @@ class Channel(BaseChannel):
         for offset in range(len(consumers)):
             index = (start + offset) % len(consumers)
             queue, callback, no_ack = consumers[index]
-            data = self._take(queue)
+            data = self._take(queue) if self._may_deliver(no_ack) else None
             if data is None:
                 continue
             self._next_consumer = index + 1
@@ -433,11 +452,7 @@ class Channel(BaseChannel):
             delivery_tag=delivery_tag,
             content_type=envelope.content_type,
             content_encoding=envelope.content_encoding,
-            delivery_info={
-                "exchange": "",
-                "routing_key": queue,
-                "redelivered": isinstance(data, _Redelivered),
-            },
+            delivery_info=delivery_info(envelope, queue, redelivered=isinstance(data, _Redelivered)),
             properties=envelope.properties,
             headers=envelope.headers,
             accept=accept,
@@ -453,6 +468,8 @@ class Channel(BaseChannel):
                 self._unacked.pop(tag, None)
         else:
             self._unacked.pop(delivery_tag, None)
+        if self._prefetch_count:
+            self._make_room()
 
     def _tags_up_to(self, delivery_tag: str) -> list[str]:
         """Return the unacked tags up to and including `delivery_tag`.
@@ -475,13 +492,17 @@ class Channel(BaseChannel):
         if entry and requeue:
             queue, data = entry
             self._put(queue, _Redelivered(data))
+        if self._prefetch_count:
+            self._make_room()
 
     async def basic_recover(self, requeue: bool = True) -> None:
-        """Recover unacknowledged messages."""
-        if requeue:
-            for queue, data in list(self._unacked.values()):
-                self._put(queue, _Redelivered(data))
+        """Put the unacknowledged messages back in their queues."""
+        if not requeue:
+            raise NotImplementedError("Does not support recover(requeue=False)")
+        outstanding = list(self._unacked.values())
         self._unacked.clear()
+        for queue, data in outstanding:
+            self._put(queue, _Redelivered(data))
 
 
 _Channel = Channel
@@ -522,6 +543,7 @@ class Transport(BaseTransport):
             await self.connect()
 
         channel = Channel()
+        self._channels = [ch for ch in self._channels if not ch._closed]
         self._channels.append(channel)
         return channel
 

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from kombu.entity import Exchange, Queue
     from kombu.message import Message
 
-__all__ = ("Channel", "Envelope", "Transport", "decode_envelope", "topic_match")
+__all__ = ("Channel", "Envelope", "Transport", "decode_envelope", "delivery_info", "topic_match")
 
 logger = get_logger(__name__)
 
@@ -111,6 +111,22 @@ def _read_envelope(payload: dict, data: bytes) -> Envelope:
     return Envelope(body, content_type, content_encoding, properties, headers)
 
 
+def delivery_info(envelope: Envelope, queue: str, *, redelivered: bool) -> dict[str, Any]:
+    """Say where a message was sent, as a broker does that keeps the exchanges itself.
+
+    A producer writes that into the envelope, but not for the default exchange,
+    where it is the queue anyway.
+    """
+    sent_to = envelope.properties.pop("delivery_info", None)
+    if not isinstance(sent_to, dict):
+        sent_to = {}
+    return {
+        "exchange": sent_to.get("exchange", ""),
+        "routing_key": sent_to.get("routing_key", queue),
+        "redelivered": redelivered,
+    }
+
+
 def topic_match(routing_key: str, pattern: str) -> bool:
     """Match a routing key against an AMQP topic pattern.
 
@@ -119,7 +135,11 @@ def topic_match(routing_key: str, pattern: str) -> bool:
     metacharacters, so both are escaped word by word rather than substituted
     into a regex whole.
     """
-    words = pattern.split(".")
+    words: list[str] = []
+    for word in pattern.split("."):
+        # A second `#` in a row stands for no words that the first one does not.
+        if word != "#" or words[-1:] != ["#"]:
+            words.append(word)
     if words == ["#"]:
         return True
 
@@ -263,8 +283,12 @@ class Channel(ABC):
         callback: Callable[..., Any],
         consumer_tag: str | None = None,
         no_ack: bool = False,
+        arguments: dict | None = None,
     ) -> str:
         """Register a consumer for a queue.
+
+        `arguments` are for a broker that knows some, such as the
+        ``x-priority`` of RabbitMQ. The other transports ignore them.
 
         Returns the consumer tag.
         """
