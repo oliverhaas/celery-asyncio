@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import math
 import sys
 import time
 import warnings
@@ -937,8 +938,13 @@ class Backend:
         """Return the seconds to wait before the next store try, or None when no try is left.
 
         ``result_backend_always_retry`` allows ``result_backend_max_retries`` tries, and a
-        ``deadline`` allows tries until that time too.
+        ``deadline`` allows tries until that time too. Neither allows one past a time limit
+        of the task.
         """
+        _, not_after = _store_retry.get() or (None, None)
+        until_limit = math.inf if not_after is None else not_after - time.monotonic()
+        if until_limit <= 0:
+            return None
         by_count = self.always_retry and retries < self.max_retries
         remaining = None if deadline is None else deadline - time.monotonic()
         if not by_count and not (remaining and remaining > 0):
@@ -954,6 +960,7 @@ class Backend:
         if deadline is not None:
             if remaining > 0:
                 sleep_amount = min(sleep_amount, _STORE_RETRY_MAX_SLEEP, remaining)
+            sleep_amount = min(sleep_amount, until_limit)
             logger.warning("Failed to store a task state: %r. Retrying in %.2fs.", exc, sleep_amount)
         return sleep_amount
 

@@ -10,7 +10,7 @@ from typing import Any
 
 from kombu.utils.encoding import safe_repr
 
-from celery.exceptions import ExceptionInfo, WorkerLostError, WorkerShutdown, WorkerTerminate, reraise
+from celery.exceptions import ExceptionInfo, TaskRevokedError, WorkerLostError, WorkerShutdown, WorkerTerminate, reraise
 from celery.utils.log import get_logger
 from celery.utils.scheduling import Timer as _Timer
 from celery.utils.text import truncate
@@ -36,7 +36,10 @@ def apply_target(
     """Apply function within pool context."""
     kwargs = {} if not kwargs else kwargs
     if accept_callback:
-        accept_callback(pid or getpid(), monotonic())
+        try:
+            accept_callback(pid or getpid(), monotonic())
+        except TaskRevokedError:
+            return
     try:
         ret = target(*args, **kwargs)
     except propagate:

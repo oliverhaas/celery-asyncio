@@ -68,7 +68,7 @@ from kombu.utils.url import _parse_url, maybe_sanitize_url
 from kombu.utils.uuid import uuid
 
 from celery import states
-from celery.backends.base import _create_chord_error_with_cause
+from celery.backends.base import _create_chord_error_with_cause, _store_retry
 from celery.canvas import maybe_signature
 from celery.exceptions import BackendStoreError, ChordError, ImproperlyConfigured, TimeoutError
 from celery.result import GroupResult, result_from_tuple
@@ -602,9 +602,15 @@ return 1
     def ensure(self, fun, args, **policy):
         retry_policy = dict(self.retry_policy, **policy)
         max_retries = retry_policy.get("max_retries")
-        return retry_over_time(
-            fun, self.connection_errors, args, {}, partial(self.on_connection_error, max_retries), **retry_policy
-        )
+        _, not_after = _store_retry.get() or (None, None)
+
+        def errback(exc, intervals, retries):
+            tts = self.on_connection_error(max_retries, exc, intervals, retries)
+            if not_after is not None and monotonic() + tts > not_after:
+                raise exc
+            return tts
+
+        return retry_over_time(fun, self.connection_errors, args, {}, errback, **retry_policy)
 
     def on_connection_error(self, max_retries, exc, intervals, retries):
         tts = next(intervals)

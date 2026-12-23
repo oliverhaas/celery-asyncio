@@ -13,6 +13,7 @@ from celery.app.amqp import _CALLBACK_PUBLISH_MAX_RETRIES
 from celery.app.task import Context
 from celery.app.trace import (
     _STORE_RETRY_LIMIT_MARGIN,
+    _STORE_RETRY_TIMEOUT,
     TraceInfo,
     async_body_done,
     build_async_tracer,
@@ -33,7 +34,7 @@ from celery.app.trace import (
     trace_task_ret,
     traceback_clear,
 )
-from celery.backends.base import BaseBackend
+from celery.backends.base import BaseBackend, _store_retry
 from celery.backends.cache import CacheBackend
 from celery.exceptions import (
     BackendGetMetaError,
@@ -249,6 +250,58 @@ class test_trace(TraceCase):
             self.trace(started, (), {}, eager=False)
 
         assert started.backend._store_result.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(
+        ("timelimit", "wait"),
+        [((None, None), None), ((10, 5), 4), ((4, 100), 3), ((None, 5), 4), ((4, None), 3)],
+    )
+    async def test_only_the_store_of_started_stops_before_the_time_limits(self, timelimit, wait, is_async):
+        retry = {}
+
+        @self.app.task(shared=False, track_started=True)
+        def limited():
+            pass
+
+        def store(task_id, result, state, *args, **kwargs):
+            retry[state] = _store_retry.get()
+
+        limited.backend._store_result = Mock(side_effect=store)
+        limited.backend._astore_result = AsyncMock(side_effect=store)
+
+        options = {"eager": False, "request": {"timelimit": timelimit}, "monotonic": lambda: 100.0}
+        traced = (atrace if is_async else trace)(self.app, limited, **options)
+        if is_async:
+            await traced
+
+        assert retry == {
+            states.STARTED: (_STORE_RETRY_TIMEOUT, wait and 100.0 + wait),
+            states.SUCCESS: (_STORE_RETRY_TIMEOUT, None),
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_the_time_limit_is_told_of_a_failed_store_of_started_before_it_is_reported(self, is_async):
+        @self.app.task(shared=False, track_started=True)
+        def started():
+            pass
+
+        started.backend._store_result = Mock(side_effect=ConnectionError("backend down"))
+        started.backend._astore_result = AsyncMock(side_effect=ConnectionError("backend down"))
+        pool_hook = Mock(name="body_done", side_effect=asyncio.CancelledError)
+
+        hook, value = (async_body_done, pool_hook) if is_async else (sync_body_window, Mock(close=pool_hook))
+        token = hook.set(value)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                traced = (atrace if is_async else trace)(self.app, started, eager=False)
+                if is_async:
+                    await traced
+        finally:
+            hook.reset(token)
+
+        pool_hook.assert_called_once_with()
 
     def test_the_task_states_wait_out_an_outage_but_the_body_stores_do_not(self):
         tries = []
@@ -964,6 +1017,37 @@ class test_trace(TraceCase):
             trace(self.app, add, (1, 1), task_id=task_id, request=self._redelivery(task_id, chain=[self.add.s(10)]))
 
         apply_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_dedup_returns_the_part_of_a_chord(self, is_async):
+        add, task_id = self._redelivered_after_success()
+        request = self._redelivery(task_id, group="gid", chord=self.add.s(10))
+
+        with patch.object(add.backend, "aon_chord_part_return" if is_async else "on_chord_part_return") as part_return:
+            traced = (atrace if is_async else trace)(self.app, add, (1, 1), task_id=task_id, request=request)
+            if is_async:
+                await traced
+
+        part_return.assert_called_once_with(ANY, states.SUCCESS, 2)
+        assert part_return.call_args[0][0].id == task_id
+        assert part_return.call_args[0][0].group == "gid"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_dedup_sends_the_chain_of_a_task_without_a_trail_once(self, is_async):
+        add, task_id = self._redelivered_after_success()
+        add.trail = False
+        request = self._redelivery(task_id, chain=[self.add.s(10)])
+
+        with patch("celery.canvas.maybe_signature") as signature:
+            signature.return_value.aapply_async = AsyncMock()
+            traced = (atrace if is_async else trace)(self.app, add, (1, 1), task_id=task_id, request=request)
+            if is_async:
+                await traced
+
+        signature.return_value.apply_async.assert_not_called()
+        signature.return_value.aapply_async.assert_not_called()
 
     def test_chain_dispatch_does_not_mutate_the_request_chain(self):
         # pop() emptied the caller's list, so a retry or a redelivery traced

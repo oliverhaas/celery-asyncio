@@ -62,10 +62,10 @@ class AsyncApplyResult:
     """Handle for an async task dispatched to a loop worker.
 
     ``terminate()`` may be called from any thread and cancels the asyncio
-    task on the loop that runs it, including before that task exists: a job
-    terminated between dispatch and scheduling is cancelled as soon as it is
-    attached. ``discard()`` does the same until the job starts, and nothing
-    after. Neither touches a job whose body is done.
+    task on the loop that runs it, once the job has started. ``discard()``
+    does the same until the job starts, and nothing after: a job discarded
+    between dispatch and scheduling is cancelled as soon as it is attached.
+    Neither touches a job whose body is done.
     """
 
     def __init__(self, worker: LoopWorker, job_id: str, on_done: Callable[[AsyncApplyResult], None]) -> None:
@@ -89,9 +89,9 @@ class AsyncApplyResult:
         """
         with self._mutex:
             self._task = task
-            cancelled = self._terminated or self._discarded
+            discarded = self._discarded
         task.add_done_callback(self._release)
-        if cancelled:
+        if discarded:
             task.cancel()
 
     def _release(self, task: asyncio.Task) -> None:
@@ -140,11 +140,13 @@ class AsyncApplyResult:
 
         Such a job is only reporting an outcome that is already decided, so
         it is left to report it, as at shutdown; see LoopWorker.cancel_all().
+        One that has not started is left to its request, which stops it when it
+        is accepted: nothing would report or acknowledge it here.
         """
         with self._mutex:
             if self.past_body:
                 return False
-            if self._terminated:
+            if self._terminated or not self._started:
                 return True
             self._terminated = True
             task = self._task
@@ -341,11 +343,11 @@ class LoopWorker:
 
 
 class _TaskExited(Exception):
-    """Carries a SystemExit or KeyboardInterrupt out of the task that raised it.
+    """Carries an exception that is not an Exception out of the task that raised it.
 
-    asyncio re-raises both out of the task step and into ``run_forever()``,
-    which closes the loop and takes every other task on that loop worker with
-    it. Wrapping keeps the exception inside the task it came from.
+    asyncio re-raises SystemExit and KeyboardInterrupt out of the task step and
+    into ``run_forever()``, which closes the loop and takes every other task on
+    that loop worker with it. Wrapping keeps them inside the task they came from.
     """
 
     def __init__(self, exc: BaseException) -> None:
@@ -516,8 +518,8 @@ class SyncJob:
             self._phase = _IN_BODY
 
     def close(self) -> None:
-        """Mark the end of the task body, raising a termination or timeout it got past."""
-        if self._phase != _IN_BODY:
+        """Mark the end of the task body, or that it never starts, raising a termination or timeout it got past."""
+        if self._phase >= _PAST_BODY:
             return
         self._phase = _PAST_BODY
         self._drop_pending()
@@ -750,12 +752,16 @@ class TaskPool(BasePool):
         from kombu.serialization import prepare_accept_content
 
         from celery.app.trace import build_async_tracer, task_outcome
+        from celery.exceptions import TaskRevokedError
 
         # Unpack args: (task_name, uuid, request, body, content_type, content_encoding)
         task_name, uuid, request, body, content_type, content_encoding = args[:6]
 
         if accept_callback:
-            accept_callback(os.getpid(), time.monotonic())
+            try:
+                accept_callback(os.getpid(), time.monotonic())
+            except TaskRevokedError:
+                return
 
         # The tracer's task copies this task's context, and reports its stored outcome into it.
         outcomes: list[tuple[int, Any, float | None]] = []
@@ -935,11 +941,17 @@ class TaskPool(BasePool):
 
         The hard limit runs on the job's own task, one level above the
         tracer, so that a soft limit which has already fired cannot mask it.
+
+        The end of the body decides the outcome, so both limits then leave the
+        tracer the time its result store may take.
         """
-        from celery.app.trace import async_cancellation_reason
+        from celery.app.trace import _STORE_RETRY_TIMEOUT, async_body_done, async_cancellation_reason
         from celery.exceptions import SoftTimeLimitExceeded
 
         job_task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        hard_limit = asyncio.timeout(timeout or None)
+        soft_handle: asyncio.TimerHandle | None = None
         soft_expired = False
 
         def cancellation_reason() -> BaseException | None:
@@ -953,21 +965,32 @@ class TaskPool(BasePool):
             soft_expired = True
             traced.cancel()
 
+        job_body_done = async_body_done.get()
+
+        def body_done() -> None:
+            nonlocal soft_handle
+            if soft_handle is not None and not soft_expired:
+                soft_handle.cancel()
+                soft_handle = loop.call_at(soft_handle.when() + _STORE_RETRY_TIMEOUT, fire_soft_timeout)
+            if (when := hard_limit.when()) is not None and not hard_limit.expired():
+                hard_limit.reschedule(when + _STORE_RETRY_TIMEOUT)
+            if job_body_done is not None:
+                job_body_done()
+
         # Set before the tracer's task is created so that its copy of the
         # context carries the reason the tracer asks for.
         token = async_cancellation_reason.set(cancellation_reason)
+        body_done_token = async_body_done.set(body_done)
         try:
-            traced = asyncio.get_running_loop().create_task(
+            traced = loop.create_task(
                 self._trace(tracer, uuid, task_args, task_kwargs, request),
                 name=f"celery-trace-{uuid}",
             )
-            soft_handle = None
             if soft_timeout:
-                soft_handle = asyncio.get_running_loop().call_later(soft_timeout, fire_soft_timeout)
+                soft_handle = loop.call_later(soft_timeout, fire_soft_timeout)
             try:
-                if timeout:
-                    return await asyncio.wait_for(traced, timeout)
-                return await traced
+                async with hard_limit:
+                    return await traced
             except asyncio.TimeoutError:
                 if timeout_callback:
                     # Off the loop, as for a sync task: it stores the failure and runs the errbacks.
@@ -985,6 +1008,7 @@ class TaskPool(BasePool):
                 if soft_handle is not None:
                     soft_handle.cancel()
         finally:
+            async_body_done.reset(body_done_token)
             async_cancellation_reason.reset(token)
 
     @staticmethod
@@ -995,10 +1019,12 @@ class TaskPool(BasePool):
         task_kwargs: dict,
         request: dict,
     ) -> Any:
-        """Run the tracer with the exceptions asyncio would escalate wrapped."""
+        """Run the tracer with the exceptions that take a worker down upstream wrapped."""
         try:
             return await tracer(uuid, task_args, task_kwargs, request)
-        except (SystemExit, KeyboardInterrupt) as exc:
+        except Exception, asyncio.CancelledError, GeneratorExit:
+            raise
+        except BaseException as exc:
             raise _TaskExited(exc) from None
 
     def _apply_sync_task(
@@ -1049,12 +1075,17 @@ class TaskPool(BasePool):
 
         The timeout is reported immediately, unless a termination or the end of
         the body decided the outcome first. A thread still running after
-        ``stuck_thread_grace`` counts as stuck, which restarts the worker.
+        ``stuck_thread_grace`` counts as stuck, which restarts the worker. One
+        that is past the body first gets the time its result store may take.
         """
+        from celery.app.trace import _STORE_RETRY_TIMEOUT
+
         if not job.expire():
             return
         if job.timed_out:
             self._report_timeout(job)
+        elif not job.terminated and job.finished.wait(_STORE_RETRY_TIMEOUT):
+            return
         if job.finished.wait(self.stuck_thread_grace):
             return
         job.stuck = True
@@ -1112,7 +1143,7 @@ class TaskPool(BasePool):
                 callback,
                 accept_callback,
                 error_callback=error_callback,
-                propagate=(_SyncInterrupt, SystemExit, KeyboardInterrupt),
+                propagate=(BaseException,),
             )
         except _TaskTerminated:
             self._report_terminated(uuid, error_callback)
@@ -1120,14 +1151,13 @@ class TaskPool(BasePool):
         except _TaskTimedOut:
             # Already reported by the hard limit.
             return None
-        except (SystemExit, KeyboardInterrupt) as exc:
-            # Nothing reads the future they would end up in, so they are handed on here.
-            self._handle_task_exit(uuid, error_callback, exc, callback, outcomes)
-            return None
         except Exception:
             # Nothing reads the future, so an exception that escapes the
             # tracer is only reported if it is reported from here.
             self._report_failure(uuid, error_callback, ExceptionInfo())
+            return None
+        except BaseException as exc:
+            self._handle_task_exit(uuid, error_callback, exc, callback, outcomes)
             return None
         finally:
             task_outcome.reset(outcome_token)

@@ -477,7 +477,9 @@ class Request:
             # inside a repeated DST hour only a UTC comparison is right.
             now = datetime.now(UTC if self.expires.tzinfo else None)
             if now > self.expires:
-                revoked_tasks.add(self.id)
+                # Called from the pool's threads too.
+                with state._lock:
+                    revoked_tasks.add(self.id)
                 return True
 
     def terminate(self, pool, signal=None):
@@ -641,6 +643,9 @@ class Request:
 
     def on_accepted(self, pid, time_accepted):
         """Handler called when task is accepted by worker pool."""
+        # It may have been revoked, or have expired, while it waited in the pool (upstream d3548df3b).
+        if self.revoked():
+            raise TaskRevokedError(self.id)
         self.worker_pid = pid
         # Convert monotonic time_accepted to absolute time
         self.time_start = time() - (monotonic() - time_accepted)
@@ -659,11 +664,16 @@ class Request:
             warn("Soft time limit (%ss) exceeded for %s[%s]", timeout, self.name, self.id)
         else:
             task_ready(self)
+            # A message requeued below runs the task again, so the task has not
+            # failed, as in on_failure() (upstream a651e086b).
+            requeue = self.task.acks_late and not self.task.acks_on_timeout
             # A cold shutdown terminates running tasks on purpose and the
             # broker will redeliver them, so recording TimeLimitExceeded here
             # would report a failure that did not happen (upstream 63c191022).
             if not state.should_terminate:
-                error("Hard time limit (%ss) exceeded for %s[%s]", timeout, self.name, self.id)
+                fate = ", the task goes back to the queue" if requeue else ""
+                error("Hard time limit (%ss) exceeded for %s[%s]%s", timeout, self.name, self.id, fate)
+            if not state.should_terminate and not requeue:
                 exc = TimeLimitExceeded(timeout)
 
                 self.task.backend.mark_as_failure(
@@ -704,11 +714,10 @@ class Request:
                         del einfo
                     exc.__traceback__ = None
 
-            if self.task.acks_late:
-                if self.task.acks_on_timeout:
-                    self.acknowledge()
-                else:
-                    self.reject(requeue=True)
+            if requeue:
+                self.reject(requeue=True)
+            elif self.task.acks_late:
+                self.acknowledge()
 
     def on_success(self, failed__retval__runtime, **kwargs):
         """Handler called if the task was successfully processed."""
@@ -866,7 +875,9 @@ class Request:
             )
             return False
 
-        task.backend.mark_as_retry(self.id, exc, exc_info.traceback, request=request)
+        # The next run stores nothing over it when the result is ignored.
+        if self.store_errors:
+            task.backend.mark_as_retry(self.id, exc, exc_info.traceback, request=request)
         if task.acks_late:
             self.acknowledge()
         self.send_event("task-retried", exception=safe_repr(exc), traceback=safe_str(exc_info.traceback))

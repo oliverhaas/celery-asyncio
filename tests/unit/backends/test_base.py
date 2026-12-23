@@ -2375,15 +2375,17 @@ class test_backend_retries:
 
         assert b._astore_result.await_count == 2
 
-    def test_store_result_gives_up_at_the_task_time_limit(self):
+    @pytest.mark.parametrize("always_retry", [False, True])
+    def test_store_result_gives_up_at_the_task_time_limit(self, always_retry):
         b = BaseBackend(app=self.app)
+        b.always_retry = always_retry
         b.exception_safe_to_retry = lambda exc: isinstance(exc, ConnectionError)
         b._sleep = Mock()
         b._store_result = Mock(side_effect=ConnectionError())
 
         token = _store_retry.set((10.0, time.monotonic()))
         try:
-            with pytest.raises(ConnectionError):
+            with pytest.raises(BackendStoreError if always_retry else ConnectionError):
                 b.store_result(sentinel.task_id, 42, states.SUCCESS)
         finally:
             _store_retry.reset(token)

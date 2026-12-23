@@ -838,6 +838,27 @@ class test_RedisBackend(basetest_RedisBackend):
         assert self.b.on_connection_error(10, exc, intervals, 3) == 30
         logger.error.assert_called_with(self.E_LOST, 3, 10, "in 30.00 seconds")
 
+    def test_a_store_starts_no_try_after_the_task_time_limit(self):
+        waits = []
+
+        class Backend(self.Backend):
+            def on_connection_error(self, max_retries, exc, intervals, retries):
+                waits.append(super().on_connection_error(max_retries, exc, intervals, retries))
+                return waits[-1]
+
+        b = Backend(app=self.app)
+        store = Mock(side_effect=b.connection_errors[0]("backend down"))
+
+        token = _store_retry.set((10.0, time.monotonic() + 0.5))
+        try:
+            with pytest.raises(b.connection_errors[0]):
+                b.ensure(store, (), max_retries=3)
+        finally:
+            _store_retry.reset(token)
+
+        assert store.call_count == 2
+        assert len(waits) == 2
+
     @patch("celery.backends.valkey_redis.retry_over_time")
     def test_retry_policy_conf(self, retry_over_time):
         self.app.conf.result_backend_transport_options = {

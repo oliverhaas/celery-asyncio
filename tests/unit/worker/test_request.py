@@ -490,13 +490,13 @@ class test_Request(RequestCase):
         req.on_reject.assert_called_with(req_logger, req.connection_errors, True)
         req.task.backend.mark_as_failure.assert_not_called()
 
-    def _lost_worker(self, retries=0):
+    def _lost_worker(self, retries=0, **options):
         try:
             raise WorkerLostError()
         except WorkerLostError:
             einfo = ExceptionInfo(internal=True)
 
-        message = self.task_message_from_sig(self.app, self.add.s(2, 2).set(retries=retries))
+        message = self.task_message_from_sig(self.app, self.add.s(2, 2).set(retries=retries, **options))
         message.properties, message.delivery_info = {}, {}
         req = Request(
             message,
@@ -543,6 +543,15 @@ class test_Request(RequestCase):
         req.on_ack.assert_called_once()
         req.on_reject.assert_not_called()
         assert isinstance(reasons[0].exc, WorkerLostError)
+
+    @pytest.mark.celery(task_retry_on_worker_lost=True)
+    def test_on_failure_WorkerLostError_retry_on_worker_lost_stores_nothing_for_an_ignored_result(self):
+        req, einfo = self._lost_worker(ignore_result=True)
+
+        sent = self._sent_retries(lambda: req.on_failure(einfo))
+
+        assert sent == [1]
+        assert self.app.AsyncResult(req.id).state == states.PENDING
 
     @pytest.mark.celery(task_retry_on_worker_lost=True)
     async def test_on_failure_WorkerLostError_retry_on_worker_lost_from_an_async_task(self):
@@ -1300,18 +1309,6 @@ class test_Request(RequestCase):
 
         job = self.xRequest()
         job.acknowledge = Mock(name="ack")
-        job.reject = Mock(name="reject")
-        job.task.acks_late = True
-        job.task.acks_on_failure_or_timeout = False
-        job.task.acks_on_timeout = False
-        job.on_timeout(soft=False, timeout=1337)
-        assert "Hard time limit" in error.call_args[0][0]
-        assert self.mytask.backend.get_state(job.id) == states.FAILURE
-        job.acknowledge.assert_not_called()
-        job.reject.assert_called_once_with(requeue=True)
-
-        job = self.xRequest()
-        job.acknowledge = Mock(name="ack")
         job.task.acks_late = False
         job.task.acks_on_failure_or_timeout = True
         job.task.acks_on_timeout = True
@@ -1465,6 +1462,31 @@ class test_Request(RequestCase):
         assert einfo.type is TimeLimitExceeded
 
         assert job.send_event.call_args[0][0] == "task-failed"
+
+    def test_on_hard_timeout_of_a_requeued_task_reports_no_failure(self, caplog):
+        job = self.xRequest()
+        job.task.acks_late = True
+        job.task.acks_on_timeout = False
+        job.send_event = Mock(name="send_event")
+        job.task.backend = Mock(name="backend")
+        job.task.on_failure = Mock(name="on_failure")
+        job.task.after_return = Mock(name="after_return")
+        on_task_failure = Mock(name="on_task_failure")
+
+        task_failure.connect(on_task_failure)
+        try:
+            job.on_timeout(soft=False, timeout=1337)
+        finally:
+            task_failure.disconnect(on_task_failure)
+
+        assert "Hard time limit (1337s) exceeded" in caplog.text
+        assert "the task goes back to the queue" in caplog.text
+        job.on_reject.assert_called_once_with(req_logger, job.connection_errors, True)
+        job.send_event.assert_called_once_with("task-rejected", requeue=True)
+        job.task.backend.mark_as_failure.assert_not_called()
+        job.task.on_failure.assert_not_called()
+        job.task.after_return.assert_not_called()
+        on_task_failure.assert_not_called()
 
     def test_on_soft_timeout(self, patching):
         warn = patching("celery.worker.request.warn")

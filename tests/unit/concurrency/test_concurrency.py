@@ -4,7 +4,9 @@ import logging
 import os
 import threading
 import time
+import types
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from itertools import count
 from unittest.mock import Mock, call, patch
 
@@ -72,6 +74,10 @@ def collect_signal(signal):
         yield received
     finally:
         signal.disconnect(receiver)
+
+
+class CustomBaseException(BaseException):
+    pass
 
 
 class Recorder:
@@ -439,14 +445,14 @@ class test_LoopWorker:
         finally:
             w.stop()
 
-    def test_a_job_cancelled_before_its_first_step_frees_its_slot(self):
+    def test_a_job_discarded_before_its_first_step_frees_its_slot(self):
         w = LoopWorker(concurrency=10, app=Mock(), index=0)
         w.start()
         try:
             ran = []
             on_done = Mock(name="on_done")
             job = AsyncApplyResult(w, "job-id", on_done)
-            job.terminate()
+            job.discard()
 
             async def coro():
                 ran.append(True)
@@ -837,6 +843,96 @@ class test_async_task_termination(AioPoolCase):
         assert self.meta(req.id)["status"] == states.SUCCESS
 
 
+def revoke_by_id(req, pool):
+    worker_state.revoked.add(req.id)
+
+
+def revoke_by_stamp(req, pool):
+    worker_state.revoked_stamps["tenant"] = ["acme"]
+
+
+def revoke_with_terminate(req, pool):
+    worker_state.revoked.add(req.id)
+    req.terminate(pool)
+
+
+def let_expire(req, pool):
+    req.expires = datetime.now(UTC) - timedelta(seconds=1)
+
+
+class test_tasks_waiting_in_the_pool(AioPoolCase):
+    def setup_method(self):
+        super().setup_method()
+        self.release = threading.Event()
+
+    def teardown_method(self):
+        self.release.set()
+        super().teardown_method()
+        worker_state.revoked.clear()
+        worker_state.revoked_stamps.clear()
+
+    def _tasks(self, kind):
+        ran = []
+        started = threading.Event()
+
+        def record(name):
+            ran.append(name)
+            started.set()
+
+        @self.app.task(name="sync.recorded", shared=False)
+        def recorded(name):
+            record(name)
+            if name == "blocker":
+                self.release.wait(10)
+
+        @self.app.task(name="async.recorded", shared=False)
+        async def arecorded(name):
+            record(name)
+            while name == "blocker" and not self.release.is_set():
+                await asyncio.sleep(0.01)
+
+        return f"{kind}.recorded", ran, started
+
+    @pytest.mark.parametrize("revoke", [revoke_by_id, revoke_by_stamp, revoke_with_terminate, let_expire])
+    @pytest.mark.parametrize("kind", ["sync", "async"])
+    def test_a_task_revoked_while_it_waits_never_runs(self, kind, revoke, caplog):
+        name, ran, started = self._tasks(kind)
+        pool = self.start_pool(sync_workers=1, loop_concurrency=1)
+        self.apply(pool, name, Recorder(), args=("blocker",))
+        assert started.wait(10)
+        message = self.TaskMessage(
+            name, args=("held",), kwargs={}, stamped_headers=["tenant"], stamps={"tenant": "acme"}
+        )
+        req = Request(message, app=self.app, on_ack=Mock(), on_reject=Mock())
+        storing_threads = []
+        mark_as_revoked = type(req.task.backend).mark_as_revoked
+
+        def store(*args, **kwargs):
+            storing_threads.append(threading.current_thread())
+            return mark_as_revoked(*args, **kwargs)
+
+        with patch.object(type(req.task.backend), "mark_as_revoked", autospec=True, side_effect=store):
+            with collect_signal(signals.task_revoked) as revoked:
+                req.execute_using_pool(pool)
+                worker_state.task_reserved(req)
+                assert kind == "sync" or wait_until(lambda: req._apply_result()._task)
+                revoke(req, pool)
+                self.release.set()
+                last = Recorder()
+                self.apply(pool, name, last, args=("last",))
+                assert last.done.wait(10)
+                assert wait_until(lambda: self.meta(req.id)["status"] == states.REVOKED)
+
+        assert ran == ["blocker", "last"]
+        assert len(revoked) == 1
+        assert revoked[0]["expired"] is (revoke is let_expire)
+        req.on_ack.assert_called_once()
+        assert req not in worker_state.reserved_requests
+        assert not {worker._thread for worker in pool._loop_workers} & set(storing_threads)
+        gc.collect()
+        assert "never retrieved" not in caplog.text
+
+
 class test_sync_task_termination(AioPoolCase):
     def setup_method(self):
         super().setup_method()
@@ -1019,6 +1115,18 @@ class test_sync_task_termination(AioPoolCase):
         assert self.meta(next_id)["result"] == "ok"
 
 
+class test_trace_of_a_closed_loop:
+    def test_ends_without_a_report(self):
+        @types.coroutine
+        def tracer(*args):
+            yield
+
+        traced = TaskPool._trace(tracer, "id", (), {}, {})
+        traced.send(None)
+
+        traced.close()
+
+
 class test_async_task_time_limits(AioPoolCase):
     def test_a_hard_limit_still_fires_after_a_soft_one(self):
         soft_seen = threading.Event()
@@ -1040,6 +1148,28 @@ class test_async_task_time_limits(AioPoolCase):
         assert rec.timeouts == [(False, 0.6)]
         assert rec.results == []
         assert rec.failures == []
+
+    def test_no_limit_lands_while_the_result_is_stored(self):
+        @self.app.task(name="aio.stores_slowly", shared=False)
+        async def stores_slowly():
+            return "ok"
+
+        backend_cls = type(self.app.backend)
+        store = backend_cls.amark_as_done
+
+        async def slow_store(backend, *args, **kwargs):
+            await asyncio.sleep(0.5)
+            return await store(backend, *args, **kwargs)
+
+        pool = self.start_pool()
+        rec = Recorder()
+        with patch.object(backend_cls, "amark_as_done", slow_store):
+            task_id = self.apply(pool, "aio.stores_slowly", rec, soft_timeout=0.2, timeout=0.3)
+            assert rec.done.wait(10)
+
+        assert rec.result[0] == 0
+        assert rec.timeouts == []
+        assert self.meta(task_id)["status"] == states.SUCCESS
 
     def test_a_limit_passing_during_the_errbacks_does_not_fail_the_task_again(self):
         called = []
@@ -1276,7 +1406,7 @@ class test_flush(AioPoolCase):
 
 
 class test_async_task_exits(AioPoolCase):
-    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt])
+    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt, CustomBaseException])
     def test_a_task_exiting_leaves_its_loop_worker_running(self, exc_type):
         @self.app.task(name="aio.exiting", shared=False)
         async def exiting():
@@ -1323,7 +1453,9 @@ class test_async_task_exits(AioPoolCase):
             worker_state.should_stop = None
             worker_state.should_terminate = None
 
-    @pytest.mark.parametrize(("exc", "expected_stop"), [(SystemExit(), None), (WorkerShutdown(3), 3)])
+    @pytest.mark.parametrize(
+        ("exc", "expected_stop"), [(SystemExit(), None), (WorkerShutdown(3), 3), (CustomBaseException(), None)]
+    )
     def test_a_task_exiting_after_it_succeeded_is_reported_as_succeeded(self, exc, expected_stop):
         def exit_on_success(self, retval, task_id, args, kwargs):
             raise exc
@@ -1372,7 +1504,7 @@ class test_async_task_exits(AioPoolCase):
 
 
 class test_sync_task_exits(AioPoolCase):
-    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt])
+    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt, CustomBaseException])
     def test_a_task_exiting_is_reported_as_worker_lost(self, exc_type):
         @self.app.task(name="sync.exiting", shared=False)
         def exiting():
@@ -1385,7 +1517,9 @@ class test_sync_task_exits(AioPoolCase):
         assert isinstance(rec.failure, WorkerLostError)
         assert rec.results == []
 
-    @pytest.mark.parametrize(("exc", "expected_stop"), [(SystemExit(), None), (WorkerShutdown(3), 3)])
+    @pytest.mark.parametrize(
+        ("exc", "expected_stop"), [(SystemExit(), None), (WorkerShutdown(3), 3), (CustomBaseException(), None)]
+    )
     def test_a_task_exiting_after_it_succeeded_is_reported_as_succeeded(self, exc, expected_stop):
         def exit_on_success(self, retval, task_id, args, kwargs):
             raise exc
@@ -1492,26 +1626,31 @@ class test_sync_task_time_limits(AioPoolCase):
         assert rec.results == []
         assert rec.failures == []
 
-    def test_a_soft_limit_does_not_land_while_the_result_is_stored(self):
+    def test_no_limit_lands_while_the_result_is_stored(self):
         @self.app.task(name="sync.stores_slowly", shared=False)
         def stores_slowly():
             return "ok"
 
         backend_cls = type(self.app.backend)
         store = backend_cls.mark_as_done
+        stuck = []
 
         def slow_store(backend, *args, **kwargs):
             for _ in range(50):
                 time.sleep(0.01)
+            stuck.append(pool.stuck_threads)
             return store(backend, *args, **kwargs)
 
         pool = self.start_pool(sync_workers=1)
+        pool.stuck_thread_grace = 0.05
         rec = Recorder()
         with patch.object(backend_cls, "mark_as_done", slow_store):
-            task_id = self.apply(pool, "sync.stores_slowly", rec, soft_timeout=0.2)
+            task_id = self.apply(pool, "sync.stores_slowly", rec, soft_timeout=0.2, timeout=0.3)
             assert rec.done.wait(10)
 
         assert rec.result[0] == 0
+        assert rec.timeouts == []
+        assert stuck == [0]
         assert self.meta(task_id)["status"] == states.SUCCESS
 
     def test_a_soft_limit_does_not_land_in_the_next_task(self):
@@ -1691,6 +1830,20 @@ class test_SyncJob:
 
         inject.assert_not_called()
 
+    def test_a_task_that_ends_before_its_body_can_no_longer_time_out(self):
+        job = self.started_job()
+        job.close()
+
+        assert from_another_thread(job.expire) is True
+        assert not job.timed_out
+
+    def test_a_task_that_timed_out_before_its_body_hears_of_it_as_it_ends(self):
+        job = self.started_job()
+        assert from_another_thread(job.expire) is True
+
+        with pytest.raises(_TaskTimedOut):
+            job.close()
+
     @pytest.mark.parametrize("end", ["close", "finish"])
     def test_an_interrupt_that_has_not_landed_is_dropped(self, inject, end):
         job = self.started_job()
@@ -1752,27 +1905,36 @@ class test_AsyncApplyResult:
         job = AsyncApplyResult(worker, "job-id", Mock(name="on_done"))
         task = Mock(name="task")
         job.attach(task)
+        job.start()
 
         job.terminate()
 
         worker.cancel_task.assert_called_once_with(task)
         task.cancel.assert_not_called()
 
-    def test_a_job_terminated_before_it_starts_is_cancelled_on_arrival(self):
+    @pytest.mark.parametrize("attached", [False, True])
+    def test_a_job_terminated_before_it_starts_is_left_to_its_request(self, attached):
         worker = Mock(name="worker")
         job = AsyncApplyResult(worker, "job-id", Mock(name="on_done"))
-        job.terminate()
-
         task = Mock(name="task")
-        job.attach(task)
+        if attached:
+            job.attach(task)
+        assert job.terminate() is True
+        if not attached:
+            job.attach(task)
 
-        task.cancel.assert_called_once_with()
+        task.cancel.assert_not_called()
+        worker.cancel_task.assert_not_called()
+        assert job.start()
+        job.terminate()
+        worker.cancel_task.assert_called_once_with(task)
 
     def test_terminating_twice_cancels_once(self):
         worker = Mock(name="worker")
         job = AsyncApplyResult(worker, "job-id", Mock(name="on_done"))
         task = Mock(name="task")
         job.attach(task)
+        job.start()
 
         job.terminate()
         job.cancel()

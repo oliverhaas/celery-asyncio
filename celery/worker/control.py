@@ -286,7 +286,8 @@ def _revoke(state, task_ids, terminate=False, signal=None, **kwargs):
     size = len(task_ids)
     terminated = set()
 
-    worker_state.revoked.update(task_ids)
+    with worker_state._lock:
+        worker_state.revoked.update(task_ids)
 
     requests_by_id = {request.id: request for request in _find_requests_by_id(task_ids)}
     # A running task reports its own result when it finishes (upstream a6bc479c5).
@@ -458,7 +459,8 @@ def hello(state, from_node, revoked=None, **kwargs):
         if revoked:
             worker_state.merge_revoked(revoked)
         # Do not send expired items to the other worker.
-        worker_state.revoked.purge()
+        with worker_state._lock:
+            worker_state.revoked.purge()
         return {
             # The ids only, oldest first, see merge_revoked().
             "revoked": list(worker_state.revoked),

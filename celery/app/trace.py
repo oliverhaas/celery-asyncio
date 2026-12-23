@@ -738,10 +738,12 @@ def build_tracer(
                             # run, so their presence means the callbacks did go
                             # out and re-sending them would duplicate. Needs a
                             # backend storing extended metadata to be visible.
+                            # A task without a trail stores no children, and
+                            # its callbacks go out before SUCCESS is stored.
                             _children = _meta.get("children")
                             _callbacks = task_request.callbacks
                             _chain = task_request.chain
-                            if (_callbacks or _chain) and not _children:
+                            if (_callbacks or _chain) and task.trail and not _children:
                                 _dispatch_callbacks_and_chain(
                                     _meta.get("result"),
                                     _callbacks,
@@ -750,6 +752,16 @@ def build_tracer(
                                     root_id=_root_id,
                                     priority=_priority,
                                 )
+                            if task_request.chord:
+                                # Its part is counted after SUCCESS is stored,
+                                # and a part that comes twice counts once.
+                                push_task(task)
+                                push_request(task_request)
+                                try:
+                                    task.backend.on_chord_part_return(task_request, SUCCESS, _meta.get("result"))
+                                finally:
+                                    pop_task()
+                                    pop_request()
                             successful_requests.add(task_request.id)
                         except MemoryError:
                             raise
@@ -771,6 +783,9 @@ def build_tracer(
             root_id = task_request.root_id or uuid
             task_priority = task_request.delivery_info.get("priority") if inherit_parent_priority else None
             push_request(task_request)
+            # An eager call inherits the context of the task that made it.
+            body_window = None if eager else sync_body_window.get()
+            outcome = None if eager else task_outcome.get()
             try:
                 # -*- PRE -*-
                 refusal = None
@@ -780,6 +795,8 @@ def build_tracer(
                     )
                 loader_task_init(uuid, task)
                 if track_started and refusal is None:
+                    not_after = _started_not_after(task, task_request, time_start)
+                    started_token = _store_retry.set((_STORE_RETRY_TIMEOUT, not_after))
                     try:
                         task.backend.store_result(
                             uuid,
@@ -788,6 +805,9 @@ def build_tracer(
                             request=task_request,
                         )
                     except Exception as exc:
+                        # What is reported now is the outcome, and the time limit must not report another.
+                        if body_window is not None:
+                            body_window.close()
                         # The body has not run, and an acks_late message is still unacked: requeue it.
                         if task.acks_late and task.backend._store_error_safe_to_retry(exc):
                             logger.warning(
@@ -798,11 +818,10 @@ def build_tracer(
                             )
                             raise Reject(exc, requeue=True) from exc
                         raise
+                    finally:
+                        _store_retry.reset(started_token)
 
                 # -*- TRACE -*-
-                # An eager call inherits the context of the task that made it.
-                body_window = None if eager else sync_body_window.get()
-                outcome = None if eager else task_outcome.get()
                 try:
                     # Stores the task makes itself, such as update_state(), fail fast, and its
                     # publishes keep their own retry policy.
@@ -984,10 +1003,9 @@ def build_tracer(
         return _trace_task
 
     def trace_task(uuid, args, kwargs, request=None):
-        # The task's stores wait out a short backend outage, but stop before its time limit,
-        # and the publishes of its callbacks do not retry forever.
-        not_after = _store_retry_not_after(task, request)
-        token = _store_retry.set((_STORE_RETRY_TIMEOUT, not_after))
+        # The task's stores wait out a short backend outage, and the publishes of its callbacks
+        # do not retry forever.
+        token = _store_retry.set((_STORE_RETRY_TIMEOUT, None))
         publish_token = _callback_publish_retry.set(True)
         try:
             return _trace_task(uuid, args, kwargs, request)
@@ -1176,10 +1194,12 @@ def build_async_tracer(
                             # run, so their presence means the callbacks did go
                             # out and re-sending them would duplicate. Needs a
                             # backend storing extended metadata to be visible.
+                            # A task without a trail stores no children, and
+                            # its callbacks go out before SUCCESS is stored.
                             _children = _meta.get("children")
                             _callbacks = task_request.callbacks
                             _chain = task_request.chain
-                            if (_callbacks or _chain) and not _children:
+                            if (_callbacks or _chain) and task.trail and not _children:
                                 await _adispatch_callbacks_and_chain(
                                     _meta.get("result"),
                                     _callbacks,
@@ -1188,6 +1208,16 @@ def build_async_tracer(
                                     root_id=_root_id,
                                     priority=_priority,
                                 )
+                            if task_request.chord:
+                                # Its part is counted after SUCCESS is stored,
+                                # and a part that comes twice counts once.
+                                push_task(task)
+                                push_request(task_request)
+                                try:
+                                    await task.backend.aon_chord_part_return(task_request, SUCCESS, _meta.get("result"))
+                                finally:
+                                    pop_task()
+                                    pop_request()
                             successful_requests.add(task_request.id)
                         except MemoryError:
                             raise
@@ -1209,6 +1239,9 @@ def build_async_tracer(
             root_id = task_request.root_id or uuid
             task_priority = task_request.delivery_info.get("priority") if inherit_parent_priority else None
             push_request(task_request)
+            # An eager call inherits the context of the task that made it.
+            body_done = None if eager else async_body_done.get()
+            outcome = None if eager else task_outcome.get()
             try:
                 # -*- PRE -*-
                 refusal = None
@@ -1218,6 +1251,8 @@ def build_async_tracer(
                     )
                 loader_task_init(uuid, task)
                 if track_started and refusal is None:
+                    not_after = _started_not_after(task, task_request, time_start)
+                    started_token = _store_retry.set((_STORE_RETRY_TIMEOUT, not_after))
                     try:
                         await task.backend.astore_result(
                             uuid,
@@ -1226,6 +1261,9 @@ def build_async_tracer(
                             request=task_request,
                         )
                     except Exception as exc:
+                        # What is reported now is the outcome, and the time limit must not report another.
+                        if body_done is not None:
+                            body_done()
                         # The body has not run, and an acks_late message is still unacked: requeue it.
                         if task.acks_late and task.backend._store_error_safe_to_retry(exc):
                             logger.warning(
@@ -1236,11 +1274,10 @@ def build_async_tracer(
                             )
                             raise Reject(exc, requeue=True) from exc
                         raise
+                    finally:
+                        _store_retry.reset(started_token)
 
                 # -*- TRACE -*-
-                # An eager call inherits the context of the task that made it.
-                body_done = None if eager else async_body_done.get()
-                outcome = None if eager else task_outcome.get()
                 try:
                     # Stores the task makes itself, such as update_state(), fail fast, and its
                     # publishes keep their own retry policy.
@@ -1420,8 +1457,7 @@ def build_async_tracer(
         return _trace_task_async
 
     async def trace_task_async(uuid, args, kwargs, request=None):
-        not_after = _store_retry_not_after(task, request)
-        token = _store_retry.set((_STORE_RETRY_TIMEOUT, not_after))
+        token = _store_retry.set((_STORE_RETRY_TIMEOUT, None))
         publish_token = _callback_publish_retry.set(True)
         try:
             return await _trace_task_async(uuid, args, kwargs, request)
@@ -1432,11 +1468,14 @@ def build_async_tracer(
     return trace_task_async
 
 
-def _store_retry_not_after(task, request):
-    """Return the :func:`time.monotonic` time the task's stores stop retrying by, or None."""
-    hard, soft = (request.get("timelimit") if request else None) or (None, None)
-    limit = soft or task.soft_time_limit or hard or task.time_limit
-    return time.monotonic() + limit - _STORE_RETRY_LIMIT_MARGIN if limit else None
+def _started_not_after(task, request, time_start):
+    """Return the :func:`time.monotonic` time to stop retrying the store of STARTED by, or None.
+
+    At its hard limit another thread reports the task, and a STARTED stored later would replace that.
+    """
+    hard, soft = request.timelimit or (None, None)
+    limits = [limit for limit in (hard or task.time_limit, soft or task.soft_time_limit) if limit]
+    return time_start + min(limits) - _STORE_RETRY_LIMIT_MARGIN if limits else None
 
 
 def trace_task(task, uuid, args, kwargs, request=None, **opts):

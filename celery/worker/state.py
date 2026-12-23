@@ -131,7 +131,8 @@ def merge_revoked(task_ids):
             sends, whose stamps are ignored.
     """
     if task_ids:
-        revoked.update(list(task_ids))
+        with _lock:
+            revoked.update(list(task_ids))
 
 
 should_stop: int | bool | None = None
@@ -323,11 +324,13 @@ class Persistent:
         return d
 
     def _sync_with(self, d):
-        self._revoked_tasks.purge()
+        with _lock:
+            self._revoked_tasks.purge()
+            revoked = self._dumps(self._revoked_tasks)
         d.update(
             {
                 "__proto__": 3,
-                "zrevoked": self.compress(self._dumps(self._revoked_tasks)),
+                "zrevoked": self.compress(revoked),
                 "clock": self.clock.forward() if self.clock else 0,
             }
         )

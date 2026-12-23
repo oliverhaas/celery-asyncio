@@ -256,6 +256,12 @@ acknowledged late; without `task_acks_late` the message is already gone by the
 time the task runs. The per-task attributes `acks_on_failure` and
 `acks_on_timeout` override the app setting.
 
+A task that goes back into the queue after its hard time limit is not stored as
+failed, and its errbacks and `task_failure` do not run, because the task runs
+again. A task that exceeds the limit on each run goes back each time, until the
+[redelivery limit](#redelivery-limit) drops its message. A classic queue on
+RabbitMQ has no such limit and repeats the task for ever.
+
 ### Redelivery limit
 
 A message that comes back again and again, for example because its task ends the
