@@ -12,6 +12,7 @@ from celery.bin.base import (
     CeleryCommand,
     CeleryOption,
     handle_preload_options,
+    handle_remote_command_error,
 )
 
 
@@ -48,16 +49,19 @@ from celery.bin.base import (
 @handle_preload_options
 def call(ctx, name, args, kwargs, eta, countdown, expires, serializer, queue, exchange, routing_key):
     """Call a task by name."""
-    task_id = ctx.obj.app.send_task(
-        name,
-        args=args,
-        kwargs=kwargs,
-        countdown=countdown,
-        serializer=serializer,
-        queue=queue,
-        exchange=exchange,
-        routing_key=routing_key,
-        eta=eta,
-        expires=expires,
-    ).id
+    try:
+        task_id = ctx.obj.app.send_task(
+            name,
+            args=args,
+            kwargs=kwargs,
+            countdown=countdown,
+            serializer=serializer,
+            queue=queue,
+            exchange=exchange,
+            routing_key=routing_key,
+            eta=eta,
+            expires=expires,
+        ).id
+    except Exception as exc:
+        handle_remote_command_error("call", exc)
     ctx.obj.echo(task_id)

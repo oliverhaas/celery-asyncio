@@ -6,7 +6,13 @@ import asyncio
 
 import click
 
-from celery.bin.base import COMMA_SEPARATED_LIST, CeleryCommand, CeleryOption, handle_preload_options
+from celery.bin.base import (
+    COMMA_SEPARATED_LIST,
+    CeleryCommand,
+    CeleryOption,
+    handle_preload_options,
+    handle_remote_command_error,
+)
 from celery.utils import text
 
 
@@ -74,7 +80,10 @@ def purge(ctx, force, queues, exclude_queues, **kwargs):
                         channel = await conn.channel()
                 return total, failed
 
-        messages, failed = asyncio.run(_purge_all())
+        try:
+            messages, failed = asyncio.run(_purge_all())
+        except Exception as exc:
+            handle_remote_command_error("purge", exc)
 
         for queue, exc in failed:
             ctx.obj.error(f"Cannot purge {queue}: {exc}", fg="red")
