@@ -758,7 +758,7 @@ def test_a_header_return_renews_only_the_parts_that_near_their_expiry(make_app, 
 
 
 def test_chord_claim_reads_parts_atomically_before_expiry(make_app, monkeypatch):
-    app = make_app(result_chord_expires=0.25)
+    app = make_app(result_chord_expires=1)
     backend = app.backend
     group_id = str(uuid.uuid4())
     dispatched = []
@@ -773,7 +773,7 @@ def test_chord_claim_reads_parts_atomically_before_expiry(make_app, monkeypatch)
     orig_restore = backend.restore_group
 
     def slow_restore(gid, cache=True):
-        time.sleep(0.15)
+        time.sleep(1.1)
         return orig_restore(gid, cache=cache)
 
     monkeypatch.setattr(backend, "restore_group", slow_restore)
@@ -784,7 +784,6 @@ def test_chord_claim_reads_parts_atomically_before_expiry(make_app, monkeypatch)
         states.SUCCESS,
         "first",
     )
-    time.sleep(0.18)
     backend.on_chord_part_return(
         Context(id=str(uuid.uuid4()), group=group_id, group_index=1, chord=callback),
         states.SUCCESS,

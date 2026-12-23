@@ -334,7 +334,7 @@ class TestDelayedDelivery:
     async def test_a_message_with_a_distant_eta_waits_until_then(self, connect):
         conn = await connect(requeue_check_interval=0.2, delayed_delivery_threshold=0.5)
         queue = direct_queue()
-        await publish(conn, queue, {"n": 1}, eta=time.time() + 1.5)
+        await publish(conn, queue, {"n": 1}, eta=time.time() + 3)
 
         assert await consume(conn, queue, 1, timeout=0.6) == []
         received = await consume(conn, queue, 1, timeout=5)

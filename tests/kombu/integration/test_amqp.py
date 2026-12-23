@@ -651,15 +651,16 @@ def rabbitmqctl(_rabbitmqctl):
 
 @pytest.fixture
 def _rabbitmqctl():
+    unavailable = pytest.fail if "KOMBU_TEST_RABBITMQ_CONTAINER" in os.environ else pytest.skip
     if shutil.which("docker") is None:
-        pytest.skip("docker is needed to close a connection from the broker side")
+        unavailable("docker is needed to close a connection from the broker side")
     probe = subprocess.run(
         ["docker", "exec", RABBITMQ_CONTAINER, "rabbitmqctl", "status"],
         capture_output=True,
         check=False,
     )
     if probe.returncode != 0:
-        pytest.skip(f"rabbitmqctl is not reachable in container {RABBITMQ_CONTAINER}")
+        unavailable(f"rabbitmqctl is not reachable in container {RABBITMQ_CONTAINER}")
 
 
 class TestTransportOptions:
