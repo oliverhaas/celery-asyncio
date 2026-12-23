@@ -1689,6 +1689,23 @@ class test_Consumer_TaskQueues(ConsumerTestCase):
 
             assert known in c.app.amqp.queues.consume_from
 
+    async def test_a_queue_the_broker_refuses_costs_no_channel_with_tasks_and_is_forgotten(self):
+        async with KombuConnection("memory://") as conn:
+            c = await self.consumer_on(conn, [])
+            c.connection.transport.driver_type = "amqp"
+            c.connection.channel = AsyncMock()
+            channel = c.connection.channel.return_value.__aenter__.return_value
+            channel.declare_queue.side_effect = ChannelError("PRECONDITION_FAILED")
+            c.task_consumer._channel.declare_queue = AsyncMock()
+
+            with pytest.raises(ChannelError):
+                await c.add_task_queue(self.extra)
+
+            c.task_consumer._channel.declare_queue.assert_not_awaited()
+            assert not c.task_consumer.consuming_from(self.extra)
+            assert self.extra not in c.app.amqp.queues
+            assert self.extra not in c.app.amqp.queues.consume_from
+
     async def test_cancel_task_queue_stops_consuming_from_it(self):
         async with KombuConnection("memory://") as conn:
             c = await self.consumer_on(conn, [])

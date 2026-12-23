@@ -642,9 +642,10 @@ def shutdown(state, msg="Got shutdown from remote", **kwargs):
     ],
     signature="<queue> [exchange [type [routing_key]]]",
 )
-def add_consumer(state, queue, exchange=None, exchange_type=None, routing_key=None, **options):
+async def add_consumer(state, queue, exchange=None, exchange_type=None, routing_key=None, **options):
     """Tell worker(s) to consume from task queue by name."""
-    _schedule(state.consumer.add_task_queue(queue, exchange, exchange_type or "direct", routing_key, **options))
+    # Awaited, so that a queue the broker refuses is not reported as added.
+    await state.consumer.add_task_queue(queue, exchange, exchange_type or "direct", routing_key, **options)
     return ok(f"add consumer {queue}")
 
 
@@ -652,9 +653,9 @@ def add_consumer(state, queue, exchange=None, exchange_type=None, routing_key=No
     args=[("queue", str)],
     signature="<queue>",
 )
-def cancel_consumer(state, queue, **_):
+async def cancel_consumer(state, queue, **_):
     """Tell worker(s) to stop consuming from task queue by name."""
-    _schedule(state.consumer.cancel_task_queue(queue))
+    await state.consumer.cancel_task_queue(queue)
     return ok(f"no longer consuming from {queue}")
 
 

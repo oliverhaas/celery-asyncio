@@ -435,19 +435,16 @@ class test_ControlPanel:
         finally:
             worker_state.reserved_requests.discard(r)
 
-    def test_add__cancel_consumer(self):
-
+    async def test_add__cancel_consumer(self):
         class MockConsumer:
             queues = []
             canceled = []
-            consuming = False
-            hub = Mock(name="hub")
 
             def add_queue(self, queue):
                 self.queues.append(queue.name)
 
             async def consume(self):
-                self.consuming = True
+                pass
 
             async def cancel_by_queue(self, queue):
                 self.canceled.append(queue)
@@ -456,15 +453,15 @@ class test_ControlPanel:
                 return queue in self.queues
 
         consumer = Consumer(self.app)
+        consumer.connection = Mock()
         consumer.task_consumer = MockConsumer()
         panel = self.create_panel(consumer=consumer)
 
-        panel.handle("add_consumer", {"queue": "MyQueue"})
-        assert "MyQueue" in consumer.task_consumer.queues
-        assert consumer.task_consumer.consuming
-        panel.handle("add_consumer", {"queue": "MyQueue"})
-        panel.handle("cancel_consumer", {"queue": "MyQueue"})
-        assert "MyQueue" in consumer.task_consumer.canceled
+        for _ in range(2):
+            assert await panel.dispatch("add_consumer", {"queue": "MyQueue"}) == {"ok": "add consumer MyQueue"}
+        assert consumer.task_consumer.queues == ["MyQueue"]
+        await panel.dispatch("cancel_consumer", {"queue": "MyQueue"})
+        assert consumer.task_consumer.canceled == ["MyQueue"]
 
     def test_revoked(self):
         worker_state.revoked.clear()

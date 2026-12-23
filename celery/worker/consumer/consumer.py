@@ -620,7 +620,8 @@ class Consumer:
     async def add_task_queue(self, queue, exchange=None, exchange_type=None, routing_key=None, **options):
         cset = self.task_consumer
         queues = self.app.amqp.queues
-        if queue in queues:
+        known = queue in queues
+        if known:
             # Re-select, don't just look up: a queue left out of `consume_from`
             # by an earlier cancel is dropped on reconnect (upstream 7f9a6e5d0).
             q = queues.select_add(queues[queue])
@@ -630,10 +631,24 @@ class Consumer:
             q = queues.select_add(
                 queue, exchange=exchange, exchange_type=exchange_type, routing_key=routing_key, **options
             )
-        if not cset.consuming_from(queue):
+        if cset.consuming_from(queue):
+            return
+        try:
+            if self.connection.transport.driver_type == "amqp":
+                # A broker that refuses a declaration closes the channel, and the
+                # tasks in hand could not be acknowledged on the next one.
+                async with await self.connection.channel() as channel:
+                    await q.declare(channel)
             cset.add_queue(q)
             await cset.consume()
-            info("Started consuming from %s", queue)
+        except Exception:
+            # Every restart of the consumer would ask for the queue again.
+            queues.deselect(queue)
+            if not known:
+                queues.pop(q.name, None)
+            await cset.cancel_by_queue(q.name)
+            raise
+        info("Started consuming from %s", queue)
 
     async def cancel_task_queue(self, queue):
         info("Canceling queue %s", queue)
