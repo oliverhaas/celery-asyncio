@@ -82,6 +82,12 @@ async def retrying_task(self, url):
         raise self.retry(countdown=5)
 ```
 
+## Many calls in one task
+
+`task.map()` and `task.starmap()` call the task several times in one message, and `task.chunks()` does so in one message for each chunk. As in Celery, the calls of a message run one after the other, also for an async task. They share an event loop in a sync worker thread, not the loop of the loop worker. For calls that run at the same time, or that use a connection of the loop worker, send a `group`.
+
+A `self.retry()` in one of the calls sends the rest of the message again: that call, and those that did not run yet. The results so far are kept. The hooks of the task do not run for the calls.
+
 ## Delayed and scheduled tasks
 
 ```python

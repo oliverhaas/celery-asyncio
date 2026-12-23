@@ -1,9 +1,11 @@
-from unittest.mock import Mock, patch
+import asyncio
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
 from celery import chord, group
 from celery.app import builtins
+from celery.exceptions import Replaced, Retry
 from celery.utils.functional import pass1
 
 
@@ -70,6 +72,65 @@ class test_starmap(BuiltinsCase):
         assert res, [4, 16 == 64]
 
 
+class test_items_of_map_and_starmap(BuiltinsCase):
+    @pytest.mark.parametrize("name, items", [("celery.map", [1, 2, 3]), ("celery.starmap", [(1,), (2,), (3,)])])
+    def test_async_items_run_one_after_the_other(self, name, items):
+        steps = []
+
+        @self.app.task(shared=False)
+        async def double(x):
+            steps.append(f"start {x}")
+            await asyncio.sleep(0)
+            steps.append(f"end {x}")
+            return x * 2
+
+        assert self.app.tasks[name].apply((double.s(), items)).get() == [2, 4, 6]
+        assert steps == ["start 1", "end 1", "start 2", "end 2", "start 3", "end 3"]
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_a_retry_runs_only_the_items_that_are_not_done(self, is_async):
+        runs = []
+
+        def flaky(self_, x):
+            runs.append((x, self_.request.retries))
+            if x == 2 and self_.request.retries < 2:
+                raise self_.retry(countdown=0)
+            return x
+
+        async def aflaky(self_, x):
+            return flaky(self_, x)
+
+        task = self.app.task(aflaky if is_async else flaky, bind=True, shared=False)
+
+        assert self.app.tasks["celery.map"].apply((task.s(), [1, 2, 3])).get() == [1, 2, 3]
+        assert runs == [(1, 0), (2, 0), (2, 1), (2, 2), (3, 0)]
+
+    def test_a_worker_without_batches_can_run_a_retried_batch(self):
+        @self.app.task(bind=True, shared=False)
+        def retrying(self_, x):
+            raise self_.retry(countdown=0)
+
+        xmap = self.app.tasks["celery.map"]
+        xmap.push_request(id="the-id", called_directly=False)
+        try:
+            with pytest.raises(Retry) as retry:
+                xmap.run(retrying.s(), [1, 2])
+        finally:
+            xmap.pop_request()
+
+        kwargs = retry.value.sig.kwargs
+        assert kwargs == {"task": ANY, "it": [1, 2]}
+        assert kwargs["task"]["task"] == retrying.name
+
+    def test_an_item_out_of_retries_fails_the_batch_with_its_error(self):
+        @self.app.task(bind=True, shared=False, max_retries=1)
+        def failing(self_, x):
+            raise self_.retry(exc=KeyError(x), countdown=0)
+
+        with pytest.raises(KeyError, match="1"):
+            self.app.tasks["celery.map"].apply((failing.s(), [1, 2])).get()
+
+
 class test_chunks(BuiltinsCase):
     @patch("celery.canvas.chunks.apply_chunks")
     def test_run(self, apply_chunks):
@@ -84,6 +145,25 @@ class test_chunks(BuiltinsCase):
             1,
         )
         apply_chunks.assert_called()
+
+    def test_the_next_task_gets_the_results_of_the_chunks(self):
+        received = []
+
+        @self.app.task(shared=False)
+        def next_task(results):
+            received.append(results)
+
+        chunks = self.app.tasks["celery.chunks"]
+        chunks.push_request(id="chunks-id", callbacks=[next_task.s()], called_directly=False)
+        try:
+            with patch("celery.app.task._publish_from_any_context") as publish, pytest.raises(Replaced):
+                chunks(self.add.s(), [(1, 1), (2, 2), (3, 3)], 2)
+        finally:
+            chunks.pop_request()
+
+        self.app.conf.task_always_eager = True
+        publish.call_args.args[0].apply()
+        assert received == [[[2, 4], [6]]]
 
 
 class test_group(BuiltinsCase):

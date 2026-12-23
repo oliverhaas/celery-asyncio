@@ -158,8 +158,10 @@ def get_actual_ignore_result(task, req):
 class Context:
     """Task request variables (Task.request)."""
 
+    _batch_item = False  # see celery.app.builtins
     _children = None  # see property
     _eager_chord_added = None  # see Task.add_to_chord
+    _max_retries = None  # what Task.retry was called with
     _protected = 0
     _retries_used_up = False  # see Task.retry
     args = None
@@ -319,6 +321,9 @@ class Task:
     #: Maximum number of retries before giving up.  If set to :const:`None`,
     #: it will **never** stop retrying.
     max_retries = 3
+
+    #: Maximum number of retries for :attr:`autoretry_for`, instead of :attr:`max_retries`.
+    override_max_retries = None
 
     #: Default time in seconds before a retry of the task should be
     #: executed.  3 minutes by default.
@@ -1093,16 +1098,18 @@ class Task:
         """
         request = self.request
         retries = request.retries + 1
-        if max_retries is not None:
-            self.override_max_retries = max_retries
-        max_retries = self.max_retries if max_retries is None else max_retries
 
         # Not in worker or emulated by (apply/always_eager),
         # so just raise the original exception.
-        if request.called_directly:
+        if request.called_directly and not request._batch_item:
             # raises orig stack if PyErr_Occurred,
             # and augments with exc' if that argument is defined.
             raise_with_context(exc or Retry("Task can be retried", None))
+
+        if max_retries is None:
+            max_retries = self.max_retries
+        else:
+            request._max_retries = max_retries
 
         if not eta and countdown is None:
             countdown = self.default_retry_delay
@@ -1162,6 +1169,9 @@ class Task:
             )
 
         ret = Retry(exc=exc, when=eta or countdown, is_eager=is_eager, sig=S)
+        if request._batch_item:
+            # The batch is retried instead, whatever `throw` says.
+            raise ret
         return S, ret, is_eager
 
     async def aretry(

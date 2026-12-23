@@ -5,7 +5,13 @@
 The built-in tasks are always available in all app instances.
 """
 
-from celery._state import connect_on_app_finalize
+import asyncio
+from collections import deque
+from contextlib import contextmanager
+from datetime import datetime
+
+from celery._state import _task_stack, connect_on_app_finalize
+from celery.exceptions import Retry
 from celery.utils.log import get_logger
 
 __all__ = ()
@@ -163,26 +169,102 @@ def add_unlock_chord_task(app):
     return unlock_chord
 
 
+class _Batch:
+    """The items of a celery.map or celery.starmap task, called one after the other."""
+
+    #: What the options of an item's retry say about the item itself.
+    ITEM_OPTIONS = frozenset({"retries", "ignore_result", "replaced_task_nesting"})
+
+    #: The key in the signature of the task for what the runs before did. A worker that
+    #: does not know it, such as one of Celery, runs all items again.
+    STATE = "batch"
+
+    def __init__(self, batch, sig, it, to_args):
+        from celery.canvas import signature
+
+        self.batch = batch
+        self.sig = signature(sig, app=batch.app)
+        self.task = self.sig.type
+        self.items = list(it)
+        self.to_args = to_args
+        #: The results so far, and the args, kwargs and number of retries of the item that asked for a retry.
+        self.results, self.retry = self.sig.get(self.STATE) or ([], None)
+        self.left = deque(self.items[len(self.results) + (self.retry is not None) :])
+
+    def run(self):
+        while self._next_item():
+            with self._item_request():
+                result = self.task(*self.args, **self.kwargs)
+                if not asyncio.iscoroutine(result):
+                    self.results.append(result)
+                    continue
+            # The tracer runs it, so all items of an async task share one loop.
+            return self._arun(result)
+        return self.results
+
+    async def _arun(self, coroutine):
+        with self._item_request():
+            self.results.append(await coroutine)
+        while self._next_item():
+            with self._item_request():
+                self.results.append(await self.task(*self.args, **self.kwargs))
+        return self.results
+
+    def _next_item(self):
+        if self.retry is not None:
+            (self.args, self.kwargs, self.retries), self.retry = self.retry, None
+        elif self.left:
+            self.args, self.kwargs, self.retries = self.to_args(self.left.popleft()), {}, 0
+        else:
+            return False
+        return True
+
+    @contextmanager
+    def _item_request(self):
+        """Give the item a request, and turn its retry into one of the batch with the items that are left."""
+        _task_stack.push(self.task)
+        self.task.push_request(args=self.args, kwargs=self.kwargs, retries=self.retries, _batch_item=True)
+        try:
+            yield
+            return
+        except Retry as exc:
+            if exc.sig is None:
+                raise
+            retry = exc
+        finally:
+            self.task.pop_request()
+            _task_stack.pop()
+        options = {k: v for k, v in retry.sig.options.items() if v is not None and k not in self.ITEM_OPTIONS}
+        options["eta" if isinstance(retry.when, datetime) else "countdown"] = retry.when
+        raise self.batch.retry(
+            args=(),
+            kwargs={
+                "task": {
+                    **self.sig,
+                    self.STATE: (self.results, (retry.sig.args, retry.sig.kwargs, self.retries + 1)),
+                },
+                "it": self.items,
+            },
+            exc=retry.exc,
+            **options,
+        )
+
+
 @connect_on_app_finalize
 def add_map_task(app):
-    from celery.canvas import signature
-
-    @app.task(name="celery.map", shared=False, lazy=False)
-    def xmap(task, it):
-        task = signature(task, app=app).type
-        return [task(item) for item in it]
+    # An item counts its own retries.
+    @app.task(name="celery.map", bind=True, max_retries=None, shared=False, lazy=False)
+    def xmap(self, task, it):
+        return _Batch(self, task, it, lambda item: (item,)).run()
 
     return xmap
 
 
 @connect_on_app_finalize
 def add_starmap_task(app):
-    from celery.canvas import signature
-
-    @app.task(name="celery.starmap", shared=False, lazy=False)
-    def xstarmap(task, it):
-        task = signature(task, app=app).type
-        return [task(*item) for item in it]
+    @app.task(name="celery.starmap", bind=True, max_retries=None, shared=False, lazy=False)
+    def xstarmap(self, task, it):
+        return _Batch(self, task, it, tuple).run()
 
     return xstarmap
 
@@ -191,8 +273,11 @@ def add_starmap_task(app):
 def add_chunk_task(app):
     from celery.canvas import chunks as _chunks
 
-    @app.task(name="celery.chunks", shared=False, lazy=False)
-    def chunks(task, it, n):
+    @app.task(name="celery.chunks", bind=True, shared=False, lazy=False)
+    def chunks(self, task, it, n):
+        if self.request.chain or self.request.callbacks:
+            # The next task gets the results of the chunks, as a GroupResult cannot be sent to it.
+            return self.replace(_chunks(task, it, n, app=self.app).group())
         return _chunks.apply_chunks(task, it, n)
 
     return chunks

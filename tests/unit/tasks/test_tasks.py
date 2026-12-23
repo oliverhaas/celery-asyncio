@@ -748,6 +748,23 @@ class test_task_retries(TasksCase):
 
         assert task.iterations == 1
 
+    def test_a_limit_given_to_retry_does_not_count_for_later_runs(self):
+        runs = []
+
+        @self.app.task(bind=True, shared=False, autoretry_for=(KeyError,), max_retries=1)
+        def task(self_, limit=None):
+            runs.append(self_.request.retries)
+            if limit is None:
+                raise KeyError("foo")
+            if not self_.request.retries:
+                raise self_.retry(max_retries=limit, countdown=0)
+
+        task.apply((5,)).get()
+        runs.clear()
+        task.apply()
+
+        assert runs == [0, 1]
+
     def test_autoretry_backoff_does_not_leak_between_attempts(self):
         # retry_kwargs is closed over and shared by every call to the task, so
         # writing the countdown into it let one attempt's backoff leak into the

@@ -32,26 +32,21 @@ def add_autoretry_behaviour(task, **options):
                 maximum=retry_backoff_max,
                 full_jitter=retry_jitter,
             )
-        # Override max_retries
-        if hasattr(task, "override_max_retries"):
-            kwargs["max_retries"] = getattr(task, "override_max_retries", task.max_retries)
+        # The limit that the body gave to its own `retry()` counts for this run too.
+        max_retries = task.request._max_retries
+        if max_retries is None:
+            max_retries = task.override_max_retries
+        if max_retries is not None:
+            kwargs["max_retries"] = max_retries
         return kwargs
-
-    def stop_propagation():
-        if hasattr(task, "override_max_retries"):
-            delattr(task, "override_max_retries")
 
     def raise_retry(exc):
         """Turn a caught exception into the Retry to raise in its place."""
-        ret = task.retry(exc=exc, **attempt_kwargs())
-        stop_propagation()
-        raise ret
+        raise task.retry(exc=exc, **attempt_kwargs())
 
     async def araise_retry(exc):
         """Async version of `raise_retry`, which does not stall the loop."""
-        ret = await task.aretry(exc=exc, **attempt_kwargs())
-        stop_propagation()
-        raise ret
+        raise await task.aretry(exc=exc, **attempt_kwargs())
 
     if autoretry_for and not hasattr(task, "_orig_run"):
         if inspect.iscoroutinefunction(task.run):
