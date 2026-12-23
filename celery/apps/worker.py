@@ -235,7 +235,10 @@ class Worker(WorkController):
 
     def startup_info(self, artlines=True):
         app = self.app
-        concurrency = str(self.pool.info["max-concurrency"])
+        info = self.pool.info
+        concurrency = str(info["max-concurrency"])
+        if "sync-workers" in info:
+            concurrency += f" ({info['loop-workers'] * info['loop-concurrency']} async + {info['sync-workers']} sync)"
         appr = "{}:{:#x}".format(app.main or "__main__", id(app))
         if not isinstance(app.loader, AppLoader):
             loader = qualname(app.loader)

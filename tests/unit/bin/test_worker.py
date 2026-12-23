@@ -115,6 +115,25 @@ def test_pool_sizing_flags_reach_the_worker(flag, attribute, cli_runner: CliRunn
     assert getattr(worker, attribute) == 3
 
 
+@pytest.mark.parametrize("in_the_settings", [False, True])
+def test_a_loop_worker_without_a_slot_is_refused(in_the_settings, cli_runner: CliRunner, restore_app_conf):
+    if in_the_settings:
+        restore_app_conf.conf.worker_loop_concurrency = 0
+    argument = [] if in_the_settings else ["--loop-concurrency", "0"]
+
+    res = cli_runner.invoke(celery, ["-A", "tests.unit.bin.proj.app", "worker", *argument])
+
+    assert res.exit_code == 2, (res, res.output)
+    assert "worker_loop_concurrency must be at least 1" in res.output
+
+
+@pytest.mark.usefixtures("logging_already_set_up")
+def test_the_banner_shows_the_async_and_sync_slots(cli_runner: CliRunner, restore_app_conf):
+    worker = run_worker(cli_runner, ["-c", "1", "--loop-workers", "2", "--sync-workers", "3"])
+
+    assert "concurrency: 23 (20 async + 3 sync) (aio)" in worker.startup_info()
+
+
 @pytest.mark.usefixtures("logging_already_set_up")
 @pytest.mark.parametrize(("argument", "expected"), [("3", 3), ("auto", 11), (" AUTO", 11)])
 def test_the_concurrency_flag_takes_a_number_or_auto(argument, expected, cli_runner: CliRunner, restore_app_conf):

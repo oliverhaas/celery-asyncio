@@ -99,6 +99,15 @@ _DETACH_FLAGS = frozenset({"--detach", "-D"})
 _DETACH_OPTIONS_WITH_VALUE = ("--uid", "--gid")
 
 
+def loop_concurrency_option(ctx, param, value):
+    """Return the option or else the setting. The pool refuses 0 too, but with a traceback."""
+    if value is None:
+        value = ctx.obj.app.conf.worker_loop_concurrency
+    if value < 1:
+        raise click.BadParameter("worker_loop_concurrency must be at least 1")
+    return value
+
+
 def strip_detach_options(argv):
     """Drop the options that must not reach the detached worker.
 
@@ -263,7 +272,7 @@ def exit_now(exitcode):
     "--loop-concurrency",
     type=int,
     cls=CeleryOption,
-    callback=lambda ctx, _, value: value or ctx.obj.app.conf.worker_loop_concurrency,
+    callback=loop_concurrency_option,
     help_group="Pool Options",
     help="Max concurrent async tasks per event loop thread.",
 )

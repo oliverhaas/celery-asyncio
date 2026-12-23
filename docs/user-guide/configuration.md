@@ -329,8 +329,9 @@ The asyncio pool is sized by three settings, not by `worker_concurrency`:
 
 Async task capacity is `worker_loop_workers × worker_loop_concurrency`. Sync tasks
 run in a separate pool of `worker_sync_workers` threads. On Python 3.14t both pools
-run in parallel. The startup banner and `max-concurrency` in `inspect stats` show
-the sum of both. `worker_loop_concurrency` must be at least 1.
+run in parallel. The startup banner shows both, such as `11 (10 async + 1 sync)`,
+and `max-concurrency` in `inspect stats` is their sum. `worker_loop_concurrency`
+must be at least 1.
 
 `worker_concurrency` and `-c` are accepted for compatibility with upstream Celery
 and size the prefetch count, but the asyncio pool does not read them for capacity.
@@ -427,7 +428,8 @@ A task acknowledged late holds its slot while it runs. With `task_acks_late`,
 a prefetch count below what the pool can run at once leaves the rest of the
 pool idle. The count follows the pool's slots unless `-c` is set, so only a
 `-c` below `worker_loop_workers × worker_loop_concurrency + worker_sync_workers`
-can cause it.
+can cause it: with `-c 1` the worker runs 4 tasks at a time, although the banner
+shows the 11 slots of the pool.
 
 A task that waits for its `rate_limit` holds a slot too. A burst of them fills
 the prefetch count, and then tasks without a limit wait as well. Give
