@@ -273,7 +273,8 @@ end the wait, and a worker tries again to store a result. A sync call inside a
 running event loop, such as `result.state` in an async view, blocks the loop, so
 use `await result.aget()` there. The timeout of `get()` cuts short neither a
 connection attempt nor a query, so with a server that vanished it can take 30
-seconds longer. `aget()` keeps to its timeout.
+seconds longer. `aget()` keeps to its timeout. As with the broker, a query of
+async code that gets no answer for 60 seconds fails and ends its connection.
 
 ### Expiry
 
