@@ -124,6 +124,55 @@ Every setting, signal, event, command, option and measured member has a row, or
 a line with a reason in `tests/compat/not_covered_yet.toml`. That list may only
 get shorter. `test_completeness.py` says which classes are measured.
 
+## Fuzzing
+
+The rows only show what somebody thought of. `tests/compat/fuzz/` makes up
+random programs, runs each on both versions and reports what differs. It is not
+part of the test run. Start it before a release, and after changes to messages,
+canvas or serializers:
+
+```console
+uv run --with hypothesis python -m tests.compat.fuzz messages --seed 1
+```
+
+`uv` starts the classic Celery in an environment of its own, as for the
+recording below. Nothing needs a broker or a worker.
+
+| Area | What a program does |
+|---|---|
+| `messages` | sends one task with random queues, routes, settings and options |
+| `canvas` | combines tasks to chains, groups and chords, changes them, then sends them or runs them eagerly |
+| `serialization` | writes a value and a result, which both versions then read |
+
+Without an area, all of them run. `--seconds` is the time for each area,
+`--seed` repeats a run, and `--classic "path/to/python"` takes an environment
+that has Celery already.
+
+Each new difference comes with the smallest program that shows it:
+
+```text
+messages: *.priority: None -> int
+  case     {'settings': {'task_default_priority': 0}, …, 'how': 'send_task'}
+  where    (0, 'priority')
+  classic  None
+  ours     0
+```
+
+First run that program by hand on both versions. Then repair the code, and add a
+row if no row would have shown it. If the difference is meant to be, or is a bug
+of Celery, add its cause to `tests/compat/fuzz/known.py`, so that the next run
+finds what is behind it:
+
+```python
+@known("messages", "task_default_priority is also for send_task()")
+def _(case, path, classic, ours):
+    default = case["settings"].get("task_default_priority")
+    return path[-1:] == ("priority",) and case["how"].startswith("send_task") and classic is None and ours == default
+```
+
+Look at as much as possible there: whatever the function returns true for is
+never shown again. Do not add bugs that are still open.
+
 ## Recording again
 
 After a new release of Celery, put its version into this command. It runs in an
