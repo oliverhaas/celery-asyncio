@@ -89,11 +89,9 @@ if aio_pika is not None:
         # the broker took away, including reopening one whose connection is gone.
         aiormq_exc.ChannelInvalidStateError,
     )
-    _amqp_channel_errors: tuple[type[Exception], ...] = (
-        *_amqp_closed_channel_errors,
-        # A publisher nack: transient, as py-amqp's MessageNacked, so a retry publish retries it.
-        aiormq_exc.DeliveryError,
-    )
+    # Transient, as py-amqp's MessageNacked, so a retry publish retries it.
+    _amqp_nacked_errors: tuple[type[Exception], ...] = (aiormq_exc.DeliveryError,)
+    _amqp_channel_errors: tuple[type[Exception], ...] = (*_amqp_closed_channel_errors, *_amqp_nacked_errors)
     # What the broker answers to the same request each time: 403, 404 and 406.
     _amqp_refused_errors: tuple[type[Exception], ...] = (
         aiormq_exc.ChannelAccessRefused,
@@ -106,6 +104,7 @@ if aio_pika is not None:
 else:
     _amqp_connection_errors = ()
     _amqp_closed_channel_errors = ()
+    _amqp_nacked_errors = ()
     _amqp_channel_errors = ()
     _amqp_refused_errors = ()
     _amqp_resource_locked_errors = ()
@@ -1526,6 +1525,8 @@ class Transport(BaseTransport):
     resource_locked_errors = _amqp_resource_locked_errors
 
     refused_errors = (*_amqp_refused_errors, UnroutableError)
+
+    nacked_errors = _amqp_nacked_errors
 
     def __init__(
         self,

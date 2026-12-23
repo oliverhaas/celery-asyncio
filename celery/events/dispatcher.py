@@ -244,8 +244,13 @@ class EventDispatcher:
         if outcome.cancelled():
             return
         exc = outcome.exception()
-        if exc is not None:
-            self._publish_failed(event, routing_key, exc)
+        if exc is None:
+            return
+        if self.connection and isinstance(exc, self.connection.nacked_errors):
+            # A monitor or another worker is stopping, which deletes its queue. The rest have the event.
+            logger.debug("Event %s missed a queue: %r", routing_key, exc)
+            return
+        self._publish_failed(event, routing_key, exc)
 
     def _publish_failed(self, event, routing_key, exc):
         if self.buffer_while_offline:

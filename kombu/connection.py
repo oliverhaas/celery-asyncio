@@ -735,6 +735,15 @@ class Connection:
         """
         return self._transport_cls.refused_errors
 
+    @property
+    def nacked_errors(self) -> tuple[type[Exception], ...]:
+        """Tuple of exceptions meaning that not every queue took a message.
+
+        A subset of :attr:`channel_errors`. RabbitMQ says so also when one of
+        the queues is being deleted, and the others have the message then.
+        """
+        return self._transport_cls.nacked_errors
+
     def as_uri(self, include_password: bool = False, mask: str = "**") -> str:
         """Return the connection URI, with password masked by default.
 

@@ -398,6 +398,9 @@ class Transport(ABC):
     #: each time, such as a declare that does not fit the existing queue.
     refused_errors: tuple[type[Exception], ...] = (UnroutableError,)
 
+    #: Subset of :attr:`channel_errors` for a message that not every queue took.
+    nacked_errors: tuple[type[Exception], ...] = ()
+
     #: Type of driver (e.g., 'redis', 'memory', 'amqp')
     driver_type: str = "N/A"
 

@@ -5,8 +5,10 @@ import time
 from unittest.mock import Mock, call
 
 import pytest
+from aiormq.exceptions import DeliveryError
 from kombu import Connection
 from kombu.utils.eventloop import default_loop_runner
+from pamqp.commands import Basic
 
 from celery.events import Event
 from celery.events.receiver import CLIENT_CLOCK_SKEW
@@ -17,13 +19,14 @@ class MockProducer:
     """Stand-in for kombu's producer, whose `publish` is a coroutine."""
 
     raise_on_publish = False
+    error = KeyError()
 
     def __init__(self, *args, **kwargs):
         self.sent = []
 
     async def publish(self, msg, *args, **kwargs):
         if self.raise_on_publish:
-            raise KeyError()
+            raise self.error
         self.sent.append(msg)
 
     def close(self):
@@ -77,9 +80,7 @@ class test_EventDispatcher:
     async def test_send(self):
         producer = MockProducer()
         producer.connection = self.app.connection_for_write()
-        connection = Mock()
-        connection.transport.driver_type = "amqp"
-        eventer = self.app.events.Dispatcher(connection, enabled=False, buffer_while_offline=False)
+        eventer = self.app.events.Dispatcher(Connection("amqp://"), enabled=False, buffer_while_offline=False)
         eventer.producer = producer
         eventer.enabled = True
         eventer.send("World War II", ended=True)
@@ -115,8 +116,7 @@ class test_EventDispatcher:
     async def test_flush_sends_only_the_newest_worker_offline(self):
         producer = MockProducer()
         producer.connection = self.app.connection_for_write()
-        connection = Mock(driver_type="amqp")
-        eventer = self.app.events.Dispatcher(connection, enabled=False, buffer_while_offline=True)
+        eventer = self.app.events.Dispatcher(Connection("amqp://"), enabled=False, buffer_while_offline=True)
         eventer.producer = producer
         eventer.enabled = True
         eventer.producer.raise_on_publish = True
@@ -133,7 +133,7 @@ class test_EventDispatcher:
     async def test_send_buffers_what_the_publish_task_failed_to_deliver(self, caplog):
         producer = MockProducer()
         producer.raise_on_publish = True
-        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=True)
+        eventer = self.app.events.Dispatcher(Connection("memory://"), enabled=False, buffer_while_offline=True)
         eventer.producer = producer
         eventer.enabled = True
 
@@ -144,10 +144,24 @@ class test_EventDispatcher:
         assert [routing_key for _, routing_key in eventer._outbound_buffer] == ["task.sent"]
         assert "task.sent buffered" in caplog.text
 
+    async def test_an_event_that_a_deleted_queue_missed_is_not_sent_again(self, caplog):
+        producer = MockProducer()
+        producer.raise_on_publish = True
+        producer.error = DeliveryError(None, Basic.Nack())
+        eventer = self.app.events.Dispatcher(Connection("amqp://"), enabled=False, buffer_while_offline=True)
+        eventer.producer = producer
+        eventer.enabled = True
+
+        eventer.send("worker-offline")
+        await settle()
+
+        assert not eventer._outbound_buffer
+        assert "worker.offline" not in caplog.text
+
     async def test_send_without_buffering_warns_about_the_dropped_event(self, caplog):
         producer = MockProducer()
         producer.raise_on_publish = True
-        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=False)
+        eventer = self.app.events.Dispatcher(Connection("memory://"), enabled=False, buffer_while_offline=False)
         eventer.producer = producer
         eventer.enabled = True
 
@@ -257,7 +271,7 @@ class test_EventDispatcher:
                 sent.append(event["type"])
 
         producer = BlockingProducer()
-        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=False)
+        eventer = self.app.events.Dispatcher(Connection("memory://"), enabled=False, buffer_while_offline=False)
         eventer.producer = producer
         eventer.enabled = True
 
@@ -299,7 +313,7 @@ class test_EventDispatcher:
             finish.wait(5)
             return Event(*args, **kwargs)
 
-        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=False)
+        eventer = self.app.events.Dispatcher(Connection("memory://"), enabled=False, buffer_while_offline=False)
         eventer.producer = RecordingProducer()
         eventer.enabled = True
         publisher = threading.Thread(target=eventer.send, args=("task-sent",), kwargs={"Event": slow_event})
@@ -391,7 +405,7 @@ class test_EventDispatcher:
         # dispatcher retrying against a dead broker is the leak.
         producer = MockProducer()
         producer.raise_on_publish = True
-        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=True)
+        eventer = self.app.events.Dispatcher(Connection("memory://"), enabled=False, buffer_while_offline=True)
         eventer.producer = producer
         eventer.enabled = True
 
@@ -405,7 +419,7 @@ class test_EventDispatcher:
     async def test_publish_without_a_producer_is_a_no_op(self):
         # Stale timers keep calling a closed dispatcher after a reconnect. Each
         # call used to raise AttributeError and land in the buffer.
-        eventer = self.app.events.Dispatcher(Mock(), enabled=False, buffer_while_offline=True)
+        eventer = self.app.events.Dispatcher(Connection("memory://"), enabled=False, buffer_while_offline=True)
         eventer.enabled = True
         eventer.producer = None
 
