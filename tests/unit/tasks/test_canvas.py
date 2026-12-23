@@ -3426,6 +3426,20 @@ class test_chord(CanvasCase):
                 x.apply_async()
             assert [sent.args[1:3] for sent in send_task.call_args_list[:2]] == [((3,), {"y": 5})] * 2
 
+    def test_sending_nested_chords_copies_each_task_a_fixed_number_of_times(self):
+        def copies(depth):
+            c = self.add.s(1, 1)
+            for _ in range(depth):
+                c = chord([c, self.add.s(1, 1)], self.xsum.s(), app=self.app)
+            with (
+                patch.object(Signature, "clone", autospec=True, side_effect=Signature.clone) as clone,
+                patch.object(self.app, "send_task"),
+            ):
+                c.apply_async()
+            return clone.call_count
+
+        assert copies(16) < 3 * copies(8)
+
     @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
     async def test_a_priority_of_none_keeps_that_of_the_body(self, use_async):
         x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.xsum.s().set(priority=7))

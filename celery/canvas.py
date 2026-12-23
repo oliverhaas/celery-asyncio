@@ -2136,6 +2136,9 @@ class group(Signature):
 
     tasks = getitem_property("kwargs.tasks", "Tasks in group.")
 
+    #: True if the tasks are copies that nothing else uses, so sending them does not have to copy them again.
+    _owns_tasks = False
+
     @classmethod
     def from_dict(cls, d, app=None):
         """Create a group signature from a dictionary that represents a group.
@@ -2475,7 +2478,7 @@ class group(Signature):
             if not isinstance(task, CallableSignature):
                 # serialized sigs must be converted to Signature.
                 task = from_dict(task, app=app)
-            elif not isinstance(task, group):
+            elif not isinstance(task, group) and not self._owns_tasks:
                 # local sigs are always of type Signature, and we
                 # clone them to make sure we don't modify the originals.
                 task = task.clone()
@@ -2493,6 +2496,8 @@ class group(Signature):
             elif _is_empty_chain(task):
                 continue
             else:
+                if isinstance(task, _chord):
+                    task._owns_tasks = True
                 if partial_args and not task.immutable:
                     task.args = tuple(partial_args) + tuple(task.args)
                 result = task.freeze(group_id=group_id, root_id=root_id, group_index=index) if freeze else None
@@ -2800,6 +2805,9 @@ class _chord(Signature):
         counter dedupes by task id), restoring at-least-once for the body.
     """
 
+    #: See :class:`group`.
+    _owns_tasks = False
+
     #: True if _chain.prepare_steps() moved the steps after this chord into its body.
     _has_later_steps = False
 
@@ -2983,8 +2991,9 @@ class _chord(Signature):
             body = self._add_body_callbacks(body, dict(self.options, **callbacks))
         tasks = self.tasks
         if isinstance(tasks, group):
-            # A shallow clone: freezing the header clones its tasks.
+            # A shallow clone: freezing the header clones its tasks if needed.
             tasks = Signature.clone(tasks)
+            tasks._owns_tasks = self._owns_tasks
         else:
             # Freezing replaces mutable header lists in place. Copy the list
             # without adding another layer of lookahead to lazy generators.
@@ -3204,7 +3213,10 @@ class _chord(Signature):
 
         header.options["task_id"] = group_id
         # Reattach the callback that _strip_chord_header_links removed before publishing the header.
-        header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)
+        header_result_args = header._freeze_group_tasks(
+            group_id=group_id, chord=body, root_id=root_id, clone=not header._owns_tasks
+        )
+        header._owns_tasks = True
         if not header.tasks and all(body.options.get(key) is None for key in _HEADER_DELAY_OPTIONS):
             # run() sends the body at once, so the delay goes to the body.
             body.options.update(header_delay)
