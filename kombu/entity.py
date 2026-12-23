@@ -432,6 +432,18 @@ class Queue(_MaybeChannelBound):
         return self._repr(f"Queue {self.name} -> {self.exchange!r} -> {self.routing_key}")
 
     @property
+    def _binding_keys(self) -> tuple[str, ...]:
+        """The keys that :meth:`queue_bind` binds with.
+
+        Without a key classic kombu binds with "" and this one always did with the name: both, for the publishers of either.
+        """
+        omitted = self._routing_key_omitted and self.routing_key == self.name
+        # Every binding of a fanout exchange gets everything.
+        if omitted and self.name and self.exchange and self.exchange.type != "fanout":
+            return "", self.name
+        return (self.routing_key,)
+
+    @property
     def can_cache_declaration(self) -> bool:
         """Whether one declaration holds for as long as the channel does.
 
@@ -471,7 +483,8 @@ class Queue(_MaybeChannelBound):
         """Bind the queue to its exchange, at the broker."""
         # Every queue is bound to the default exchange.
         if self.exchange and self.exchange.name:
-            await self.bind_to(self.exchange, self.routing_key, self.binding_arguments, channel=channel)
+            for routing_key in self._binding_keys:
+                await self.bind_to(self.exchange, routing_key, self.binding_arguments, channel=channel)
 
     @must_await
     async def bind_to(
@@ -501,7 +514,8 @@ class Queue(_MaybeChannelBound):
     ) -> None:
         """Undo :meth:`queue_bind`."""
         if self.exchange and self.exchange.name:
-            await self.unbind_from(self.exchange, self.routing_key, arguments, channel=channel)
+            for routing_key in self._binding_keys:
+                await self.unbind_from(self.exchange, routing_key, arguments, channel=channel)
 
     @must_await
     async def unbind_from(

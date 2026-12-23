@@ -19,6 +19,7 @@ __all__ = (
     "SerializationError",
     "SerializerNotInstalled",
     "TimeoutError",
+    "UnroutableError",
     "reraise",
 )
 
@@ -76,6 +77,10 @@ class ConnectionError(KombuError):
 
 class ChannelError(KombuError):
     """Channel error."""
+
+
+class UnroutableError(ChannelError):
+    """The broker returned a `mandatory` message, which reached no queue. The channel is fine."""
 
 
 class InconsistencyError(ConnectionError):

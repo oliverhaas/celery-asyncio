@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from .common import maybe_declare
 from .compression import compress
 from .entity import Exchange, Queue, maybe_delivery_mode
+from .exceptions import UnroutableError
 from .log import get_logger
 from .message import run_callback
 from .serialization import dumps, prepare_accept_content
@@ -165,7 +166,7 @@ class Producer:
             delivery_mode: 1 or "transient", 2 or "persistent". Default is that
                 of the exchange, or else persistent.
             mandatory: Have the broker return a message that it cannot route: it
-                goes to `on_return`, or else raises a ChannelError. For AMQP.
+                goes to `on_return`, or else raises an UnroutableError. For AMQP.
             immediate: Not supported by RabbitMQ since version 3, nor by the other brokers.
             priority: Message priority (0-9).
             content_type: The type of a body that is serialized already, which is
@@ -248,6 +249,8 @@ class Producer:
                 session = self._connection._session if self._use_default_channel else None
                 await attempt()
                 return
+            except UnroutableError:
+                raise  # the answer of a broker that works
             except recoverable as exc:
                 if max_retries is not None and retries >= max_retries:
                     raise
@@ -327,7 +330,7 @@ class Producer:
             content_type, content_encoding, serialized_body = dumps(body, serializer or self.serializer)
         else:
             content_encoding = content_encoding or ("utf-8" if isinstance(body, str) else "binary")
-            serialized_body = body.encode(content_encoding) if isinstance(body, str) else bytes(body)
+            serialized_body = body.encode(content_encoding) if isinstance(body, str) else bytes(memoryview(body))
 
         if compression:
             serialized_body, headers["compression"] = compress(serialized_body, compression)
@@ -445,6 +448,7 @@ class Consumer:
     """
 
     #: What a subclass can define in place of the arguments.
+    callbacks: list[Callable]
     no_ack: bool | None = None
     auto_declare: bool = True
     on_message: Callable | None = None
@@ -472,7 +476,8 @@ class Consumer:
         self._use_default_channel = self._channel is None
         #: The queues to consume from.
         self.queues: list[Queue] = list(maybe_list(queues) or ())
-        self.callbacks: list[Callable] = callbacks or []
+        # The list of the caller itself, who may fill it later.
+        self.callbacks = list(getattr(self, "callbacks", None) or ()) if callbacks is None else callbacks
         # None accepts everything, an empty list nothing.
         self.accept = prepare_accept_content(accept)
         if no_ack is not None:
@@ -671,14 +676,13 @@ class Consumer:
 
     def add_queue(self, queue: Queue) -> Queue:
         """Add a queue to consume from."""
-        if not self.consuming_from(queue):
+        if all(q.name != queue.name for q in self.queues):
             self.queues.append(queue)
         return queue
 
     def consuming_from(self, queue: str | Queue) -> bool:
-        """Check if currently consuming from the given queue."""
-        name = queue if isinstance(queue, str) else queue.name
-        return any(q.name == name for q in self.queues)
+        """Check if currently consuming from the given queue: after :meth:`consume`, until it is cancelled."""
+        return (queue if isinstance(queue, str) else queue.name) in self._consumer_tags
 
     @must_await
     async def cancel_by_queue(self, queue: str | Queue) -> None:

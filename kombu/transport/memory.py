@@ -207,7 +207,7 @@ class Channel(BaseChannel):
         arguments: dict | None = None,
     ) -> None:
         """Bind a queue to an exchange."""
-        binding = (queue, routing_key or queue)
+        binding = (queue, routing_key)
         if binding not in self._bindings[exchange]:
             self._bindings[exchange].append(binding)
 
@@ -219,7 +219,7 @@ class Channel(BaseChannel):
         arguments: dict | None = None,
     ) -> None:
         """Unbind a queue from an exchange."""
-        binding = (queue, routing_key or queue)
+        binding = (queue, routing_key)
         if binding in self._bindings[exchange]:
             self._bindings[exchange].remove(binding)
 

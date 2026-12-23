@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Concatenate
 from .compression import decompress
 from .exceptions import MessageStateError, reraise
 from .serialization import loads, prepare_accept_content
-from .utils.awaiting import AwaitedCoroutine
+from .utils.awaiting import OWN_MODULES, AwaitedCoroutine
 
 if TYPE_CHECKING:
     from .transport.base import Channel
@@ -30,7 +30,10 @@ def _must_await[**P, R](
 
     @wraps(fun)
     def call(self: Message, *args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R]:
-        return AwaitedCoroutine(fun(self, *args, **kwargs), sys._getframe(1), self._dropped)
+        caller = sys._getframe(1)
+        if caller.f_globals.get("__name__", "").startswith(OWN_MODULES):
+            return fun(self, *args, **kwargs)
+        return AwaitedCoroutine(fun(self, *args, **kwargs), caller, self._dropped)
 
     return markcoroutinefunction(call)
 

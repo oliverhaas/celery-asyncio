@@ -39,7 +39,9 @@ Transport Options
   Messages a consumer is working on are held below its ``inflight`` subdirectory
   until they are acknowledged. Those of a process that died go back to their
   queue as soon as another one reads from the directory, at the latest after
-  ten seconds.
+  ten seconds. Hosts that share the directory need a file system whose locks
+  (``flock``) hold between them, or the messages in work of one host are taken
+  for those of a dead process on another.
 * ``data_folder_out`` - directory messages are written to (default: 'data_out').
 * ``store_processed`` - if set to True, acknowledged messages are moved to
   ``processed_folder`` instead of being deleted (default: False).

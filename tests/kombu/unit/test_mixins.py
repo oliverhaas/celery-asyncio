@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from kombu import Connection, Queue
-from kombu.exceptions import ConnectionError
+from kombu.exceptions import ConnectionError, UnroutableError
 from kombu.mixins import ConsumerMixin
 from kombu.utils.json import dumps as json_dumps
 
@@ -125,12 +125,15 @@ class test_ConsumerMixin_run:
         assert called == ["on_connection_revived", "on_consume_ready", "on_iteration", "on_consume_end"]
 
     @pytest.mark.usefixtures("_instant_sleep")
-    async def test_a_programming_error_reaches_the_caller(self):
+    @pytest.mark.parametrize("error", [ValueError("typo in get_consumers"), UnroutableError("reached no queue")])
+    async def test_an_error_that_is_not_of_the_broker_reaches_the_caller(self, error):
         def get_consumers(ConsumerFactory, channel):
-            raise ValueError("typo in get_consumers")
+            worker.should_stop = True
+            raise error
 
-        with pytest.raises(ValueError, match="typo in get_consumers"):
-            await self._worker(get_consumers).run()
+        worker = self._worker(get_consumers)
+        with pytest.raises(type(error)):
+            await worker.run()
 
 
 class test_ConsumerMixin_on_decode_error:

@@ -121,7 +121,7 @@ def _declaration_key(entity: Exchange | Queue) -> tuple:
         return (
             "queue",
             entity.name,
-            entity.routing_key,
+            entity._binding_keys,
             entity.durable,
             entity.exclusive,
             repr(entity.queue_arguments),

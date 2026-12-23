@@ -90,15 +90,18 @@ class test_Exchange:
         # Empty name exchange still goes through declare (transport decides)
         assert any(c[0] == "declare_exchange" for c in mock_channel.calls)
 
-    def test_bind_returns_a_copy_for_the_channel(self):
-        ex = Exchange("test", type="topic")
-        ch = object()
-        bound = ex.bind(ch)
-        assert bound == ex
-        assert bound.is_bound
-        assert bound.channel is ch
-        assert ex(ch).is_bound
-        assert not ex.is_bound
+
+@pytest.mark.parametrize("entity", [Exchange("test", type="topic"), Queue("test", Exchange("ex"))])
+def test_bind_returns_a_copy_for_the_channel(entity):
+    ch = object()
+    bound = entity.bind(ch)
+    assert bound == entity
+    assert bound.channel is ch
+    assert entity(ch).is_bound
+    assert not entity.is_bound
+    if isinstance(entity, Queue):
+        assert bound.exchange.channel is ch
+        assert not entity.exchange.is_bound
 
 
 class test_Queue:
@@ -158,6 +161,23 @@ class test_Queue:
             received = [(await queue.get(channel)).payload for _ in range(3)]
             assert received == ["video", "image", "a.b"]
             assert await queue.get(channel) is None
+
+    @pytest.mark.parametrize("exchange_type", ["direct", "topic"])
+    async def test_a_queue_without_a_routing_key_is_reached_with_none_and_with_its_name(self, exchange_type):
+        exchange = Exchange("ex", type=exchange_type)
+        async with Connection("memory://") as conn:
+            queue = Queue("q", exchange, channel=conn)
+            await queue.declare()
+            producer = conn.Producer(exchange=exchange)
+            for key in ("", "q", "other"):
+                await producer.publish(f"key {key!r}", routing_key=key)
+            assert [(await queue.get()).payload, (await queue.get()).payload] == ["key ''", "key 'q'"]
+            assert await queue.get() is None
+
+            await queue.queue_unbind()
+            for key in ("", "q"):
+                await producer.publish("unbound", routing_key=key)
+            assert await queue.get() is None
 
     def test_the_limits_do_not_end_up_in_the_arguments_of_the_caller(self):
         shared = {"x-queue-mode": "lazy"}
@@ -328,16 +348,6 @@ class test_Queue:
 
         assert rebuilt.as_dict(recurse=True) == queue.as_dict(recurse=True)
         assert vars(rebuilt).keys() == vars(queue).keys()
-
-    def test_bind_returns_a_copy_for_the_channel(self):
-        q = Queue("test", Exchange("ex"))
-        ch = object()
-        bound = q.bind(ch)
-        assert bound == q
-        assert bound.channel is ch
-        assert bound.exchange.channel is ch
-        assert not q.is_bound
-        assert not q.exchange.is_bound
 
 
 class test_binding:

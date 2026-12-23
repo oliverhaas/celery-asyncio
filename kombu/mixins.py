@@ -6,6 +6,7 @@ from functools import partial
 from itertools import count
 from typing import TYPE_CHECKING, Any
 
+from .exceptions import UnroutableError
 from .log import get_logger
 from .messaging import Consumer
 from .utils.awaiting import must_await
@@ -200,6 +201,8 @@ class ConsumerMixin:
                         pass
                 else:
                     await asyncio.sleep(restart_limit.expected_time(_tokens))
+            except UnroutableError:
+                raise  # of a callback that publishes, the broker is fine
             except errors:
                 # Only the broker going away is worth starting over for. The
                 # rate limiter above is what keeps that from spinning.

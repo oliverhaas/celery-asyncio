@@ -135,6 +135,15 @@ async def test_broadcast_pattern_only_dispatches_on_matching_nodes():
     assert seen == ["worker-a1"]
 
 
+async def test_a_mailbox_of_the_default_type_gets_answers():
+    async with Connection("memory://") as conn:
+        mailbox = Mailbox("testns")(conn)
+        node = mailbox.Node("node", channel=await conn.default_channel(), handlers={"echo": lambda state, **kw: kw})
+        await node.listen(callback=node.handle_message)
+
+        assert await mailbox.multi_call("echo", {"a": 1}, limit=1, timeout=1) == [{"node": {"a": 1}}]
+
+
 async def test_broadcast_without_a_pattern_dispatches_everywhere():
     seen = []
     async with Connection("memory://") as conn:

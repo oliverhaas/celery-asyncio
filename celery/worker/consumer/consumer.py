@@ -649,6 +649,9 @@ class Consumer:
     async def add_task_queue(self, queue, exchange=None, exchange_type=None, routing_key=None, **options):
         cset = self.task_consumer
         queues = self.app.amqp.queues
+        alias = queues.aliases.get(queue)
+        if alias is not None:
+            queue = alias.name  # by which the consumer knows it
         known = queue in queues
         if known:
             # Re-select, don't just look up: a queue left out of `consume_from`

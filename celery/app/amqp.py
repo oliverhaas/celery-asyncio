@@ -154,6 +154,7 @@ class Queues(dict):
             queue.exchange = self.default_exchange
         if self.default_routing_key and queue._routing_key_omitted and queue.routing_key == queue.name:
             queue.routing_key = self.default_routing_key
+            queue._routing_key_omitted = False
         if self.max_priority is not None:
             if queue.queue_arguments is None:
                 queue.queue_arguments = {}
@@ -712,11 +713,12 @@ class AMQP:
 
             # Declared by the publish, so the retry policy covers them too.
             declarations = [entity for entity in declare or () if hasattr(entity, "declare")]
-            if exchange:
+            # RabbitMQ knows its exchanges, and refuses a declaration that differs from the one it has.
+            if exchange and getattr(producer.connection, "driver_type", None) != "amqp":
                 exname = exchange.name if isinstance(exchange, Exchange) else exchange
                 if not any(_is_bound_to(entity, exname) for entity in declarations):
-                    # Where no server keeps the exchanges, the transport has to know the type. The
-                    # queue of a retry is not known here, that of a Broadcast is not the one to declare.
+                    # Without a server that does, the transport has to be told the type. The queue of
+                    # a retry is not known here, that of a Broadcast is not the one to declare.
                     declarations += [q.exchange for q in (queue, *queues.values()) if _is_bound_to(q, exname)][:1]
 
             await producer.publish(

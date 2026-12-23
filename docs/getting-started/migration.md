@@ -119,6 +119,10 @@ AMQP libraries are gone, so `pyamqp://` and `librabbitmq://` raise a
 
 `pyamqp://guest@localhost//` becomes `amqp://guest@localhost//`.
 
+Hosts that share the directory of `filesystem://` need a file system whose locks
+(`flock`) hold between them, or one host delivers the messages again that another
+one is working on.
+
 ### Removed settings
 
 The app warns once when its configuration sets one of these, and names what to
@@ -458,7 +462,8 @@ These parts are not there:
 The first argument of `declare()`, `get()`, `purge()` and `delete()` of an
 exchange or a queue is the channel or the connection. After
 `queue = queue.bind(channel)` it can be left out. Two queues that differ only in
-a limit such as `max_priority` are not equal.
+a limit such as `max_priority` are not equal. A queue without a routing key is
+bound with an empty key and with its name.
 
 ## What's removed
 

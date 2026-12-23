@@ -14,7 +14,7 @@ import pytest
 
 from kombu import Connection, Exchange, Queue
 from kombu.compression import compress
-from kombu.exceptions import ChannelError
+from kombu.exceptions import UnroutableError
 from kombu.serialization import disable_insecure_serializers, enable_insecure_serializers
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
@@ -262,14 +262,14 @@ class TestUnroutable:
         await producer.publish({"v": 1}, routing_key=f"no-such-queue-{uuid.uuid4()}", mandatory=True)
 
         ((error, exchange, routing_key, message),) = returned
-        assert isinstance(error, ChannelError)
+        assert isinstance(error, UnroutableError)
         assert (exchange, routing_key[:13]) == ("", "no-such-queue")
         assert message.payload == {"v": 1}
 
     async def test_a_mandatory_message_without_on_return_is_an_error(self, connection, channel, queue):
         producer = connection.Producer(channel=channel)
-        with pytest.raises(ChannelError, match="reached no queue"):
-            await producer.publish({"v": 1}, routing_key=f"no-such-queue-{uuid.uuid4()}", mandatory=True)
+        with pytest.raises(UnroutableError, match="reached no queue"):
+            await producer.publish({"v": 1}, routing_key=f"no-such-queue-{uuid.uuid4()}", mandatory=True, retry=True)
         await producer.publish({"v": 2}, routing_key=queue, mandatory=True)
         assert (await channel.get(queue, no_ack=True)).payload == {"v": 2}
 

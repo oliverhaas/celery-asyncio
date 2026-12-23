@@ -21,7 +21,7 @@ except ImportError:
 from kombu import Connection as KombuConnection
 from kombu import Consumer as KombuConsumer
 from kombu import Message, Queue
-from kombu.common import QoS
+from kombu.common import Broadcast, QoS
 from kombu.exceptions import ContentDisallowed, DecodeError
 from kombu.utils.limits import TokenBucket
 
@@ -1842,6 +1842,21 @@ class test_Consumer_TaskQueues(ConsumerTestCase):
             await c.add_task_queue(known)
 
             assert known in c.app.amqp.queues.consume_from
+
+    async def test_a_broadcast_queue_is_cancelled_and_added_again_by_its_alias(self):
+        async with KombuConnection("memory://") as conn:
+            c = await self.consumer_on(conn, [])
+            queue = Broadcast(self.extra)
+            c.app.amqp.queues = c.app.amqp.Queues([queue])
+
+            await c.add_task_queue(self.extra)
+            assert c.task_consumer.consuming_from(queue)
+            await c.cancel_task_queue(self.extra)
+            assert not c.task_consumer.consuming_from(queue)
+            await c.add_task_queue(self.extra)
+
+            assert c.task_consumer.consuming_from(queue)
+            assert list(c.app.amqp.queues.consume_from) == list(c.app.amqp.queues) == [queue.name]
 
     async def test_a_queue_the_broker_refuses_costs_no_channel_with_tasks_and_is_forgotten(self):
         async with KombuConnection("memory://") as conn:

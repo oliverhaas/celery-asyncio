@@ -5,21 +5,26 @@ function. Here that only creates a coroutine, and Python mentions one that is
 thrown away in a ``RuntimeWarning``, once per line of code and not in any log.
 """
 
+import logging
 import sys
 from collections.abc import Callable, Coroutine
 from functools import wraps
 from inspect import markcoroutinefunction
 from itertools import islice
+from types import CoroutineType
 from typing import TYPE_CHECKING, Any
-
-from kombu.log import get_logger
 
 if TYPE_CHECKING:
     from types import CodeType, FrameType
 
 __all__ = ("AwaitedCoroutine", "must_await")
 
-logger = get_logger(__name__)
+# Not get_logger(), whose NullHandler would hide the error in a script without logging set up.
+logger = logging.getLogger(__name__)
+
+#: The code in here awaits what it calls. The check costs half a microsecond per call, some of
+#: them made several times per task, so only the calls of others get it.
+OWN_MODULES = ("kombu.", "celery.")
 
 
 class AwaitedCoroutine(Coroutine):
@@ -28,7 +33,7 @@ class AwaitedCoroutine(Coroutine):
     With `dropped`, a list, it does not log but adds the coroutine to that list.
     """
 
-    __slots__ = ("_caller", "_coro", "_dropped", "_instruction")
+    __slots__ = ("__weakref__", "_caller", "_coro", "_dropped", "_instruction")
 
     def __init__(self, coro: Coroutine, caller: FrameType, dropped: list | None = None):
         self._coro = coro
@@ -53,9 +58,17 @@ class AwaitedCoroutine(Coroutine):
         self._caller = None
         self._coro.close()
 
+    @property  # type: ignore[misc]
+    def __class__(self):
+        # inspect.iscoroutine() goes by the type, and anyio for one refuses anything else.
+        return CoroutineType
+
     def __getattr__(self, name: str) -> Any:
         # asyncio shows the name and the line of a task by the attributes of its coroutine.
         return getattr(self._coro, name)
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        return self._coro.__reduce_ex__(protocol)  # a TypeError: no copies and no pickles of a coroutine
 
     def __del__(self) -> None:
         caller = self._caller
@@ -78,6 +91,9 @@ def must_await[**P, R](fun: Callable[P, Coroutine[Any, Any, R]]) -> Callable[P, 
 
     @wraps(fun)
     def call(*args: P.args, **kwargs: P.kwargs) -> Coroutine[Any, Any, R]:
-        return AwaitedCoroutine(fun(*args, **kwargs), sys._getframe(1))
+        caller = sys._getframe(1)
+        if caller.f_globals.get("__name__", "").startswith(OWN_MODULES):
+            return fun(*args, **kwargs)
+        return AwaitedCoroutine(fun(*args, **kwargs), caller)
 
     return markcoroutinefunction(call)

@@ -56,6 +56,12 @@ class test_Queues:
         insert(queues, "foo", Queue("foo", **options))
         assert queues["foo"].routing_key == expected
 
+    async def test_a_queue_with_the_default_routing_key_is_bound_with_that_alone(self):
+        queue = Queues([Queue("foo", Exchange("ex"))], default_routing_key="foo")["foo"]
+        channel = AsyncMock()
+        await queue.queue_bind(channel)
+        assert [bind.kwargs["routing_key"] for bind in channel.queue_bind.await_args_list] == ["foo"]
+
     def test_a_routing_key_set_after_the_queue_was_made_stays(self):
         queue = Queue("foo")
         queue.routing_key = "own-key"
@@ -390,6 +396,16 @@ class test_AMQP(test_AMQP_Base):
                 queue="everyone",
             )
             assert [await queue.get(channel) is not None for queue in workers] == [True, True]
+
+    @pytest.mark.parametrize(("driver_type", "declared"), [("redis", ["media"]), ("amqp", [])])
+    async def test_an_exchange_by_name_is_declared_only_where_no_server_knows_it(self, driver_type, declared):
+        self.app.amqp.queues = self.app.amqp.Queues([Queue("videos", Exchange("media", type="topic"), "video.#")])
+        prod = self.producer()
+        prod.connection.driver_type = driver_type
+        await self.app.amqp.asend_task_message(
+            prod, "foo", self.simple_message_no_sent_event, exchange="media", routing_key="video.new"
+        )
+        assert [entity.name for entity in prod.publish.await_args.kwargs["declare"]] == declared
 
     async def test_an_exchange_type_with_a_queue_that_has_no_exchange(self):
         prod = self.producer()

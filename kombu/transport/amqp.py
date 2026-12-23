@@ -51,7 +51,7 @@ else:
         aio_pika = None
         aiormq_exc = None
 
-from kombu.exceptions import ChannelError
+from kombu.exceptions import UnroutableError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.transport.base import Transport as BaseTransport
@@ -772,7 +772,7 @@ class Channel:
         on_return: Callable[..., Any] | None,
     ) -> None:
         """Report a `mandatory` message that reached no queue, to `on_return` or else as an error."""
-        error = ChannelError(f"Message to exchange {exchange!r} with routing key {routing_key!r} reached no queue")
+        error = UnroutableError(f"Message to exchange {exchange!r} with routing key {routing_key!r} reached no queue")
         if on_return is None:
             raise error
         message = self._convert_message(aio_pika.IncomingMessage(returned, no_ack=True), "", "")

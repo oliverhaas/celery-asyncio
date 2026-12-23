@@ -1,13 +1,14 @@
 import asyncio
 import gc
 import inspect
+import logging
+from copy import copy
 
 import pytest
 
-from kombu import Connection, Consumer, Producer, Queue
+from kombu import Connection, Producer, Queue
 from kombu.common import maybe_declare
 from kombu.message import Message, run_callback
-from kombu.mixins import ConsumerMixin
 from kombu.utils.awaiting import must_await
 
 
@@ -19,13 +20,8 @@ async def answer(value=42):
 
 CALLS = {
     "Producer.publish": lambda conn: Producer(conn).publish("x", routing_key="q"),
-    "Queue.declare": lambda conn: Queue("q", channel=conn).declare(),
     "maybe_declare": lambda conn: maybe_declare(Queue("q"), conn),
-    "Connection.ensure_connection": lambda conn: conn.ensure_connection(),
-    "Consumer.consume": lambda conn: Consumer(conn, [Queue("q")]).consume(),
-    "SimpleQueue.put": lambda conn: conn.SimpleQueue("q").put("x"),
     "Message.ack": lambda conn: Message(channel=conn).ack(),
-    "ConsumerMixin.run": lambda conn: ConsumerMixin().run(),
 }
 
 
@@ -39,6 +35,14 @@ async def test_a_call_without_await_logs_an_error_with_its_line(name, caplog):
     assert record.levelname == "ERROR"
     line = call.__code__.co_firstlineno
     assert record.getMessage() == f"{name}() was called without `await` and did nothing ({__file__}:{line})"
+
+
+@pytest.mark.filterwarnings("ignore:coroutine .* was never awaited")
+def test_the_error_is_shown_without_any_logging_set_up(monkeypatch, capsys):
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    answer()
+    gc.collect()
+    assert "answer() was called without `await`" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -67,6 +71,16 @@ async def test_a_task_that_is_cancelled_before_it_starts_logs_nothing(caplog):
     del task
     gc.collect()
     assert not caplog.records
+
+
+async def test_the_call_looks_like_a_coroutine():
+    coro = answer()
+    assert inspect.iscoroutine(coro)
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CREATED
+    with pytest.raises(TypeError, match="cannot pickle 'coroutine' object"):
+        copy(coro)
+    assert await coro == 42
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
 
 
 def test_the_decorated_function_still_looks_like_one():

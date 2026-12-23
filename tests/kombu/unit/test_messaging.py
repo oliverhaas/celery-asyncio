@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from kombu import Connection, Exchange, Queue
-from kombu.exceptions import ChannelError, ConnectionError, ContentDisallowed, DecodeError
+from kombu.exceptions import ChannelError, ConnectionError, ContentDisallowed, DecodeError, UnroutableError
 from kombu.message import Message
 from kombu.messaging import Consumer, Producer
 from kombu.simple import SimpleQueue
@@ -152,12 +152,18 @@ class test_Producer_message:
             pytest.param('{"a": 1}', {}, "utf-8", b'{"a": 1}', id="text"),
             pytest.param("ä", {"content_encoding": "latin-1"}, "latin-1", b"\xe4", id="text-in-another-encoding"),
             pytest.param(b"\x00\xff", {}, "binary", b"\x00\xff", id="bytes"),
+            pytest.param(bytearray(b"\x00\xff"), {}, "binary", b"\x00\xff", id="bytearray"),
         ],
     )
     async def test_a_body_with_a_content_type_is_sent_as_it_is(self, body, options, encoding, raw):
         message = await _published(body, content_type="application/x-mine", serializer="json", **options)
         assert (message.content_type, message.content_encoding) == ("application/x-mine", encoding)
         assert message.body == raw
+
+    @pytest.mark.parametrize("body", [3, [65, 66]])
+    async def test_a_content_type_needs_a_body_of_text_or_bytes(self, body):
+        with pytest.raises(TypeError):
+            await _published(body, content_type="application/x-mine")
 
     @pytest.mark.parametrize("option", ["timeout", "confirm_timeout"])
     async def test_a_publish_that_takes_too_long_raises(self, option):
@@ -227,6 +233,23 @@ class test_Consumer:
         async with Connection("memory://") as conn:
             await conn.Producer().publish({"a": 1}, routing_key="test_q")
             async with Mine(conn, Queue("test_q")):
+                await conn.drain_events(timeout=1)
+        assert received == [{"a": 1}]
+
+    @pytest.mark.parametrize("where", ["class", "list filled later"])
+    async def test_the_callbacks_can_come_from_somewhere_else_than_the_call(self, where):
+        received = []
+
+        class Mine(Consumer):
+            callbacks = [lambda body, message: received.append(body)] if where == "class" else None
+
+        callbacks = None if where == "class" else []
+        async with Connection("memory://") as conn:
+            await conn.Producer().publish({"a": 1}, routing_key="test_q")
+            consumer = Mine(conn, Queue("test_q"), callbacks=callbacks)
+            if where == "list filled later":
+                callbacks.append(lambda body, message: received.append(body))
+            async with consumer:
                 await conn.drain_events(timeout=1)
         assert received == [{"a": 1}]
 
@@ -473,6 +496,14 @@ class test_Consumer_consume:
         assert channel.bound == [("one", "ex", "one"), ("two", "ex", "two")]
         assert channel.consumed == ["one", "two"]
 
+    async def test_it_consumes_from_a_queue_between_consume_and_cancel(self):
+        consumer = Consumer(RecordingChannel(), queues=[self._queue("one")])
+        assert not consumer.consuming_from("one")
+        await consumer.consume()
+        assert consumer.consuming_from("one")
+        await consumer.cancel()
+        assert not consumer.consuming_from("one")
+
     async def test_does_not_register_a_second_consumer_for_a_queue(self):
         channel = RecordingChannel()
         consumer = Consumer(channel, queues=[self._queue("one")])
@@ -685,6 +716,15 @@ class test_Producer_retry:
             channel = await conn.default_channel()
             message = await channel.get("retry_q", no_ack=True)
             assert message.decode() == {"a": 1}
+
+    async def test_a_message_that_reaches_no_queue_is_not_sent_again(self, sleeps):
+        conn, attempts = await self._flaky_connection([UnroutableError("reached no queue")])
+        async with conn:
+            channel = await conn.default_channel()
+            with pytest.raises(UnroutableError):
+                await conn.Producer().publish({"a": 1}, routing_key="retry_q", mandatory=True, retry=True)
+            assert await conn.default_channel() is channel
+        assert (len(attempts), sleeps) == (1, [])
 
     async def test_the_retry_policy_backs_off_and_reports_every_failure(self, sleeps):
         failures = [ConnectionError(f"attempt {i}") for i in range(10)]
