@@ -18,6 +18,7 @@ from kombu.utils.uuid import uuid
 
 from celery import current_app, states
 from celery._state import _task_stack
+from celery.backends.asynchronous import AsyncBackendMixin
 from celery.canvas import _chain, _chord, group, signature
 from celery.exceptions import (
     ExceptionInfo,
@@ -94,6 +95,49 @@ def _strflags(flags, default=""):
     if flags:
         return " ({})".format(", ".join(flags))
     return default
+
+
+def _stores_errors(task, req):
+    return task.store_errors_even_if_ignored or not get_actual_ignore_result(task, req)
+
+
+def _format_retry(retry):
+    """Return the traceback that `retry` has when the calling method raises it to the tracer."""
+    retry.__context__ = sys.exception()
+    frame, tb = sys._getframe(1), None
+    while frame is not None and frame.f_globals.get("__name__") != "celery.app.trace":
+        tb = types.TracebackType(tb, frame, frame.f_lasti, frame.f_lineno)
+        frame = frame.f_back
+    return ExceptionInfo((type(retry), retry, tb)).traceback
+
+
+def _has_async_store(backend):
+    """Whether `backend` stores a state without a thread, and overrides no sync method only."""
+    cls = type(backend)
+
+    def depth(method):
+        return next((depth for depth, base in enumerate(cls.__mro__) if method in vars(base)), len(cls.__mro__))
+
+    return isinstance(backend, AsyncBackendMixin) and all(
+        depth(async_method) <= depth(method)
+        for method, async_method in (
+            ("mark_as_retry", "amark_as_retry"),
+            ("store_result", "astore_result"),
+            ("_store_result", "_astore_result"),
+        )
+    )
+
+
+def _store_retry_from_any_context(task, retry, traceback):
+    """Store the RETRY state of the current run, on a loop as :func:`_publish_from_any_context` does."""
+    # trace imports Task, so need to import inline.
+    from celery.app.trace import astore_retry, store_retry
+
+    if current_loop() is None and not _has_async_store(task.backend):
+        store_retry(task, task.request, retry, traceback)
+    else:
+        # Also from a sync body: a blocking client cannot give up before its socket timeout.
+        default_loop_runner().run_from_any_thread(astore_retry(task, task.request, retry, traceback))
 
 
 def _publish_from_any_context(sig):
@@ -1183,6 +1227,9 @@ class Task:
                 raise ret
             return ret
 
+        if _stores_errors(self, self.request):
+            # Stored after the publish, it could replace the outcome of the next run.
+            _store_retry_from_any_context(self, ret, _format_retry(ret))
         try:
             _publish_from_any_context(S)
         except Exception as exc:
@@ -1303,6 +1350,12 @@ class Task:
                 raise ret
             return ret
 
+        if _stores_errors(self, self.request):
+            # trace imports Task, so need to import inline.
+            from celery.app.trace import astore_retry
+
+            # Stored after the publish, it could replace the outcome of the next run.
+            await astore_retry(self, self.request, ret, _format_retry(ret))
         try:
             await S.aapply_async()
         except Exception as exc:

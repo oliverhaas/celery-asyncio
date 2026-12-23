@@ -201,6 +201,13 @@ def _result_errbacks(sig, app):
     return sig.options.get("task_id"), errbacks
 
 
+def _map_nested(value, fn):
+    """Return `value` with `fn` applied to it, or to each item if it is a list, also in lists in it."""
+    if isinstance(value, (list, tuple)):
+        return [_map_nested(item, fn) for item in value]
+    return fn(value)
+
+
 class _nulldict(dict):
     def ignore(self, *a, **kw):
         pass
@@ -490,7 +497,9 @@ class Backend:
         """
         exc = TaskRevokedError(reason)
         if store_result:
-            self.store_result(task_id, exc, state, traceback=None, request=request, overwrite_only=overwrite_only)
+            # A backend from another package may not know it.
+            options = {} if overwrite_only is None else {"overwrite_only": overwrite_only}
+            self.store_result(task_id, exc, state, traceback=None, request=request, **options)
         if request and request.chord:
             self.on_chord_part_return(request, state, exc)
 
@@ -684,9 +693,15 @@ class Backend:
         if serializer in EXCEPTION_ABLE_CODECS:
             return get_pickleable_exception(exc)
         exctype = type(exc)
+        args = exc.args
+        if isinstance(exc, BaseExceptionGroup):
+            args = _map_nested(
+                args,
+                lambda arg: self.prepare_exception(arg, serializer) if isinstance(arg, BaseException) else arg,
+            )
         prepared = {
             "exc_type": getattr(exctype, "__qualname__", exctype.__name__),
-            "exc_message": ensure_serializable(exc.args, self.encode),
+            "exc_message": ensure_serializable(args, self.encode),
             "exc_module": exctype.__module__,
         }
         if isinstance(exc, ChordError) and isinstance(exc.__cause__, Exception):
@@ -754,6 +769,12 @@ class Backend:
         if not isinstance(cls, type) or not issubclass(cls, BaseException):
             fake_exc_type = exc_type if exc_module is None else f"{exc_module}.{exc_type}"
             raise SecurityError(f"Expected an exception class, got {fake_exc_type} with payload {exc_msg}")
+
+        if issubclass(cls, BaseExceptionGroup):
+            exc_msg = _map_nested(
+                exc_msg,
+                lambda arg: self.exception_to_python(arg) if isinstance(arg, dict) and "exc_type" in arg else arg,
+            )
 
         # XXX: Without verifying `cls` is actually an exception class,
         #      an attacker could execute arbitrary python code.
@@ -1368,9 +1389,8 @@ class Backend:
         """Async version of mark_as_revoked."""
         exc = TaskRevokedError(reason)
         if store_result:
-            await self.astore_result(
-                task_id, exc, state, traceback=None, request=request, overwrite_only=overwrite_only
-            )
+            options = {} if overwrite_only is None else {"overwrite_only": overwrite_only}
+            await self.astore_result(task_id, exc, state, traceback=None, request=request, **options)
         if request and request.chord:
             await self.aon_chord_part_return(request, state, exc)
 

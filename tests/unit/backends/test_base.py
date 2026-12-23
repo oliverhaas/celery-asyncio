@@ -62,6 +62,13 @@ class objectexception:
         pass
 
 
+class GroupWithCode(ExceptionGroup):
+    def __new__(cls, errors, code):
+        self = super().__new__(cls, f"failed with {code}", errors)
+        self.code = code
+        return self
+
+
 Oldstyle = None
 
 Unpickleable = subclass_exception(
@@ -414,6 +421,22 @@ class test_prepare_exception:
         }
         y = self.b.exception_to_python(x)
         assert isinstance(y, objectexception.Nested)
+
+    def test_json_exception_group(self):
+        self.b.serializer = "json"
+        group = ExceptionGroup("several", [KeyError("one"), ExceptionGroup("inner", [ValueError(2)])])
+
+        restored = self.b.exception_to_python(self.b.decode(self.b.encode(self.b.prepare_exception(group))))
+
+        assert repr(restored) == repr(group)
+
+    def test_json_exception_group_with_its_own_constructor(self):
+        self.b.serializer = "json"
+        error = GroupWithCode([KeyError("one")], 7)
+
+        restored = self.b.exception_to_python(self.b.decode(self.b.encode(self.b.prepare_exception(error))))
+
+        assert (type(restored), restored.code, repr(restored)) == (GroupWithCode, 7, repr(error))
 
     def test_impossible(self):
         self.b.serializer = "pickle"
@@ -849,6 +872,23 @@ class test_BaseBackend_dict:
         b.on_chord_part_return = Mock()
         b.mark_as_revoked("id", "revoked", request=request)
         b.on_chord_part_return.assert_called_with(request, states.REVOKED, ANY)
+
+    @pytest.mark.parametrize("variant", ["sync", "async"])
+    async def test_mark_as_revoked_works_with_a_backend_from_another_package(self, variant):
+        stored = []
+
+        class OtherBackend(BaseBackend):
+            def _store_result(self, task_id, result, state, traceback=None, request=None, **kwargs):
+                assert not kwargs
+                stored.append(state)
+
+        b = OtherBackend(app=self.app)
+        if variant == "sync":
+            b.mark_as_revoked("id", "revoked", request=Context())
+        else:
+            await b.amark_as_revoked("id", "revoked", request=Context())
+
+        assert stored == [states.REVOKED]
 
     def test_chord_error_from_stack_raises(self):
         class ExpectedException(Exception):

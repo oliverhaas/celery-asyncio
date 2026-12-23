@@ -139,6 +139,9 @@ class Retry(TaskPredicate):
     #: :class:`~datetime.datetime`.
     when = None
 
+    # Set by Task.retry when it has stored the RETRY state.
+    _stored = False
+
     def __init__(self, message=None, exc=None, when=None, is_eager=False, sig=None, **kwargs):
         from kombu.utils.encoding import safe_repr
 

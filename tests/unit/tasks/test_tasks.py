@@ -3,6 +3,7 @@ import logging
 import socket
 import tempfile
 import threading
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -16,6 +17,7 @@ from kombu.exceptions import EncodeError
 from celery import Task, chain, group, states, uuid
 from celery.app.task import _DEPRECATED_ROUTING_ATTRS, _reprtask
 from celery.app.trace import build_async_tracer, build_tracer
+from celery.backends.asynchronous import AsyncBackendMixin
 from celery.canvas import StampingVisitor, signature
 from celery.contrib.testing.mocks import ContextMock
 from celery.contrib.testing.worker import start_worker
@@ -2201,6 +2203,74 @@ class test_async_task_body(TasksCase):
 
         assert ret.info.state == states.RETRY
         assert [(h["task"], h["retries"]) for h in published] == [(retrying.name, 1)]
+
+    @pytest.fixture(params=["retry", "async retry", "aretry"])
+    def trace_a_retry(self, request):
+        @self.app.task(bind=True, shared=False)
+        def retrying(self_):
+            try:
+                raise KeyError("first run")
+            except KeyError as exc:
+                raise self_.retry(exc=exc, countdown=0)
+
+        @self.app.task(bind=True, shared=False)
+        async def async_retrying(self_):
+            try:
+                raise KeyError("first run")
+            except KeyError as exc:
+                raise (await self_.aretry(exc=exc) if request.param == "aretry" else self_.retry(exc=exc))
+
+        def trace(task_id):
+            if request.param != "retry":
+                return asyncio.run(self.trace(async_retrying, id=task_id))
+            message = {"id": task_id, "task": retrying.name}
+            return build_tracer(retrying.name, retrying, app=self.app)(task_id, (), {}, message)
+
+        return trace
+
+    def test_a_retry_does_not_replace_the_outcome_of_the_next_run(self, trace_a_retry):
+        backend, seen = self.app.backend, []
+
+        def next_run(headers, **kwargs):
+            seen.append(backend.get_task_meta(headers["id"], cache=False))
+            backend.mark_as_failure(headers["id"], ValueError("next run"))
+
+        after_task_publish.connect(next_run, weak=False)
+        try:
+            ret = trace_a_retry("the-id")
+        finally:
+            after_task_publish.disconnect(next_run)
+
+        assert ret.info.state == states.RETRY
+        assert [(meta["status"], repr(meta["result"])) for meta in seen] == [(states.RETRY, "KeyError('first run')")]
+        assert 'raise KeyError("first run")' in seen[0]["traceback"]
+        assert "in retrying" in seen[0]["traceback"] or "in async_retrying" in seen[0]["traceback"]
+        assert repr(backend.get_task_meta("the-id", cache=False)["result"]) == "ValueError('next run')"
+
+    def test_a_retry_is_sent_while_the_result_backend_is_away(self, trace_a_retry):
+        away = patch.object(self.app.backend, "_get_result_meta", side_effect=ConnectionError("away"))
+        with away, collect_published() as published:
+            ret = trace_a_retry("the-id")
+
+        assert ret.info.state == states.RETRY
+        assert [headers["id"] for headers in published] == ["the-id"]
+
+    def test_a_retry_is_sent_while_the_result_backend_does_not_answer(self, trace_a_retry):
+        class SilentBackend(AsyncBackendMixin, type(self.app.backend)):
+            def mark_as_retry(self, *args, **kwargs):
+                time.sleep(60)
+
+            async def amark_as_retry(self, *args, **kwargs):
+                await asyncio.sleep(60)
+
+        self.app.conf.result_backend_thread_safe = True
+        self.app._backend = SilentBackend(app=self.app, backend="memory")
+
+        with patch("celery.app.trace._RETRY_STATE_TIMEOUT", 0.01), collect_published() as published:
+            ret = trace_a_retry("the-id")
+
+        assert ret.info.state == states.RETRY
+        assert [headers["id"] for headers in published] == ["the-id"]
 
     async def test_async_body_autoretry_publishes_the_retry_on_this_loop(self):
         # The sync `retry` blocks this loop on the background one. `aretry`

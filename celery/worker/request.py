@@ -17,7 +17,7 @@ from kombu.utils.objects import cached_property
 
 from celery import current_app, signals, states
 from celery.app.task import Context, _publish_from_any_context
-from celery.app.trace import _call_end_hook, fast_trace_task, trace_task, trace_task_ret
+from celery.app.trace import _call_end_hook, fast_trace_task, store_retry, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
 from celery.exceptions import (
     ExceptionInfo,
@@ -873,6 +873,10 @@ class Request:
         """Send the task again after it took its worker down. Return False if it was not sent."""
         task, request = self.task, self._context
         countdown = task.default_retry_delay
+        reason = Retry(exc=exc, when=countdown)
+        if self.store_errors:
+            # Stored after the publish, it could replace the outcome of the next run.
+            store_retry(task, request, reason, exc_info.traceback)
         try:
             _publish_from_any_context(
                 task.signature_from_request(request, countdown=countdown, retries=request.retries + 1)
@@ -887,17 +891,13 @@ class Request:
             )
             return False
 
-        # The next run stores nothing over it when the result is ignored.
-        if self.store_errors:
-            task.backend.mark_as_retry(self.id, exc, exc_info.traceback, request=request)
         if task.acks_late:
             self.acknowledge()
         self.send_event("task-retried", exception=safe_repr(exc), traceback=safe_str(exc_info.traceback))
 
-        reason = Retry(exc=exc, when=countdown)
         task.request_stack.push(request)
         try:
-            task.on_retry(exc, self.id, self.args, self.kwargs, exc_info)
+            _call_end_hook(task, request, "on_retry", exc, self.id, self.args, self.kwargs, exc_info)
             send_retry(task, request=request, reason=reason, einfo=exc_info)
         finally:
             task.request_stack.pop()

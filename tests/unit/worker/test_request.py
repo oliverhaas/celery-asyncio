@@ -593,7 +593,7 @@ class test_Request(RequestCase):
 
     @pytest.mark.celery(task_retry_on_worker_lost=True)
     @pytest.mark.parametrize(
-        ("reject_on_worker_lost", "requeued", "state"), [(True, True, states.PENDING), (False, False, states.FAILURE)]
+        ("reject_on_worker_lost", "requeued", "state"), [(True, True, states.RETRY), (False, False, states.FAILURE)]
     )
     def test_on_failure_WorkerLostError_retry_on_worker_lost_send_fails(self, reject_on_worker_lost, requeued, state):
         req, einfo = self._lost_worker()

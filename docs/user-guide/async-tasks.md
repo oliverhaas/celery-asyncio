@@ -79,8 +79,10 @@ async def retrying_task(self, url):
     try:
         return await fetch(url)
     except ConnectionError:
-        raise self.retry(countdown=5)
+        await self.aretry(countdown=5)
 ```
+
+Use `await self.aretry(...)` in an async task. It takes the arguments of `self.retry(...)` and raises the same exception. `self.retry()` works there too, but it blocks the event loop, and so all other tasks on it, until the state `RETRY` is stored and the message is sent. If the result backend does not answer, that takes 5 seconds.
 
 ## Hooks and signal receivers
 

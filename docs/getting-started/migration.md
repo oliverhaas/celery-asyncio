@@ -372,6 +372,10 @@ results that workers of the other version store.
   message runs all calls again
 - `self.retry(max_retries=...)` does not change the limit of later runs of a
   task with `autoretry_for`
+- `RETRY` is stored before the retry is sent. In Celery a late `RETRY` can
+  replace the outcome of the next run, and `get()` then waits for ever
+- An `ExceptionGroup` keeps its exceptions in a JSON result. Celery returns a
+  plain `Exception`
 - A task with positional-only arguments refuses them as keywords when it is
   sent. In Celery it fails in the worker
 - `self.request.children` stays empty in a task that ignores its result

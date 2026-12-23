@@ -14,6 +14,7 @@ import sys
 import time
 from collections import namedtuple
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 from warnings import warn
@@ -191,6 +192,9 @@ _STORE_RETRY_TIMEOUT = 20.0
 #: How long before the task's time limit that wait stops, so the task is requeued, not interrupted.
 _STORE_RETRY_LIMIT_MARGIN = 1.0
 
+#: How long a retry waits for the store of its RETRY state, which only informs: it is sent without it.
+_RETRY_STATE_TIMEOUT = 5.0
+
 
 def info(fmt, context):
     """Log 'fmt % context' with severity 'INFO'.
@@ -314,6 +318,31 @@ async def arun_failure_hooks(task, req, exc):
             _log_hook_error(task, req, name, hook_exc)
 
 
+@contextmanager
+def _storing_retry(task, req, retry):
+    retry._stored = True
+    token = _store_retry.set((_RETRY_STATE_TIMEOUT, time.monotonic() + _RETRY_STATE_TIMEOUT))
+    try:
+        yield
+    except Exception as exc:
+        logger.warning("Task %s[%s] retries without a stored RETRY: %r", get_task_name(req, task.name), req.id, exc)
+    finally:
+        _store_retry.reset(token)
+
+
+def store_retry(task, req, retry, traceback):
+    """Store the RETRY state of a run before its retry is sent."""
+    with _storing_retry(task, req, retry):
+        task.backend.mark_as_retry(req.id, retry.exc, traceback, request=req)
+
+
+async def astore_retry(task, req, retry, traceback):
+    """Async version of :func:`store_retry`."""
+    with _storing_retry(task, req, retry):
+        async with asyncio.timeout(_RETRY_STATE_TIMEOUT):
+            await task.backend.amark_as_retry(req.id, retry.exc, traceback, request=req)
+
+
 class TraceInfo:
     """Information about task execution."""
 
@@ -358,7 +387,7 @@ class TraceInfo:
         try:
             reason = self.retval
             einfo = ExceptionInfo((type_, reason, tb))
-            if store_errors:
+            if store_errors and not reason._stored:
                 task.backend.mark_as_retry(
                     req.id,
                     reason.exc,
@@ -466,7 +495,7 @@ class TraceInfo:
         try:
             reason = self.retval
             einfo = ExceptionInfo((type_, reason, tb))
-            if store_errors:
+            if store_errors and not reason._stored:
                 await task.backend.amark_as_retry(
                     req.id,
                     reason.exc,
