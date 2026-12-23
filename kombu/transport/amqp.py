@@ -1439,7 +1439,8 @@ class Channel:
         return Message(
             body=body,
             delivery_tag=delivery_tag,
-            content_type=incoming.content_type or "application/octet-stream",
+            # Without one the consumer gets the text as it is, whatever it accepts.
+            content_type=incoming.content_type,
             content_encoding=incoming.content_encoding or "utf-8",
             delivery_info={
                 "exchange": incoming.exchange or "",

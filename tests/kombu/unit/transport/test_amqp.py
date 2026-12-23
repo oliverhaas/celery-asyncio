@@ -1446,13 +1446,13 @@ class TestChannelConvertMessage:
 
         assert msg.headers == {}
 
-    def test_null_content_type_defaults(self, channel):
-        incoming = _make_incoming_message(content_type=None, content_encoding=None)
+    def test_a_consumer_gets_the_text_of_a_message_without_a_content_type(self, channel):
+        incoming = _make_incoming_message(body=b'{"n": 1}', content_type=None, content_encoding=None)
 
-        msg = channel._convert_message(incoming, "q1", "1")
+        msg = channel._convert_message(incoming, "q1", "1", accept={"application/json"})
 
-        assert msg.content_type == "application/octet-stream"
-        assert msg.content_encoding == "utf-8"
+        assert msg.content_type is None
+        assert msg.payload == '{"n": 1}'
 
     def test_null_exchange_and_routing_key(self, channel):
         incoming = _make_incoming_message(exchange=None, routing_key=None)
