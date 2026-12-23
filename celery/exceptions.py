@@ -240,7 +240,16 @@ class InvalidTaskError(TaskError):
 
 
 class ChordError(TaskError):
-    """A task part of the chord raised an exception."""
+    """A task part of the chord raised an exception: the ``__cause__`` of this one."""
+
+    def __reduce__(self):
+        # Pickle leaves out __cause__.
+        from celery.utils.serialization import get_pickleable_exception
+
+        cause = self.__cause__
+        if not isinstance(cause, Exception):
+            return super().__reduce__()
+        return type(self), self.args, {**self.__dict__, "__cause__": get_pickleable_exception(cause)}
 
 
 class CPendingDeprecationWarning(PendingDeprecationWarning):

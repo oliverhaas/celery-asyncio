@@ -429,6 +429,21 @@ class test_prepare_exception:
         y = self.b.exception_to_python(x)
         assert isinstance(y, KeyError)
 
+    @pytest.mark.parametrize("serializer", ["json", "pickle"])
+    @pytest.mark.parametrize("cause", [KeyError("why"), Unpickleable(1, 2, "why"), ChordError("inner")])
+    def test_a_chord_error_keeps_its_cause(self, serializer, cause):
+        b = KVBackend(self.app, serializer=serializer)
+        error = ChordError("Dependency x raised")
+        error.__cause__ = cause
+        b.store_result("t", error, states.FAILURE)
+
+        stored = b.get_result("t")
+
+        assert type(stored) is ChordError
+        assert str(stored) == "Dependency x raised"
+        assert stored.__cause__.args == cause.args
+        assert isinstance(stored.__cause__, KeyError) or type(stored.__cause__).__name__ == type(cause).__name__
+
     def test_unicode_message(self):
         message = "\u03ac"
         x = self.b.prepare_exception(Exception(message))
@@ -1945,14 +1960,12 @@ class test_KeyValueStoreBackend:
     def test_chord_part_return_join_raises_internal(self):
         with self._chord_part_context(self.b) as (task, deps, callback):
             deps._failed_join_report = lambda: iter([])
-            deps.join_native.side_effect = KeyError("foo")
+            deps.join_native.side_effect = cause = KeyError("foo")
             self.b.on_chord_part_return(task.request, "SUCCESS", 10)
-            self.b.fail_from_current_stack.assert_called()
-            args = self.b.fail_from_current_stack.call_args
-            exc = args[1]["exc"]
-            # chord_error_from_stack unwraps ChordError to the original exception
-            assert isinstance(exc, KeyError)
-            assert "foo" in str(exc)
+            exc = self.b.fail_from_current_stack.call_args.kwargs["exc"]
+            assert type(exc) is ChordError
+            assert str(exc) == "KeyError('foo')"
+            assert exc.__cause__ is cause
 
     def test_chord_part_return_join_raises_task(self):
         b = KVBackend(serializer="pickle", app=self.app)
@@ -1962,14 +1975,12 @@ class test_KeyValueStoreBackend:
                     self.app.AsyncResult("culprit"),
                 ]
             )
-            deps.join_native.side_effect = KeyError("foo")
+            deps.join_native.side_effect = cause = KeyError("foo")
             b.on_chord_part_return(task.request, "SUCCESS", 10)
-            b.fail_from_current_stack.assert_called()
-            args = b.fail_from_current_stack.call_args
-            exc = args[1]["exc"]
-            # chord_error_from_stack unwraps ChordError to the original exception
-            assert isinstance(exc, KeyError)
-            assert "foo" in str(exc)
+            exc = b.fail_from_current_stack.call_args.kwargs["exc"]
+            assert type(exc) is ChordError
+            assert str(exc) == "Dependency culprit raised KeyError('foo')"
+            assert exc.__cause__ is cause
 
     def test_restore_group_from_json(self):
         b = KVBackend(serializer="json", app=self.app)

@@ -203,8 +203,8 @@ class test_unlock_chord_task(ChordCase):
         with self._chord_context(AlwaysReady, setup) as (cb, retry, fail):
             fail.assert_called()
             assert fail.call_args[0][0] == cb.id
-            # chord_error_from_stack unwraps ChordError to the original exception
-            assert isinstance(fail.call_args[1]["exc"], OSError)
+            assert isinstance(fail.call_args[1]["exc"], ChordError)
+            assert isinstance(fail.call_args[1]["exc"].__cause__, OSError)
 
     def test_unlock_ready_failed(self):
 
@@ -218,9 +218,10 @@ class test_unlock_chord_task(ChordCase):
             assert not retry.call_count
             fail_current.assert_called()
             assert fail_current.call_args[0][0] == cb.id
-            # chord_error_from_stack unwraps ChordError to the original exception
-            assert isinstance(fail_current.call_args[1]["exc"], KeyError)
-            assert "foo" in str(fail_current.call_args[1]["exc"])
+            error = fail_current.call_args[1]["exc"]
+            assert isinstance(error, ChordError)
+            assert str(error) == "Dependency some_id raised KeyError('foo')"
+            assert isinstance(error.__cause__, KeyError)
 
     def test_unlock_ready_failed_no_culprit(self):
         class Failed(TSRNoReport):
@@ -230,8 +231,8 @@ class test_unlock_chord_task(ChordCase):
         with self._chord_context(Failed) as (cb, retry, fail_current):
             fail_current.assert_called()
             assert fail_current.call_args[0][0] == cb.id
-            # chord_error_from_stack unwraps ChordError to the original exception
-            assert isinstance(fail_current.call_args[1]["exc"], KeyError)
+            assert isinstance(fail_current.call_args[1]["exc"], ChordError)
+            assert isinstance(fail_current.call_args[1]["exc"].__cause__, KeyError)
 
     @contextmanager
     def _chord_context(self, ResultCls, setup=None, group_id=None, **kwargs):

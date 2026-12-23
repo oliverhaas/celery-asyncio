@@ -731,14 +731,6 @@ what results can do [a result] then, on_ready again: 2 -> 4
 '''
 
 [[difference]]
-cause = "A failed chord raises the error of its task instead of ChordError"
-kind = "undecided"
-reason = "Decision 4 of the compatibility report. Our unit tests want it like this, but no page of the docs says so."
-behaviour = '''
-canvas on a worker [a failing chord]: ChordError -> KeyError
-'''
-
-[[difference]]
 cause = "What a worker answers to remote control"
 kind = "undecided"
 reason = "Tools such as Flower read these replies. What is not set is {} or False, or None instead of 0 for a priority, and the broker does not show options that a connection does not have here."

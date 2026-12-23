@@ -332,6 +332,8 @@ await result.aget(timeout=10)
   worker. `EagerResult.exists()` works too
 - `result.get(callback=f, propagate=False)` also calls `f` for a result that is
   already known
+- The `ChordError` of a failed chord has the error of the header task as its
+  `__cause__`. In Celery only its text names that error
 
 ### Signatures and canvases
 

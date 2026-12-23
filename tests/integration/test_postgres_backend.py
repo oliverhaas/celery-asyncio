@@ -19,7 +19,7 @@ from celery import Celery, states
 from celery.app.task import Context
 from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC, _store_retry
 from celery.backends.postgres import PostgresBackend
-from celery.exceptions import TimeoutError
+from celery.exceptions import ChordError, TimeoutError
 from celery.result import AsyncResult, GroupResult
 from celery.worker.control import UNSTARTED_STATES
 from tests.proxy import Proxy
@@ -764,8 +764,9 @@ def test_chord_header_failure_fails_callback_without_dispatching(make_app):
 
     assert dispatched == []
     assert backend.get_state(body_id) == states.FAILURE
-    with pytest.raises(RuntimeError, match="header broke"):
+    with pytest.raises(ChordError, match=r"raised RuntimeError\('header broke'\)") as failure:
         AsyncResult(body_id, app=app).get(timeout=5)
+    assert isinstance(failure.value.__cause__, RuntimeError)
 
 
 @pytest.mark.parametrize("applied_twice", [False, True])

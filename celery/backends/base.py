@@ -504,15 +504,6 @@ class Backend:
         if exc is None:
             exc = sys.exc_info()[1]
 
-        # Extract original exception from ChordError wrapper so that
-        # errbacks and fail_from_current_stack store the real exception,
-        # not the ChordError wrapper.  This matches what
-        # _handle_group_chord_error already does for group callbacks.
-        if isinstance(exc, ChordError) and exc.__cause__:
-            original_exc = exc.__cause__
-        else:
-            original_exc = exc
-
         try:
             backend = app._tasks[callback.task].backend
         except KeyError:
@@ -520,15 +511,15 @@ class Backend:
 
         # Handle group callbacks specially to prevent hanging body tasks
         if isinstance(callback, group):
-            exception_info = self._handle_group_chord_error(group_callback=callback, backend=backend, exc=original_exc)
-            backend._fail_chain(callback.options.get("chain"), original_exc)
+            exception_info = self._handle_group_chord_error(group_callback=callback, backend=backend, exc=exc)
+            backend._fail_chain(callback.options.get("chain"), exc)
             return exception_info
 
         # Same for a callback that is itself a chord, for a different reason
         # (see _handle_chord_chord_error).
         if isinstance(callback, chord):
-            exception_info = self._handle_chord_chord_error(chord_callback=callback, backend=backend, exc=original_exc)
-            backend._fail_chain(callback.options.get("chain"), original_exc)
+            exception_info = self._handle_chord_chord_error(chord_callback=callback, backend=backend, exc=exc)
+            backend._fail_chain(callback.options.get("chain"), exc)
             return exception_info
 
         # The failure has to be stored somewhere, and a callback that was never
@@ -550,11 +541,11 @@ class Backend:
             **callback,
         )
         try:
-            self._call_task_errbacks(fake_request, original_exc, None)
+            self._call_task_errbacks(fake_request, exc, None)
         except Exception as eb_exc:
-            original_exc = eb_exc
-        exception_info = backend.fail_from_current_stack(callback_id, exc=original_exc, callback=callback)
-        backend._fail_chain(callback.options.get("chain"), original_exc)
+            exc = eb_exc
+        exception_info = backend.fail_from_current_stack(callback_id, exc=exc, callback=callback)
+        backend._fail_chain(callback.options.get("chain"), exc)
         return exception_info
 
     def _handle_chord_chord_error(self, chord_callback, backend, exc=None):
@@ -690,11 +681,14 @@ class Backend:
         if serializer in EXCEPTION_ABLE_CODECS:
             return get_pickleable_exception(exc)
         exctype = type(exc)
-        return {
+        prepared = {
             "exc_type": getattr(exctype, "__qualname__", exctype.__name__),
             "exc_message": ensure_serializable(exc.args, self.encode),
             "exc_module": exctype.__module__,
         }
+        if isinstance(exc, ChordError) and isinstance(exc.__cause__, Exception):
+            prepared["exc_cause"] = self.prepare_exception(exc.__cause__, serializer)
+        return prepared
 
     def exception_to_python(self, exc):
         """Convert serialized exception to Python exception."""
@@ -703,6 +697,8 @@ class Backend:
         elif isinstance(exc, BaseException):
             if self.serializer in EXCEPTION_ABLE_CODECS:
                 exc = get_pickled_exception(exc)
+                if isinstance(exc, ChordError):
+                    exc.__cause__ = get_pickled_exception(exc.__cause__)
             return exc
         elif not isinstance(exc, dict):
             try:
@@ -732,6 +728,7 @@ class Backend:
             except KeyError, AttributeError:
                 cls = create_exception_cls(exc_type, celery.exceptions.__name__)
         exc_msg = exc.get("exc_message", "")
+        cause = exc.get("exc_cause")
 
         # If the recreated exception type isn't indeed an exception,
         # this is a security issue. Without the condition below, an attacker
@@ -763,6 +760,8 @@ class Backend:
         except Exception as err:  # noqa
             exc = Exception(f"{cls}({exc_msg})")
 
+        if cause is not None:
+            exc.__cause__ = self.exception_to_python(cause)
         return exc
 
     def prepare_value(self, result):
