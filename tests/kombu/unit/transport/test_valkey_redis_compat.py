@@ -88,6 +88,12 @@ class TestNormalizeUrl:
         url = normalize_url("valkeys://localhost:6379/0", redis)
         assert url.startswith("rediss://")
 
+    def test_a_socket_url_of_kombu_becomes_one_of_the_library(self):
+        import redis
+
+        url = normalize_url("redis+socket://:pw@/run/redis.sock?virtual_host=3", redis)
+        assert url == "unix://:pw@/run/redis.sock?db=3"
+
 
 class TestErrorTuples:
     """Tests for get_all_connection_errors() / get_all_channel_errors()."""

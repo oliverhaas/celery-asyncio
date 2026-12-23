@@ -143,6 +143,15 @@ class TestParseDbFromUrl:
     def test_empty_path(self):
         assert _parse_db_from_url("redis://localhost:6379/") == "0"
 
+    @pytest.mark.parametrize("url, db", [("redis+socket:///r.sock", "0"), ("redis+socket:///r?virtual_host=3", "3")])
+    def test_the_path_of_a_socket_is_no_database(self, url, db):
+        assert _parse_db_from_url(url) == db
+
+    def test_a_database_that_is_no_number_is_refused_without_showing_it(self):
+        with pytest.raises(ValueError, match="has to be a number") as raised:
+            _parse_db_from_url("redis://user:1234/word@localhost/0")
+        assert "word" not in str(raised.value)
+
 
 # ---------------------------------------------------------------------------
 # Channel key helpers
@@ -552,7 +561,22 @@ class TestAckReject:
 
         assert [len(c[1]["args"]) for c in ack_script.call_args_list] == [MAX_ACK_BATCH, 1]
 
-    async def test_every_ack_in_a_failed_batch_sees_the_error(self):
+    async def test_an_ack_is_sent_again_after_a_lost_connection(self, monkeypatch):
+        monkeypatch.setattr(valkey_redis, "ACK_RETRY_PAUSE", 0)
+        ch = _make_channel()
+        ch._ack_script = AsyncMock(side_effect=[RedisConnectionError("gone"), None, None])
+        ch._delivered["t1"] = ("q1", MagicMock())
+        ch._delivered["t2"] = ("q1", MagicMock())
+
+        await ch.basic_ack("t1")
+        assert [call[1]["args"] for call in ch._ack_script.await_args_list] == [["t1"], ["t1"]]
+
+        ch._ack_script.side_effect = [RedisConnectionError("gone"), None]
+        await ch.basic_reject("t2", requeue=False)
+        assert ch._ack_script.await_args[1]["args"] == ["t2"]
+
+    async def test_every_ack_in_a_failed_batch_sees_the_error(self, monkeypatch):
+        monkeypatch.setattr(valkey_redis, "ACK_RETRY_WINDOW", 0)
         ch = _make_channel()
         ch._ack_script = AsyncMock(side_effect=RedisConnectionError("gone"))
         ch._delivered["t1"] = ("q1", MagicMock())
@@ -835,6 +859,23 @@ class TestClose:
         assert sent == [["t1"]]
         ch._requeue_by_tag.assert_not_called()
 
+    async def test_close_does_not_wait_for_each_message_if_the_server_went_silent(self, monkeypatch, caplog):
+        monkeypatch.setattr(valkey_redis, "CLOSE_DRAIN_HEADROOM", 0.01)
+        ch = _make_channel(block_timeout=0.01)
+
+        async def silence(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        ch.client.zadd = AsyncMock(side_effect=silence)
+        ch._requeue_by_tag = AsyncMock(side_effect=silence)
+        ch._prefetch_buffer.extend(("q1", f"b{i}", "{}", 1, 1000.0) for i in range(5))
+        ch._delivered.update({f"t{i}": ("q1", MagicMock()) for i in range(5)})
+
+        await asyncio.wait_for(ch.close(), timeout=5)
+
+        assert not ch._delivered
+        assert "the visibility timeout restores the rest" in caplog.text
+
     async def test_a_cancelled_close_leaves_the_acks_on_their_way_alone(self):
         ch = _make_channel()
         ch._requeue_by_tag = AsyncMock()
@@ -918,6 +959,28 @@ class TestTransport:
 
         t = Transport(url="redis://localhost:6379/0?socket_timeout=60")
         assert "socket_timeout" not in t._client_kwargs()
+
+    def test_no_socket_timeout_means_the_default(self):
+        t = Transport(url="redis://localhost:6379", socket_timeout=None)
+        assert t._client_kwargs()["socket_timeout"] == DEFAULT_BLOCK_TIMEOUT + SOCKET_TIMEOUT_HEADROOM
+
+    @pytest.mark.parametrize("scheme", ["redis", "valkey"])
+    def test_options_that_nobody_reads_are_named_once_and_left_out(self, scheme, caplog):
+        valkey_redis._warn_without_effect.cache_clear()
+        options = {"sep": ":", "priority_steps": [0, 9], "client_name": "me", "retry_on_timeout": True}
+
+        for _ in range(2):
+            kwargs = Transport(url=f"{scheme}://localhost:6379", **options)._client_kwargs()
+
+        assert kwargs["client_name"] == "me"
+        assert kwargs["retry_on_timeout"] is True
+        assert not kwargs.keys() & {"sep", "priority_steps"}
+        assert [record.args[0] for record in caplog.records] == ["priority_steps, sep"]
+
+    @pytest.mark.parametrize("url", ["redis://localhost", "valkey://localhost", "redis+socket:///run/redis.sock"])
+    def test_a_tls_option_on_a_url_without_tls_is_refused(self, url):
+        with pytest.raises(ValueError, match="ssl_ca_certs: TLS needs a rediss:// or valkeys:// URL"):
+            Transport(url=url, ssl_ca_certs="ca.pem", sep=":")._client_kwargs()
 
     async def test_connect(self):
         t = Transport(url="redis://localhost:6379")
@@ -1189,6 +1252,13 @@ class TestCertificateCheck:
     async def test_it_goes_by_the_names_of_the_ssl_module_too(self, scheme, query, options, expected):
         connection = await self._connection(f"{scheme}://localhost/0{query}", **options)
         assert connection.cert_reqs == expected
+        assert connection.check_hostname is (expected != ssl.CERT_NONE)
+
+    @pytest.mark.parametrize("query, options", [("?ssl_check_hostname=false", {}), ("", {"ssl_check_hostname": False})])
+    async def test_the_host_name_can_be_left_out(self, scheme, query, options):
+        connection = await self._connection(f"{scheme}://localhost/0{query}", **options)
+        assert connection.cert_reqs == ssl.CERT_REQUIRED
+        assert connection.check_hostname is False
 
     @pytest.mark.parametrize(
         "query, options",
@@ -3074,7 +3144,7 @@ class TestRestoreOnCancel:
         ch.client.zadd = AsyncMock(side_effect=ConnectionError("down"))
 
         # Should not raise.
-        await ch._restore_to_queue("q1", "tag-x", score=42.0)
+        await ch._restore_to_queues({"q1": {"tag-x": 42.0}})
         ch.client.zadd.assert_awaited_once()
 
 
@@ -3395,13 +3465,13 @@ class TestPrefetchWindow:
     async def test_buffer_is_restored_for_the_cancelled_queue_only(self):
         ch = self._channel()
         ch._prefetch_buffer.extend(
-            [("q1", "t1", "{}", 1, 1000.0), ("q2", "t2", "{}", 1, 1001.0)],
+            [("q1", "t1", "{}", 1, 1000.0), ("q2", "t2", "{}", 1, 1001.0), ("q1", "t3", "{}", 1, 1002.0)],
         )
-        ch._restore_to_queue = AsyncMock()
+        ch._restore_to_queues = AsyncMock()
 
         await ch._restore_prefetch_buffer("q1")
 
-        ch._restore_to_queue.assert_awaited_once_with("q1", "t1", 1000.0)
+        ch._restore_to_queues.assert_awaited_once_with({"q1": {"t1": 1000.0, "t3": 1002.0}})
         assert list(ch._prefetch_buffer) == [("q2", "t2", "{}", 1, 1001.0)]
 
     @pytest.mark.asyncio
@@ -3415,10 +3485,10 @@ class TestPrefetchWindow:
         ch = self._channel()
         ch._prefetch_buffer.extend([("q1", "t1", "{}", 1, 1000.0)])
 
-        async def restore(_queue, _tag, score=None):
+        async def restore(_scores):
             ch._prefetch_buffer.append(("q2", "t9", "{}", 1, 1001.0))
 
-        ch._restore_to_queue = AsyncMock(side_effect=restore)
+        ch._restore_to_queues = AsyncMock(side_effect=restore)
 
         await ch._restore_prefetch_buffer("q1")
 

@@ -5,6 +5,7 @@ import os
 from contextlib import suppress
 from time import time
 from unittest.mock import patch
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
@@ -51,6 +52,30 @@ class TestConnection:
         assert conn.is_connected
         await conn.close()
         assert not conn.is_connected
+
+    @pytest.mark.parametrize("scheme", ["redis+socket", "valkey+socket"])
+    async def test_a_unix_socket(self, scheme, tmp_path, channel):
+        server = urlparse(REDIS_URL)
+
+        async def forward(reader, writer):
+            with suppress(ConnectionError):
+                while data := await reader.read(65536):
+                    writer.write(data)
+            writer.close()
+
+        async def serve(reader, writer):
+            up_reader, up_writer = await asyncio.open_connection(server.hostname, server.port)
+            await asyncio.gather(forward(reader, up_writer), forward(up_reader, writer))
+
+        path = tmp_path / "redis.sock"
+        queue = f"socket-{uuid4()}"
+        async with (
+            await asyncio.start_unix_server(serve, path),
+            Connection(f"{scheme}://{path}?virtual_host={server.path.strip('/')}") as conn,
+        ):
+            await (await conn.channel()).publish(b"{}", exchange="", routing_key=queue)
+
+        assert await channel.queue_purge(queue) == 1
 
     async def test_closing_the_connection_finishes_the_channel_work(self):
         """A channel does broker work as it closes: this must still reach Redis.

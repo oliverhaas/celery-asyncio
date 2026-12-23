@@ -26,6 +26,12 @@ Connection String
     valkeys://[USER:PASSWORD@]ADDRESS[:PORT][/DB]
     redis://[USER:PASSWORD@]ADDRESS[:PORT][/DB]
     rediss://[USER:PASSWORD@]ADDRESS[:PORT][/DB]
+    redis+socket://[USER:PASSWORD@]/PATH[?virtual_host=DB]
+    valkey+socket://[USER:PASSWORD@]/PATH[?virtual_host=DB]
+
+``valkeys://`` and ``rediss://`` check the certificate of the server and that it is for
+ADDRESS. ``?ssl_check_hostname=false`` turns off only the second check, for a server whose
+certificate has another name. Sentinel URLs are not supported.
 
 Transport Options
 =================
@@ -53,6 +59,9 @@ Transport Options
 * ``max_connections``: Maximum connections of each of the two pools (default: 100). A
   command that finds them all busy waits for one.
 
+Other options go to the client library if it knows them. The rest, such as ``priority_steps``,
+``sep``, ``queue_order_strategy`` and ``fanout_patterns`` of kombu, only cause a warning.
+
 Binding lifetime
 ================
 ``_kombu.binding.{exchange}`` is a sorted set scored with the unix time each binding goes
@@ -66,15 +75,16 @@ the two can no longer share it; the first bind converts an inherited set in plac
 """
 
 import asyncio
+import inspect
 import math
 import re
-import urllib.parse
 import uuid
 from collections import deque
 from contextlib import suppress
 from contextvars import ContextVar
 from functools import cache, partial
 from pathlib import Path
+from ssl import CERT_NONE
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -161,6 +171,9 @@ FAILED_SWEEP_PAUSE = 5.0
 MAX_CONSUME_BATCH = 100
 # The same ceiling for the acks sent together in one script run.
 MAX_ACK_BATCH = 100
+# How long acks are sent again after a lost connection, and the pause between two tries, in seconds.
+ACK_RETRY_WINDOW = 5.0
+ACK_RETRY_PAUSE = 0.25
 # How long the id of a publish is kept for a retry that comes late, in seconds. Only of a
 # publish whose reply nobody confirmed.
 PUBLISH_ID_LIFETIME = 3600
@@ -224,7 +237,7 @@ IDLE_POLL_INTERVAL = 0.1
 # drain. The iteration should complete within block_timeout; we give it a small
 # extra window before cancelling as a last resort. Cancellation during close
 # may strand a message, but visibility-timeout restore recovers them on the
-# next worker startup.
+# next worker startup. Handing back the messages of the channel gets as long.
 CLOSE_DRAIN_HEADROOM = 2.0
 
 DEFAULT_EXCHANGE = ""
@@ -255,6 +268,9 @@ _PUBLISH_MESSAGE_LUA = (_PACKAGE_DIR / "transport_publish_message.lua").read_tex
 _redis_connection_errors = get_all_connection_errors()
 _redis_channel_errors = get_all_channel_errors()
 
+#: The values of `ssl_cert_reqs` with which there is no name to check.
+_NO_CERTIFICATE = (None, "none", "CERT_NONE", CERT_NONE)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -279,8 +295,32 @@ def _is_wrongtype(exc: Exception) -> bool:
 def _parse_db_from_url(url: str) -> str:
     """Extract database number from Redis URL."""
     # The client libraries parse the URL as well, but show the password when that fails.
-    path = url_to_parts(url).path or ""
-    return path.strip("/") or "0"
+    parts = url_to_parts(url)
+    if parts.scheme.endswith("+socket"):
+        db = parts.query.get("virtual_host", "0")
+    else:
+        db = (parts.path or "").strip("/") or "0"
+    if not db.isdecimal():
+        # The libraries would use database 0. Without the value, which can be a part of the password.
+        raise ValueError("The database in a Valkey/Redis URL has to be a number.")
+    return db
+
+
+@cache
+def _connection_options(connection_class: Any) -> frozenset[str]:
+    """The options that the client library takes for a connection of this class, or for its pool."""
+    names = {name for cls in connection_class.__mro__ for name in inspect.signature(cls.__init__).parameters}
+    return frozenset(names | {"connection_class", "max_connections"})
+
+
+@cache
+def _warn_without_effect(options: tuple[str, ...]) -> None:
+    """Name the options that nobody reads, once per process and not for each connection."""
+    logger.warning(
+        "These transport options have no effect on Valkey/Redis: %s. The docstring of %s lists those that have one.",
+        ", ".join(options),
+        __name__,
+    )
 
 
 @cache
@@ -864,7 +904,8 @@ class Channel:
         With ``leaving``, the id of a channel that consumed it, only if no other channel
         still consumes it, and -1 if one does.
         """
-        aside = [self._prefixed(f"deleted:{uuid.uuid4()}:{part}") for part in ("queue", "index")]
+        aside = self._prefixed(f"deleted:{uuid.uuid4()}:")
+        old_queue, old_index = f"{aside}queue", f"{aside}index"
         script = await self._get_delete_queue_script()
         size = await script(
             keys=[
@@ -872,7 +913,8 @@ class Channel:
                 self._messages_index_key(queue),
                 self._messages_renewed_key(queue),
                 self._queue_consumers_key(queue),
-                *aside,
+                old_queue,
+                old_index,
                 *(self._binding_key(exchange) for exchange, _ in bindings),
             ],
             args=[leaving, DELETED_KEY_LIFETIME, *(member for _, member in bindings)],
@@ -885,8 +927,8 @@ class Channel:
         self._renewed.pop(queue, None)
         self.auto_delete_queues.discard(queue)
         self._binding_members.pop(queue, None)
-        await self._delete_messages(*aside)
-        await self._delete_messages(*reversed(aside))
+        await self._delete_messages(old_queue, old_index)
+        await self._delete_messages(old_index, old_queue)
         return size
 
     async def after_reply_message_received(self, queue: str) -> None:
@@ -1595,7 +1637,7 @@ class Channel:
             # The script already popped this tag, so a cancellation here would hide
             # the message until the visibility timeout. Put it back uncounted: nobody saw it.
             self._forget_delivery(delivery_tag)
-            await self._restore_to_queue(queue_name, delivery_tag, score)
+            await self._restore_to_queues({queue_name: {delivery_tag: score}})
             raise
         if not delivered:
             await self._restore_undeliverable(queue_name, delivery_tag, score)
@@ -1609,7 +1651,7 @@ class Channel:
     ) -> None:
         """Put back a message popped for a queue that no longer has a consumer.
 
-        Unlike `_restore_to_queue` this is not a cancellation path, so it is
+        Unlike `_restore_to_queues` this is not a cancellation path, so it is
         worth a warning: it means a `basic_cancel` raced an in-flight consume.
         """
         logger.warning(
@@ -1619,24 +1661,20 @@ class Channel:
             delivery_tag,
         )
         self._forget_delivery(delivery_tag)
-        await self._restore_to_queue(queue, delivery_tag, score)
+        await self._restore_to_queues({queue: {delivery_tag: score}})
 
-    async def _restore_to_queue(
-        self,
-        queue: str,
-        delivery_tag: str,
-        score: float,
-    ) -> None:
-        """Put a popped tag back on the queue ZSET. Best-effort recovery."""
+    async def _restore_to_queues(self, scores: dict[str, dict[str, float]]) -> None:
+        """Put popped tags, with their scores, back on the ZSETs of their queues. Best-effort recovery."""
         try:
-            await self.client.zadd(self._queue_key(queue), {delivery_tag: score})
+            for queue, tags in scores.items():
+                await self.client.zadd(self._queue_key(queue), tags)
         except Exception:
             # Reported rather than raised so the cancellation is not masked; the
-            # message stays in messages_index and the sweep re-enqueues it.
+            # messages stay in messages_index and the sweep re-enqueues them.
             logger.warning(
-                "Could not restore message %s to queue %r.",
-                delivery_tag,
-                queue,
+                "Could not put %d message(s) back on %s; the visibility timeout restores them.",
+                sum(map(len, scores.values())),
+                ", ".join(map(repr, scores)),
                 exc_info=True,
             )
 
@@ -1672,7 +1710,7 @@ class Channel:
             claimed = await self._claim(queues, (queue_key, float(score), delivery_tag))
         except BaseException:
             # Popped, so without this it would be hidden until the visibility timeout.
-            await self._restore_to_queue(queues[queue_keys.index(queue_key)], delivery_tag, float(score))
+            await self._restore_to_queues({queues[queue_keys.index(queue_key)]: {delivery_tag: float(score)}})
             raise
         return claimed and await self._deliver_buffered()
 
@@ -1913,7 +1951,7 @@ class Channel:
         event loop opens a batch and starts the task that sends it; every ack
         made before that task runs joins the batch, and the batch goes out as
         one script call. Each caller still returns only once its own message
-        is gone from Redis, and sees the error if the batch failed.
+        is gone from Redis, and sees the error if the batch failed for good.
         """
         batch = self._ack_batch
         if batch is None or len(batch[0]) >= MAX_ACK_BATCH:
@@ -1948,9 +1986,19 @@ class Channel:
         keys: list[str] = []
         for queue, delivery_tag in acked:
             keys += (self._messages_index_key(queue), self._message_key(delivery_tag), self._queue_key(queue))
+        deadline = monotonic() + ACK_RETRY_WINDOW
         try:
-            script = await self._get_ack_script()
-            await script(keys=keys, args=[delivery_tag for _, delivery_tag in acked])
+            while True:
+                try:
+                    script = await self._get_ack_script()
+                    await script(keys=keys, args=[delivery_tag for _, delivery_tag in acked])
+                    break
+                except _redis_connection_errors:
+                    # These tasks are done, and run again without their ack. It may have
+                    # arrived already, but a second one finds nothing to delete.
+                    if monotonic() >= deadline:
+                        raise
+                    await asyncio.sleep(ACK_RETRY_PAUSE)
         except asyncio.CancelledError:
             done.cancel()
             raise
@@ -1975,32 +2023,26 @@ class Channel:
             if requeue:
                 await self._requeue_by_tag(delivery_tag, leftmost=True)
             else:
-                # Atomic remove via Lua script
-                script = await self._get_ack_script()
-                await script(
-                    keys=[
-                        self._messages_index_key(queue),
-                        self._message_key(delivery_tag),
-                        self._queue_key(queue),
-                    ],
-                    args=[delivery_tag],
-                )
+                await self._remove_acked(queue, delivery_tag)
 
     async def _restore_prefetch_buffer(self, queue: str | None = None) -> None:
         """Put back messages claimed for this channel but never handed out.
 
         The loop re-reads the buffer on every pass, so a consume iteration
-        that finishes during one of the restores has its claim picked up here
-        too instead of being dropped by the final assignment.
+        that finishes during a restore has its claim picked up here too.
         """
-        keep: deque[tuple[str, str, bytes, int, float]] = deque()
-        while self._prefetch_buffer:
-            claimed = self._prefetch_buffer.popleft()
-            if queue is not None and claimed[0] != queue:
-                keep.append(claimed)
-                continue
-            await self._restore_to_queue(claimed[0], claimed[1], claimed[4])
-        self._prefetch_buffer = keep
+        while True:
+            scores: dict[str, dict[str, float]] = {}
+            keep: deque[tuple[str, str, bytes, int, float]] = deque()
+            for claimed in self._prefetch_buffer:
+                if queue is None or claimed[0] == queue:
+                    scores.setdefault(claimed[0], {})[claimed[1]] = claimed[4]
+                else:
+                    keep.append(claimed)
+            if not scores:
+                break
+            self._prefetch_buffer = keep
+            await self._restore_to_queues(scores)
         self._slot_freed.set()
 
     async def basic_recover(self, requeue: bool = True) -> None:
@@ -2410,6 +2452,24 @@ class Channel:
             periodic_task.cancel()
         await asyncio.gather(*periodic_tasks, return_exceptions=True)
 
+        # One limit for all of it: with a server that went silent, every single
+        # command would wait for the socket timeout.
+        limit = self._block_timeout + CLOSE_DRAIN_HEADROOM
+        try:
+            async with asyncio.timeout(limit):
+                await self._hand_back()
+        except TimeoutError:
+            logger.warning(
+                "Redis did not take back the messages of a channel within %.1fs at close; "
+                "the visibility timeout restores the rest.",
+                limit,
+            )
+        self._delivered.clear()
+        self._fanout_tags.clear()
+        self._consumers.clear()
+
+    async def _hand_back(self) -> None:
+        """Return what this channel holds, and leave its auto-delete queues."""
         await self._restore_prefetch_buffer()
 
         # The acks on their way must land, and gather would cancel them along with a cancelled close.
@@ -2430,14 +2490,10 @@ class Channel:
                         delivery_tag,
                         queue,
                     )
-        self._delivered.clear()
-        self._fanout_tags.clear()
 
         for queue in self._regular_queues():
             if self._shares_auto_delete(queue):
                 await self._leave_queue(queue)
-
-        self._consumers.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -2499,8 +2555,8 @@ class Transport(BaseTransport):
         #: racing for the first channel cannot each build and orphan a client pair.
         self._lock = asyncio.Lock()
 
-    #: Options this transport consumes itself; the rest of ``transport_options``
-    #: goes to ``from_url``. Every documented option is here or in the client signature.
+    #: Options this transport consumes itself. Of the rest of ``transport_options``,
+    #: what the client library knows goes to ``from_url``.
     _TRANSPORT_ONLY_OPTIONS = frozenset(
         {
             "block_timeout",
@@ -2517,7 +2573,7 @@ class Transport(BaseTransport):
     )
 
     def _client_kwargs(self) -> dict[str, Any]:
-        """Client keyword arguments, with a socket timeout that fits the block.
+        """The options for the client library, with a socket timeout that fits the block.
 
         redis-py and valkey-py read a reply under their own socket timeout,
         five seconds by default, and pass no separate deadline for a blocking
@@ -2529,14 +2585,28 @@ class Transport(BaseTransport):
         breaking the consume loop.
         """
         kwargs = {k: v for k, v in self._options.items() if k not in self._TRANSPORT_ONLY_OPTIONS}
+        known = _connection_options(self._connection_class())
+        unknown = tuple(sorted(kwargs.keys() - known))
+        if tls := [name for name in unknown if name == "ssl" or name.startswith("ssl_")]:
+            # Not only a warning, as somebody relies on these.
+            raise ValueError(
+                f"Cannot use the transport options {', '.join(tls)}: TLS needs a rediss:// or valkeys:// URL, "
+                f"and {self._lib.__name__}-py has to know the option.",
+            )
+        if unknown:
+            _warn_without_effect(unknown)
+            kwargs = {k: v for k, v in kwargs.items() if k in known}
         kwargs.setdefault("max_connections", DEFAULT_MAX_CONNECTIONS)
         if "ssl_cert_reqs" in kwargs:
             kwargs["ssl_cert_reqs"] = client_cert_reqs(kwargs["ssl_cert_reqs"])
+        if "ssl_check_hostname" in known and self._configured("ssl_cert_reqs", "required") not in _NO_CERTIFICATE:
+            # valkey-py takes the certificate of any host unless it is told not to.
+            kwargs.setdefault("ssl_check_hostname", True)
         block_timeout = _duration_option(self._options, "block_timeout", DEFAULT_BLOCK_TIMEOUT)
-        configured = self._configured_socket_timeout()
+        configured = self._configured("socket_timeout")
         if configured is None:
             kwargs["socket_timeout"] = block_timeout + SOCKET_TIMEOUT_HEADROOM
-        elif configured <= block_timeout:
+        elif float(configured) <= block_timeout:
             raise ValueError(
                 f"socket_timeout ({configured}s) must be greater than block_timeout "
                 f"({block_timeout}s), or every blocking consume ends in a read "
@@ -2544,19 +2614,17 @@ class Transport(BaseTransport):
             )
         return kwargs
 
-    def _configured_socket_timeout(self) -> float | None:
-        """The socket timeout the caller asked for, if any.
+    def _connection_class(self) -> Any:
+        """The class of the client library that ``from_url`` takes for the connections."""
+        scheme = url_to_parts(self._url).scheme
+        library = self._lib.asyncio
+        if scheme == "unix":
+            return library.UnixDomainSocketConnection
+        return library.SSLConnection if scheme in ("rediss", "valkeys") else library.Connection
 
-        A query parameter on the URL wins over a keyword argument in
-        ``from_url``, so both places have to be read.
-        """
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(self._url).query)
-        values = query.get("socket_timeout")
-        if values:
-            return float(values[-1])
-        if "socket_timeout" in self._options:
-            return float(self._options["socket_timeout"])
-        return None
+    def _configured(self, option: str, default: Any = None) -> Any:
+        """What the caller set for an option of the client. The URL wins, as in ``from_url``."""
+        return url_to_parts(self._url).query.get(option, self._options.get(option, default))
 
     def _process_credential_provider(self) -> dict[str, Any]:
         """Process credential_provider option and return extra kwargs for Redis client.

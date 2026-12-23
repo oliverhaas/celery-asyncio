@@ -53,6 +53,8 @@ _TRANSPORT_MODULES = {
     "valkeys": "valkey_redis",
     "redis": "valkey_redis",
     "rediss": "valkey_redis",
+    "redis+socket": "valkey_redis",
+    "valkey+socket": "valkey_redis",
     "memory": "memory",
     "filesystem": "filesystem",
     "postgres": "postgres",

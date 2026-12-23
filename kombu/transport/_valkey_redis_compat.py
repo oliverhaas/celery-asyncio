@@ -60,7 +60,7 @@ def resolve_lib(url: str = "") -> types.ModuleType:
 
     Raises ImportError if neither library is installed.
     """
-    scheme = urlparse(url).scheme.lower() if url else ""
+    scheme = urlparse(url).scheme.lower().removesuffix("+socket") if url else ""
 
     if scheme in ("valkey", "valkeys"):
         if _VALKEY_AVAILABLE:
@@ -108,10 +108,13 @@ def client_cert_reqs(value: Any) -> Any:
 
 
 def normalize_url(url: str, lib: types.ModuleType) -> str:
-    """Rewrite a broker URL for `lib`: valkey:// → redis:// or vice versa, and `ssl_cert_reqs`.
+    """Rewrite a broker URL for `lib`: valkey:// → redis:// or vice versa, sockets, and `ssl_cert_reqs`.
 
-    Each library only accepts its own URL scheme.
+    Each library only accepts its own URL scheme, and ``unix://`` for a socket.
     """
+    url, sockets = re.subn(r"^(redis|valkey)\+socket://", "unix://", url, flags=re.IGNORECASE)
+    if sockets:
+        return re.sub(r"(?<=[?&])virtual_host=", "db=", url)
     url = re.sub(r"(?<=[?&]ssl_cert_reqs=)\w+", lambda match: client_cert_reqs(match[0]), url)
     lib_name = lib.__name__  # "redis" or "valkey"
     parsed = urlparse(url)

@@ -119,11 +119,20 @@ AMQP libraries are gone, so `pyamqp://` and `librabbitmq://` raise a
 |--------|-----------|
 | `amqp://`, `amqps://` | RabbitMQ, over aio-pika |
 | `redis://`, `rediss://`, `valkey://`, `valkeys://` | Valkey or Redis |
+| `redis+socket://`, `valkey+socket://` | Valkey or Redis on a unix socket: `redis+socket:///run/redis.sock?virtual_host=1` |
 | `postgresql://`, `postgres://`, `postgresql+psycopg://` | PostgreSQL |
 | `filesystem://` | a directory of message files |
 | `memory://` | in-process, for tests |
 
-`pyamqp://guest@localhost//` becomes `amqp://guest@localhost//`.
+`pyamqp://guest@localhost//` becomes `amqp://guest@localhost//`. There is no
+`sentinel://` broker, only the result backend works with Sentinel.
+
+`valkeys://` checks that the certificate of the server has the name of its host,
+as `rediss://` does. Add `?ssl_check_hostname=false` if it does not.
+
+The options `priority_steps`, `sep`, `queue_order_strategy` and
+`fanout_patterns` of the Redis transport have no effect. The worker logs a
+warning that names them.
 
 Hosts that share the directory of `filesystem://` need a file system whose locks
 (`flock`) hold between them, or one host delivers the messages again that another
