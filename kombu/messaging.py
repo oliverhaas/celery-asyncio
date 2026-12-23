@@ -671,6 +671,8 @@ class Consumer:
             if tag is not None and self._channel is not None:
                 await self._channel.basic_cancel(tag)
             self._consumer_tags.pop(name, None)
+            # An auto-delete queue is gone with its last consumer.
+            self._declared.discard(name)
 
     @must_await
     async def qos(self, prefetch_count: int = 0) -> None:

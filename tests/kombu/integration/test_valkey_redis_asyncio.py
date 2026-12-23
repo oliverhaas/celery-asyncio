@@ -1502,6 +1502,31 @@ class TestQueueRemoval:
 
         assert await load_bindings(old, "ex") == [("handover", "rk")]
 
+    async def test_the_heartbeat_renews_the_note_of_a_consumer(self, own_db):
+        channel = await own_db[0].default_channel()
+        await channel.declare_queue(Queue("held", auto_delete=True))
+        await channel.basic_consume("held", callback=lambda *args: None)
+        key = channel._queue_consumers_key("held")
+        await channel.client.zadd(key, {channel._channel_id: 0})
+
+        await channel._update_messages_index()
+
+        assert await channel.client.zscore(key, channel._channel_id) > time()
+
+    async def test_a_consumer_that_was_cancelled_can_start_again(self, own_db):
+        queue = Queue("again", Exchange("ex"), routing_key="rk", auto_delete=True)
+        channel = await own_db[0].default_channel()
+        received = []
+        consumer = Consumer(channel, [queue], callbacks=[lambda body, message: received.append(body)], no_ack=True)
+        await consumer.consume()
+        await consumer.cancel()
+        await consumer.consume()
+
+        await channel.publish(JSON_MESSAGE, exchange="ex", routing_key="rk")
+
+        assert await channel.drain_events(timeout=5)
+        assert len(received) == 1
+
     async def test_a_channel_knows_the_exchanges_that_another_one_declared(self, own_db):
         first, second = await own_db[0].channel(), await own_db[0].channel()
         await first.declare_exchange(Exchange("ex", type="topic"))
