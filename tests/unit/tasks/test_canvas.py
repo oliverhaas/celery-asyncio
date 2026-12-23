@@ -838,25 +838,23 @@ class test_chain(CanvasCase):
         assert prepared_tasks[0].task == self.add.name
         assert isinstance(results[0], AsyncResult)
 
-    def test_prepare_steps_set_last_task_id_to_chain(self):
-        last_task = self.add.s(2).set(task_id="42")
-        c = self.add.s(4) | last_task
-        assert c.id is None
-        tasks, _ = c.prepare_steps((), {}, c.tasks, last_task_id=last_task.id)
-        assert c.id == last_task.id
-
-    def test_prepare_steps_sets_the_chain_id_when_none_was_given(self):
-        # Without an explicit last_task_id the chain kept id=None. A chain used
-        # as a chord body then reached get_key_for_task(None) in the chord
-        # error handler and raised instead of recording the failure (upstream
-        # 72e9240aa, issue #4834).
+    def test_a_frozen_chain_has_the_id_of_its_last_task(self):
         c = self.add.s(4) | self.add.s(2)
-        assert c.id is None
 
-        _, results = c.prepare_steps((), {}, c.tasks)
+        result = c.freeze()
 
-        assert c.id is not None
-        assert c.id == results[0].id
+        assert c.id == result.id == c.tasks[-1].id
+
+    @pytest.mark.parametrize("last", ["task", "chord", "chain"])
+    def test_a_chain_sent_twice_gets_two_ids(self, last):
+        step = {
+            "task": self.add.s(2),
+            "chord": chord([self.add.s(2), self.add.s(3)], self.xsum.s()),
+            "chain": chain(self.add.s(2), self.add.s(3)),
+        }[last]
+        c = chain(self.add.s(1, 1), step)
+
+        assert c.apply_async().id != c.apply_async().id
 
     @pytest.mark.parametrize("allow_error_cb_on_chord_header", [False, True])
     def test_prepare_steps_links_the_error_to_the_chord_body_exactly_once(self, allow_error_cb_on_chord_header):

@@ -1707,12 +1707,11 @@ class _chain(Signature):
                 while node.parent:
                     node = node.parent
                 prev_res = node
-        # The last task's real id, not the parameter that was passed in: when
-        # no id was requested `last_task_id` is None, and a chain left with
-        # id=None as a chord body makes get_key_for_task(None) raise in the
-        # error handler (upstream 72e9240aa, issue #4834).
-        self.id = results[0].id if results else last_task_id
-        if clone:
+        if not clone:
+            # The error handler of a chord needs the id of a chain body (upstream #4834).
+            # A send must not set it: the next send of this chain would reuse the id.
+            self.id = results[0].id if results else last_task_id
+        else:
             for task in tasks:
                 _strip_chord_header_links(task)
         return tasks, results
