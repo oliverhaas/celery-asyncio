@@ -311,7 +311,14 @@ class PromiseProxy(Proxy):
         return self._get_current_object()
 
     def __evaluate__(self, _clean=("_Proxy__local", "_Proxy__args", "_Proxy__kwargs")):
-        thing = Proxy._get_current_object(self)
+        try:
+            thing = Proxy._get_current_object(self)
+        except AttributeError:
+            if not self.__evaluated__():
+                raise
+        if self.__evaluated__():
+            # Another thread was faster, and has removed the function and its arguments.
+            return object.__getattribute__(self, "__thing")
         object.__setattr__(self, "__thing", thing)
         for attr in _clean:
             try:
@@ -325,8 +332,11 @@ class PromiseProxy(Proxy):
             pass
         else:
             try:
-                while pending:
-                    fun, args, kwargs = pending.popleft()
+                while True:
+                    try:
+                        fun, args, kwargs = pending.popleft()
+                    except IndexError:
+                        break
                     fun(*args, **kwargs)
             finally:
                 try:

@@ -1,3 +1,5 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from kombu.utils.objects import cached_property
@@ -56,8 +58,8 @@ class test_cached_property:
         x = X()
 
         # Getting does not take the lock: functools.cached_property dropped
-        # its own in 3.12, and the documented consequence is that a racing
-        # first access may compute the value twice, not that it corrupts.
+        # its own in 3.12. A racing first access may compute the value twice,
+        # and then all of them get the same one.
         with mock.patch.object(X.foo, "lock") as mock_lock:
             assert x.foo == 42
         mock_lock.__enter__.assert_not_called()
@@ -75,3 +77,17 @@ class test_cached_property:
         assert x.foo == 42
         mock_lock.__enter__.assert_called_once()
         mock_lock.__exit__.assert_called_once()
+
+    def test_threads_that_get_there_together_share_one_value(self):
+        together = threading.Barrier(2)
+
+        class X:
+            @cached_property
+            def foo(self):
+                together.wait(timeout=5)
+                return object()
+
+        x = X()
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(lambda _: x.foo, range(2))
+        assert first is second is x.foo

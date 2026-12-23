@@ -322,6 +322,20 @@ class test_PromiseProxy:
         with pytest.raises(AttributeError):
             object.__getattribute__(p, "__pending__")
 
+    def test_the_first_of_two_threads_wins(self):
+        made = []
+
+        def make():
+            if not made:
+                made.append("slow")
+                proxy._get_current_object()
+                return "slow"
+            return "fast"
+
+        proxy = PromiseProxy(make)
+        assert proxy._get_current_object() == "fast"
+        assert proxy._get_current_object() == "fast"
+
     def test_maybe_evaluate(self):
         x = PromiseProxy(lambda: 30)
         assert not x.__evaluated__()

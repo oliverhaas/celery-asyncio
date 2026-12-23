@@ -595,6 +595,8 @@ class Celery:
         self.strict_typing = strict_typing
 
         self.configured = False
+        self._conf_loaded = False
+        self._conf_lock = threading.RLock()
         self._config_source = config_source
         # `silent` outlives `config_from_object`: the import happens later, in
         # `_load_config`, and after a reduction (upstream 2c4d47da0).
@@ -837,10 +839,11 @@ class Celery:
         name = name or self.gen_task_name(fun.__name__, fun.__module__)
         base = base or self.Task
 
+        # Kept as passed for the duplicate check: `__wrapped__` reads back
+        # as a bound method under `bind` and as the pydantic wrapper.
+        decorated_fun = fun
+        task = None
         if name not in self._tasks:
-            # Kept as passed for the duplicate check: `__wrapped__` reads back
-            # as a bound method under `bind` and as the pydantic wrapper.
-            decorated_fun = fun
             dump_pydantic_arguments = None
             if pydantic is True:
                 fun = pydantic_wrapper(self, fun, name, pydantic_strict, pydantic_context, pydantic_dump_kwargs)
@@ -873,21 +876,23 @@ class Celery:
                 task.__qualname__ = fun.__qualname__
             except AttributeError:
                 pass
-            self._tasks[task.name] = task
             task.bind(self)  # connects task to this app
             add_autoretry_behaviour(task, **options)
-        else:
-            task = self._tasks[name]
+            # Last, as another thread may use it from here on, or be about to
+            # register the same function: the first one counts for both.
+            self._tasks.setdefault(name, task)
+        registered = self._tasks[name]
+        if registered is not task:
             # A task registered by class has no function to compare against.
-            existing_fun = getattr(task, "_decorated_fun", None)
-            if existing_fun is not None and existing_fun is not fun:
+            existing_fun = getattr(registered, "_decorated_fun", None)
+            if existing_fun is not None and existing_fun is not decorated_fun:
                 self._warn_duplicate_task_name(
                     name,
-                    task,
-                    fun,
+                    registered,
+                    decorated_fun,
                     "The new callable was not registered; calls under this name reach the callable registered first.",
                 )
-        return task
+        return registered
 
     def register_task(self, task, **options):
         """Utility for registering a task-based class.
@@ -942,6 +947,9 @@ class Celery:
         This loads built-in tasks, evaluates pending task decorators,
         reads configuration, etc.
         """
+        if not self.finalized:
+            # Load the configuration outside the mutex: its receivers may finalize the app too.
+            self.conf.get("timezone")
         with self._finalize_mutex:
             if not self.finalized:
                 if auto and not self.autofinalize:
@@ -953,7 +961,7 @@ class Celery:
                 while pending:
                     maybe_evaluate(pending.popleft())
 
-                for task in self._tasks.values():
+                for task in list(self._tasks.values()):
                     task.bind(self)
 
                 self.on_after_finalize.send(sender=self)
@@ -1005,6 +1013,7 @@ class Celery:
             if self.loader.config_from_object(obj, silent=silent):
                 # Not before the load: a silent failure leaves `configured` set,
                 # and `add_defaults` and the rest read `_conf` (upstream 1a3ea2eb8).
+                self._conf_loaded = False
                 self._conf = None
                 return self.conf
 
@@ -1618,16 +1627,30 @@ class Celery:
                 as soon as you access a key the configuration is read.
         """
         try:
-            conf = self._conf = self._load_config()
+            return self._load_config()
         except AttributeError as err:
             # AttributeError is not propagated, it is "handled" by
             # PendingConfiguration parent class. This causes
             # confusing RecursionError.
             raise ModuleNotFoundError(*err.args) from err
 
-        return conf
-
     def _load_config(self):
+        """Load the configuration, unless it is loaded, and return it."""
+        if not self._conf_loaded:
+            with self._conf_lock:
+                loaded_by_another_thread = self._conf_loaded
+                if not loaded_by_another_thread:
+                    self._load_config_once()
+                    self._conf_loaded = True
+            # Not under the lock: a receiver that sends a task waits for the event
+            # loop's thread, which reads the configuration too.
+            if not loaded_by_another_thread:
+                self.on_after_configure.send(sender=self, source=self._conf)
+                # Last, as a warning can be an error.
+                warn_removed_settings(self._conf)
+        return self._conf
+
+    def _load_config_once(self):
         if isinstance(self.on_configure, Signal):
             self.on_configure.send(sender=self)
         else:
@@ -1660,11 +1683,6 @@ class Celery:
         while pending_beat:
             periodic_task_args, periodic_task_kwargs = pending_beat.popleft()
             self._add_periodic_task(*periodic_task_args, **periodic_task_kwargs)
-
-        self.on_after_configure.send(sender=self, source=self._conf)
-        # Last, as a warning can be an error.
-        warn_removed_settings(self._conf)
-        return self._conf
 
     def signature(self, *args, **kwargs):
         """Return a new :class:`~celery.Signature` bound to this app."""
@@ -1972,19 +1990,26 @@ class Celery:
     def backend(self):
         """Current backend instance."""
         if self._backend is None:
-            self._backend = self._get_backend()
+            backend = self._get_backend()
+            with self._conf_lock:
+                if self._backend is None:
+                    self._backend = backend
         return self._backend
 
     @property
     def conf(self):
         """Current configuration."""
-        if self._conf is None:
-            self._conf = self._load_config()
+        if not self._conf_loaded:
+            with self._conf_lock:  # another thread may be in the middle of loading it
+                missing = self._conf is None
+            if missing:
+                self._load_config()
         return self._conf
 
     @conf.setter
     def conf(self, d):
         self._conf = d
+        self._conf_loaded = True
 
     @cached_property
     def control(self):

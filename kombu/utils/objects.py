@@ -22,6 +22,17 @@ class cached_property(_cached_property):
         # We need it for thread-safe __set__/__delete__ (especially for 3.14t free-threading).
         self.lock = RLock()
 
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        cache = instance.__dict__
+        try:
+            return cache[self.attrname]
+        except KeyError:
+            # Threads that get here together all use the value of the first to finish.
+            # No lock: what one of them computes may wait for another thread.
+            return cache.setdefault(self.attrname, self.func(instance))
+
     def __set__(self, instance, value):
         with self.lock:
             if self.__set is not None:

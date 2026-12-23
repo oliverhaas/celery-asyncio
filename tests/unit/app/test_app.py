@@ -5,9 +5,11 @@ import inspect
 import os
 import ssl
 import threading
+import time
 import typing
 import uuid
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -2187,6 +2189,60 @@ class test_overridden_send_task:
                 return "sent"
 
         assert await Both(set_as_current=False).asend_task("t") == "sent"
+
+
+class test_first_use_by_several_threads:
+    def _run(self, *functions):
+        with ThreadPoolExecutor(len(functions)) as pool:
+            return [future.result() for future in [pool.submit(fun) for fun in functions]]
+
+    def test_the_configuration_is_loaded_once(self):
+        app = Celery(set_as_current=False)
+        app.config_from_object({"broker_url": "memory://configured"})
+        app.add_defaults(lambda: {"from_defaults": 1})
+        loaded = []
+
+        def load_slowly(**kwargs):
+            loaded.append(1)
+            time.sleep(0.1)
+
+        app.on_configure.connect(load_slowly)
+        seen = self._run(*[lambda: (app.conf.broker_url, app.conf.from_defaults)] * 4)
+
+        assert seen == [("memory://configured", 1)] * 4
+        assert loaded == [1]
+
+    def test_a_receiver_can_send_a_task_when_the_configuration_is_loaded(self):
+        app = Celery(set_as_current=False)
+        app.config_from_object({"broker_url": "memory://"})
+        sent = []
+
+        def send(**kwargs):
+            sent.append(app.send_task("t.configured"))
+
+        app.on_after_configure.connect(send)
+        assert app.conf.broker_url == "memory://"
+        assert len(sent) == 1
+
+    def test_a_lazy_task_is_created_once(self):
+        app = Celery(set_as_current=False)
+        together = threading.Barrier(2)
+        type_checker = app.type_checker
+
+        def check_together(fun, **kwargs):
+            if fun.__name__ == "lazy":
+                together.wait(timeout=5)
+            return type_checker(fun, **kwargs)
+
+        app.type_checker = check_together
+
+        @app.task(shared=False)
+        def lazy():
+            pass
+
+        first, second = self._run(lazy._get_current_object, lazy._get_current_object)
+
+        assert first is second is app.tasks[lazy.name]
 
 
 class test_defaults:
