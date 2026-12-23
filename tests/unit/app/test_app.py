@@ -1885,6 +1885,19 @@ class test_broker_connection_reuse:
         assert not connected[0].is_connected
         assert not app._async_connections
 
+    def test_nothing_is_kept_for_a_loop_that_was_closed_by_hand(self):
+        app = self._app("t.reuse.by_hand")
+        app.conf.task_send_sent_event = True
+
+        loops = [asyncio.new_event_loop() for _ in range(3)]
+        for loop in loops:
+            loop.run_until_complete(app.asend_task("t.reuse.by_hand"))
+            loop.close()
+
+        assert list(app._async_connections) == loops[-1:]
+        assert list(app._async_connection_guards) == loops[-1:]
+        assert list(app.amqp._event_dispatchers) == loops[-1:]
+
     def test_send_task_publishes_on_the_connection_it_is_given(self):
         app = self._app("t.reuse.given")
         given = app.connection_for_write()

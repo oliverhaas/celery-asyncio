@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from kombu.utils.eventloop import LoopRunner, current_loop, default_loop_runner
+from kombu.utils.eventloop import LoopRunner, close_with_loop, current_loop, default_loop_runner
 
 
 class test_current_loop:
@@ -13,6 +13,21 @@ class test_current_loop:
 
     async def test_the_running_one_inside(self):
         assert current_loop() is asyncio.get_running_loop()
+
+
+class test_close_with_loop:
+    async def test_a_dropped_guard_closes_while_the_loop_goes_on(self):
+        closed = asyncio.Event()
+
+        async def close():
+            closed.set()
+
+        guard = close_with_loop(asyncio.get_running_loop(), close)
+        await asyncio.sleep(0)
+        assert not closed.is_set()
+
+        del guard
+        await asyncio.wait_for(closed.wait(), 5)
 
 
 class test_LoopRunner:

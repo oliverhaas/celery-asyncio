@@ -50,7 +50,7 @@ from celery.local import PromiseProxy, maybe_evaluate
 from celery.utils import abstract
 from celery.utils.collections import AttributeDictMixin
 from celery.utils.dispatch import Signal
-from celery.utils.eventloop import current_loop, default_loop_runner
+from celery.utils.eventloop import close_with_loop, current_loop, default_loop_runner, drop_closed_loops
 from celery.utils.functional import first, head_from_fun, maybe_list
 from celery.utils.imports import gen_task_name, instantiate, qualname, symbol_by_name
 from celery.utils.log import get_logger
@@ -86,11 +86,6 @@ def _annotation_is_class(annotation):
 def _annotation_issubclass(annotation, cls):
     """Test if a given annotation is a subclass of cls."""
     return _annotation_is_class(annotation) and issubclass(annotation, cls)
-
-
-async def _start_generator(generator):
-    """Run `generator` up to its first yield, registering it with the loop."""
-    await anext(generator)
 
 
 # Load all builtin tasks
@@ -527,8 +522,7 @@ class Celery:
         self._local = threading.local()
         self._backend_cache = None
         # One broker connection per event loop, since a connection's transport
-        # belongs to the loop that opened it. Weakly keyed so a loop that goes
-        # away takes its connection with it.
+        # belongs to the loop that opened it.
         self._async_connections = weakref.WeakKeyDictionary()
         self._async_connection_guards = weakref.WeakKeyDictionary()
         self._async_connections_lock = threading.Lock()
@@ -1801,6 +1795,8 @@ class Celery:
             with self._async_connections_lock:
                 connection = self._async_connections.get(loop)
                 if connection is None:
+                    drop_closed_loops(self._async_connections)
+                    drop_closed_loops(self._async_connection_guards)
                     connection = self._async_connections[loop] = self.connection_for_write()
                     if loop is current_loop():
                         # The background loop is closed by its own runner.
@@ -1808,30 +1804,15 @@ class Celery:
         return connection
 
     def _close_with_loop(self, loop, connection):
-        """Close `connection` when `loop` shuts down.
+        """Close `connection` when `loop` shuts down."""
 
-        A loop that closes while its connection is still cached leaves a
-        socket that cannot be closed afterwards: closing is a coroutine and
-        the only loop that could run it is gone. Asyncio has no callback for
-        a loop closing, but a runner closes the async generators it started
-        before it closes the loop, so a generator parked on a `yield` gets to
-        clean up while the loop is still there.
-        """
+        async def close():
+            if self._async_connections.get(loop) is connection:
+                del self._async_connections[loop]
+                del self._async_connection_guards[loop]
+            await connection.close()
 
-        async def close_at_loop_shutdown():
-            try:
-                yield
-            finally:
-                if self._async_connections.get(loop) is connection:
-                    del self._async_connections[loop]
-                    del self._async_connection_guards[loop]
-                await connection.close()
-
-        guard = close_at_loop_shutdown()
-        # Held for the loop's lifetime: dropping the last reference to a
-        # suspended generator makes the loop close it right away.
-        self._async_connection_guards[loop] = guard
-        loop.create_task(_start_generator(guard))
+        self._async_connection_guards[loop] = close_with_loop(loop, close)
 
     async def ensure_async_connection(self):
         """Return this loop's broker connection, connected."""

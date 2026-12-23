@@ -6,10 +6,10 @@ import concurrent.futures
 import contextvars
 import os
 import threading
-from collections.abc import Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine, MutableMapping
 from typing import Any, TypeVar
 
-__all__ = ("LoopRunner", "current_loop", "default_loop_runner")
+__all__ = ("LoopRunner", "close_with_loop", "current_loop", "default_loop_runner", "drop_closed_loops")
 
 _R = TypeVar("_R")
 
@@ -21,6 +21,35 @@ def current_loop() -> asyncio.AbstractEventLoop | None:
         return asyncio.get_running_loop()
     except RuntimeError:
         return None
+
+
+def close_with_loop(
+    loop: asyncio.AbstractEventLoop, close: Callable[[], Coroutine[Any, Any, None]]
+) -> AsyncGenerator[None]:
+    """Await `close()` on `loop` when it shuts down, or when the returned guard is dropped."""
+
+    # Asyncio has no callback for a loop closing, but a runner closes the async
+    # generators of its loop first. One parked on a `yield` can clean up then.
+    # Dropping its last reference closes it too, so the caller has to keep it.
+    async def close_at_loop_shutdown() -> AsyncGenerator[None]:
+        try:
+            yield
+        finally:
+            await close()
+
+    guard = close_at_loop_shutdown()
+    loop.create_task(guard.__anext__())
+    return guard
+
+
+def drop_closed_loops(cache: MutableMapping[asyncio.AbstractEventLoop, Any]) -> None:
+    """Remove the entries of closed loops from `cache`, a mapping keyed by loop."""
+
+    # Weak keys alone do not: whatever is bound to a loop refers to it, so the
+    # entry keeps its own key alive.
+    for loop in list(cache):
+        if loop.is_closed():
+            cache.pop(loop, None)
 
 
 def _cancel_all_tasks(loop: asyncio.AbstractEventLoop) -> None:

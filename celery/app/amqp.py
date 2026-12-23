@@ -11,7 +11,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from kombu import Connection, Consumer, Exchange, Producer, Queue
 from kombu.common import Broadcast
-from kombu.utils.eventloop import current_loop, default_loop_runner
+from kombu.utils.eventloop import current_loop, default_loop_runner, drop_closed_loops
 from kombu.utils.functional import maybe_list
 from kombu.utils.objects import cached_property
 
@@ -787,6 +787,7 @@ class AMQP:
         loop = current_loop() or default_loop_runner().loop
         dispatcher = self._event_dispatchers.get(loop)
         if dispatcher is None:
+            drop_closed_loops(self._event_dispatchers)
             # publish() is called with the task's own producer, so this needs
             # no connection of its own and never has to be enabled.
             dispatcher = self._event_dispatchers[loop] = self.app.events.Dispatcher(enabled=False)
