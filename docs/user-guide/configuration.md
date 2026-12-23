@@ -52,8 +52,9 @@ For a login with a client certificate on RabbitMQ, set
 `broker_login_method = "EXTERNAL"`. For PostgreSQL, the login and the TLS have to
 be in the URL, such as `?sslmode=verify-full`.
 
-The certificate has to be for the host in the URL. `valkeys://` checks this only
-with `"ssl_check_hostname": True`, or `?ssl_check_hostname=True` in the URL.
+The certificate has to be for the host in the URL. If it is not, add
+`"ssl_check_hostname": False` for Valkey and Redis, or
+`?ssl_check_hostname=false` to the URL.
 
 ### Several brokers
 
@@ -455,7 +456,7 @@ app.conf.result_backend_transport_options = {
 app.config_from_object({
     "result_backend": (
         "valkeys://cache:6379/1"
-        "?ssl_cert_reqs=required&ssl_check_hostname=true&ssl_ca_certs=/etc/ssl/ca.pem"
+        "?ssl_cert_reqs=required&ssl_ca_certs=/etc/ssl/ca.pem"
     ),
 })
 ```
@@ -463,13 +464,8 @@ app.config_from_object({
 | Parameter | Description |
 |-----------|-------------|
 | `ssl_cert_reqs` | `required`, `optional` or `none`. A `rediss://` URL must have it. `valkeys://` uses `required` without it |
-| `ssl_check_hostname` | Refuse a certificate that belongs to another host |
+| `ssl_check_hostname` | `false` takes a valid certificate of any host |
 | `ssl_ca_certs`, `ssl_certfile`, `ssl_keyfile` | Paths of the CA certificates, the client certificate and its key |
-
-Set `ssl_check_hostname=true` for `valkeys://`. valkey-py does not check the
-host name by default, so it accepts a valid certificate of another host, even
-with `ssl_cert_reqs=required`. `rediss://` uses redis-py, which checks it by
-default, but valkey-py where redis-py is not installed.
 
 The parameters also work as keys of `redis_backend_use_ssl`, a dict.
 

@@ -1496,6 +1496,7 @@ class test_RedisBackend_async_client:
         [
             ("", ssl.CERT_REQUIRED),
             ("?ssl_cert_reqs=CERT_REQUIRED", ssl.CERT_REQUIRED),
+            ("?ssl_check_hostname=false", ssl.CERT_REQUIRED),
             ("?ssl_cert_reqs=CERT_NONE", ssl.CERT_NONE),
             ("?ssl_cert_reqs=none", ssl.CERT_NONE),
         ],
@@ -1503,8 +1504,11 @@ class test_RedisBackend_async_client:
     async def test_valkeys_url_sets_the_certificate_check_of_both_clients(self, query, expected, caplog):
         pytest.importorskip("valkey")
         b = self.get_backend(f"valkeys://localhost:6379/1{query}")
-        assert b.client.connection_pool.make_connection().cert_reqs == expected
-        assert b.async_client.connection_pool.make_connection().ssl_context.get().verify_mode == expected
+        connection = b.client.connection_pool.make_connection()
+        context = b.async_client.connection_pool.make_connection().ssl_context.get()
+        assert (connection.cert_reqs, context.verify_mode) == (expected, expected)
+        check_hostname = expected != ssl.CERT_NONE and not query.endswith("=false")
+        assert (connection.check_hostname, context.check_hostname) == (check_hostname, check_hostname)
         assert ("man in the middle" in caplog.text) == (expected == ssl.CERT_NONE)
 
     @pytest.mark.parametrize("scheme", ["rediss", "valkeys"])

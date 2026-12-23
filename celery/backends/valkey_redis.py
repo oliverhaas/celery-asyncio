@@ -505,6 +505,8 @@ end
             if is_valkey:
                 # Its async client fails on the constants, it takes the names only.
                 ssl_cert_reqs = {CERT_REQUIRED: "required", CERT_OPTIONAL: "optional", CERT_NONE: "none"}[ssl_cert_reqs]
+                # It takes the certificate of any host unless it is told not to.
+                self.connparams.setdefault("ssl_check_hostname", ssl_cert_reqs != "none")
             self.connparams["ssl_cert_reqs"] = ssl_cert_reqs
 
         self.url = url

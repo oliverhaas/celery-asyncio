@@ -127,9 +127,6 @@ AMQP libraries are gone, so `pyamqp://` and `librabbitmq://` raise a
 `pyamqp://guest@localhost//` becomes `amqp://guest@localhost//`. There is no
 `sentinel://` broker, only the result backend works with Sentinel.
 
-`valkeys://` checks that the certificate of the server has the name of its host,
-as `rediss://` does. Add `?ssl_check_hostname=false` if it does not.
-
 The options `priority_steps`, `sep`, `queue_order_strategy` and
 `fanout_patterns` of the Redis transport have no effect. The worker logs a
 warning that names them.
@@ -213,8 +210,8 @@ TLS is stricter than in Celery:
 - `broker_use_ssl=True` means TLS on Redis too. Celery ignores it there
 - The certificate has to be for the host in the URL. There is no
   `server_hostname` for another name, so write the name of the certificate into
-  the URL. `valkeys://` checks the name only with
-  `broker_use_ssl = {"ssl_check_hostname": True}`
+  the URL. For Valkey and Redis, `?ssl_check_hostname=false` turns this check
+  off, for the broker and for the results
 - A private CA whose certificate has no "key usage" extension is refused, with
   `CA cert does not include key usage extension`. Make a new CA certificate, or
   accept the old one as below. valkey-py has no option for this
