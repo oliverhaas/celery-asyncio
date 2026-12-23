@@ -507,6 +507,88 @@ async def test_header_returns_wait_for_each_other_under_a_stricter_default_isola
     await app.backend.aclose()
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(("claimer_dies", "dispatched"), [(True, [[1]]), (False, [])])
+async def test_the_last_header_task_sent_again_waits_for_the_worker_that_claimed_the_body(
+    make_app, prefix, chord_body, is_async, claimer_dies, dispatched
+):
+    app = make_app()
+    group_id = str(uuid.uuid4())
+    app.backend.set_chord_size(group_id, 1)
+    request = Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=chord_body(app))
+
+    with psycopg.connect(POSTGRES_URL, autocommit=True) as claimer:
+        claimer.execute(
+            f"UPDATE \"{prefix}chord\" SET claim_token = 'claimer', claim_expires_at = now() + %s * interval '1 second'",
+            (0.5 if claimer_dies else 60,),
+        )
+        if is_async:
+            returning = asyncio.ensure_future(app.backend.aon_chord_part_return(request, states.SUCCESS, 1))
+        else:
+            returning = asyncio.ensure_future(
+                asyncio.to_thread(app.backend.on_chord_part_return, request, states.SUCCESS, 1)
+            )
+        await asyncio.sleep(0.2)
+        assert chord_body.dispatched == []
+        if not claimer_dies:
+            claimer.execute(f'UPDATE "{prefix}chord" SET done = true, claim_expires_at = NULL')
+        await asyncio.wait_for(returning, 10)
+
+    assert chord_body.dispatched == dispatched
+    await app.backend.aclose()
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_a_body_that_takes_longer_to_send_than_a_claim_lasts_is_sent_once(make_app, monkeypatch, is_async):
+    monkeypatch.setattr("celery.backends.postgres.CHORD_CLAIM_EXPIRES", 2)
+    monkeypatch.setattr("celery.backends.postgres.CHORD_CLAIM_RENEW_INTERVAL", 0.5)
+    app = make_app()
+    sent = []
+
+    @app.task(name="test.pg.slow_body")
+    def body_task(values):
+        return values
+
+    def send_slowly(args=(), _kwargs=None, **_options):
+        sent.append(args[0])
+        time.sleep(2.7)
+
+    async def asend_slowly(args=(), _kwargs=None, **_options):
+        sent.append(args[0])
+        await asyncio.sleep(2.7)
+
+    body_task.apply_async = send_slowly
+    body_task.aapply_async = asend_slowly
+    group_id = str(uuid.uuid4())
+    app.backend.set_chord_size(group_id, 1)
+    request = Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=body_task.s())
+
+    async def header_task_returns():
+        if is_async:
+            await app.backend.aon_chord_part_return(request, states.SUCCESS, 1)
+        else:
+            await asyncio.to_thread(app.backend.on_chord_part_return, request, states.SUCCESS, 1)
+
+    await asyncio.gather(header_task_returns(), header_task_returns())
+
+    assert sent == [[1]]
+    await app.backend.aclose()
+
+
+def test_a_header_task_that_fails_when_it_is_sent_again_keeps_its_result_in_the_chord(make_app, chord_body):
+    app = make_app()
+    group_id = str(uuid.uuid4())
+    app.backend.set_chord_size(group_id, 2)
+    body = chord_body(app)
+    first, last = (Context(id=str(uuid.uuid4()), group=group_id, group_index=index, chord=body) for index in range(2))
+
+    app.backend.on_chord_part_return(first, states.SUCCESS, "a")
+    app.backend.on_chord_part_return(first, states.FAILURE, RuntimeError("too late"))
+    app.backend.on_chord_part_return(last, states.SUCCESS, "b")
+
+    assert chord_body.dispatched == [["a", "b"]]
+
+
 @pytest.mark.asyncio(loop_scope="function")
 async def test_chord_runs_body_once_under_concurrent_async_returns(make_app):
     app = make_app()

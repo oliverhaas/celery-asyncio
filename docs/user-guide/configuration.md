@@ -306,9 +306,11 @@ and filesystem backends, where that task or `celery.chord_unlock` reads each
 result again. Valkey/Redis and PostgreSQL keep what the header tasks returned
 and read it in one step, so the setting does not limit that step.
 
-There it only sets the lease on the start of the body: twice the setting, at
-least 5 seconds. When the worker that starts the body dies, another copy of a
-header task can start it after the lease.
+On Valkey/Redis it only sets the lease on the start of the body: twice the
+setting, at least 5 seconds. When the worker that starts the body dies, another
+copy of a header task can start it after the lease. On PostgreSQL the setting
+does nothing: that copy waits up to 8 seconds for the worker, and then starts
+the body.
 
 ### Retries during an outage
 
