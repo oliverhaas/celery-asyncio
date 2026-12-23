@@ -65,3 +65,12 @@ class TestMailboxCall:
         )
 
         assert replies == [{"worker-a1": "worker-a1"}]
+
+    async def test_a_finished_call_leaves_nothing_of_its_reply_queue(self, connection):
+        mailbox = await _mailbox(connection)
+        await _listen(mailbox, "worker-a1", {"ping": lambda state: state})
+
+        assert await mailbox.multi_call("ping", timeout=2)
+
+        channel = await connection.default_channel()
+        assert mailbox.reply_queue.name not in repr(vars(channel))

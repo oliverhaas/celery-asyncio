@@ -313,6 +313,13 @@ class Channel(ABC):
         prefetch should not have to implement it.
         """
 
+    async def after_reply_message_received(self, queue: str) -> None:
+        """Drop a reply queue whose caller has stopped collecting.
+
+        Each call has a queue of its own, so nobody asks for this one again.
+        """
+        await self.queue_delete(queue)
+
     # Async context manager support
 
     async def __aenter__(self):

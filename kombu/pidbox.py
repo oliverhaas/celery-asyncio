@@ -414,27 +414,35 @@ class Mailbox:
             limit = (destination and len(destination)) or None
 
         serializer = serializer or self.serializer
-        await self._publish(
-            command,
-            arguments,
-            destination=destination,
-            reply_ticket=reply_ticket,
-            channel=channel,
-            timeout=timeout,
-            serializer=serializer,
-            pattern=pattern,
-            matcher=matcher,
-        )
-
-        if reply_ticket:
-            return await self._collect(
-                reply_ticket,
-                limit=limit,
-                timeout=timeout,
-                callback=callback,
+        try:
+            await self._publish(
+                command,
+                arguments,
+                destination=destination,
+                reply_ticket=reply_ticket,
                 channel=channel,
+                timeout=timeout,
+                serializer=serializer,
+                pattern=pattern,
+                matcher=matcher,
             )
-        return None
+
+            if reply_ticket:
+                return await self._collect(
+                    reply_ticket,
+                    limit=limit,
+                    timeout=timeout,
+                    callback=callback,
+                    channel=channel,
+                )
+            return None
+        finally:
+            if reply_ticket:
+                try:
+                    await channel.after_reply_message_received(self.reply_queue.name)
+                except Exception:
+                    # The replies are in, and closing the channel removes the queue as well.
+                    debug("Could not drop the reply queue", exc_info=True)
 
     async def _collect(self, ticket, limit=None, timeout=1, callback=None, channel=None, accept=None):
         if accept is None:

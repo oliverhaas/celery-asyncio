@@ -680,10 +680,18 @@ class Channel:
             )
             for tag in consumers:
                 self._forget_consumer(tag)
+        self._forget_queue(queue)
+        return getattr(result, "message_count", 0)
+
+    def _forget_queue(self, queue: str) -> None:
         self._declared_queues.pop(queue, None)
         self._queue_declarations.pop(queue, None)
         self._bindings = [b for b in self._bindings if b["queue"] != queue]
-        return getattr(result, "message_count", 0)
+
+    async def after_reply_message_received(self, queue: str) -> None:
+        # The broker deletes the queue itself. A reconnect must not declare it
+        # again: the lost connection may still hold it, which is an error.
+        self._forget_queue(queue)
 
     # ---- publish -----------------------------------------------------------
 

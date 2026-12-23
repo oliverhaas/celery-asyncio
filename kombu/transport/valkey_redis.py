@@ -839,6 +839,12 @@ class Channel:
 
         return size
 
+    async def after_reply_message_received(self, queue: str) -> None:
+        # Unbound first: a late reply would bring the queue back, with nobody left to remove it.
+        for exchange, member in list(self._binding_members.get(queue, ())):
+            await self.queue_unbind(queue, exchange, member.split(BINDING_SEP, 1)[0])
+        await self.queue_delete(queue)
+
     # ---- publish -----------------------------------------------------------
 
     async def publish(

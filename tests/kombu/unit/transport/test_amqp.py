@@ -1636,6 +1636,24 @@ class TestChannelRecovery:
         assert channel._declared_queues["q1"] is restored_queue
         restored_queue.consume.assert_awaited_once()
 
+    async def test_a_reconnect_does_not_declare_a_finished_reply_queue_again(self):
+        new_aio_channel = _make_aio_channel()
+        transport = Transport(url="amqp://localhost/")
+        transport.new_aio_channel = AsyncMock(return_value=new_aio_channel)
+        old_aio_channel = _make_aio_channel()
+        old_aio_channel.declare_queue = AsyncMock(side_effect=lambda **kwargs: _make_aio_queue(kwargs["name"]))
+        channel = Channel(old_aio_channel, transport=transport)
+        for name in ("tasks", "reply"):
+            await channel.declare_queue(Queue(name, exclusive=name == "reply"))
+
+        await channel.after_reply_message_received("reply")
+        channel.on_connection_closed(ConnectionResetError("broker went away"))
+        with pytest.raises(Transport.connection_errors):
+            await channel.drain_events(timeout=0)
+        await channel.drain_events(timeout=0)
+
+        assert [call.kwargs["name"] for call in new_aio_channel.declare_queue.await_args_list] == ["tasks"]
+
     async def test_close_ends_a_parked_drain_and_the_next_one_raises(self, channel):
         parked = asyncio.ensure_future(channel.drain_events())
         await asyncio.sleep(0)

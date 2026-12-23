@@ -567,6 +567,7 @@ class Channel(BaseChannel):
                 count = cursor.rowcount
                 await conn.execute(self._sql.delete_queue_bindings, (queue,))
         self._bindings = {key: value for key, value in self._bindings.items() if key[2] != queue}
+        self._expires.pop(queue, None)
         self.auto_delete_queues.discard(queue)
         return count
 
