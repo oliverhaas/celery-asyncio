@@ -1,6 +1,8 @@
 """Tests for kombu.connection - async Connection."""
 
 import asyncio
+import subprocess
+import sys
 
 import pytest
 
@@ -24,6 +26,21 @@ class test_Connection:
     def test_init_memory(self):
         conn = Connection("memory://")
         assert conn._scheme == "memory"
+
+    def test_a_transport_does_without_the_modules_of_the_others(self):
+        code = """
+import asyncio, sys
+
+sys.modules.update(dict.fromkeys(["fcntl", "aio_pika", "valkey", "redis", "psycopg"]))
+from kombu import Connection
+
+async def main():
+    async with Connection("memory://") as conn, conn.SimpleQueue("q") as queue:
+        await queue.put("x")
+
+asyncio.run(main())
+"""
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
     def test_init_unsupported_scheme(self):
         with pytest.raises(ValueError, match="Unsupported transport scheme"):
@@ -100,6 +117,46 @@ class test_Connection:
     def test_a_broker_setting_that_belongs_in_the_url_is_rejected(self):
         with pytest.raises(TypeError, match="userid"):
             Connection("memory://", userid="guest")
+
+    @pytest.mark.parametrize(
+        ("url", "options", "expected"),
+        [
+            pytest.param(
+                "amqps://me:p%40ss@broker:5673/my%2Fvhost",
+                {"heartbeat": 30},
+                {
+                    "hostname": "broker",
+                    "port": 5673,
+                    "host": "broker:5673",
+                    "userid": "me",
+                    "password": "p@ss",
+                    "virtual_host": "my/vhost",
+                    "ssl": True,
+                    "heartbeat": 30,
+                    "transport_options": {"heartbeat": 30},
+                },
+                id="amqps",
+            ),
+            pytest.param(
+                "redis://",
+                {},
+                {
+                    "hostname": "localhost",
+                    "port": 6379,
+                    "userid": None,
+                    "password": None,
+                    "virtual_host": "/",
+                    "ssl": False,
+                    "heartbeat": 0,
+                },
+                id="redis",
+            ),
+            pytest.param("memory://", {}, {"port": None, "transport_cls": MemoryTransport}, id="memory"),
+        ],
+    )
+    def test_the_attributes_say_what_the_url_and_the_options_say(self, url, options, expected):
+        conn = Connection(url, transport_options=options)
+        assert {name: getattr(conn, name) for name in expected} == expected
 
     def test_clone_override(self):
         conn = Connection("memory://")
