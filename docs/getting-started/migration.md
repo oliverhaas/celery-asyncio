@@ -17,8 +17,8 @@ and concurrency model are completely different from upstream Celery.
 | Python | 3.8+ | 3.14+ only |
 | Concurrency | prefork, eventlet, gevent, threads | asyncio + threads |
 | Messaging | kombu (sync) | kombu (asyncio, bundled) |
-| Transport | AMQP, Redis, SQS, ... | Valkey/Redis, AMQP, Memory, Filesystem |
-| Result backend | Redis, DB, memcached, ... | Valkey/Redis, Filesystem |
+| Transport | AMQP, Redis, SQS, ... | Valkey/Redis, AMQP, PostgreSQL, Memory, Filesystem |
+| Result backend | Redis, DB, memcached, ... | Valkey/Redis, PostgreSQL, Filesystem |
 | Dependencies | billiard, vine, kombu | asgiref (kombu bundled) |
 | Task types | sync only (async via eventlet/gevent) | native `async def` + sync |
 
@@ -84,6 +84,7 @@ AMQP libraries are gone, so `pyamqp://` and `librabbitmq://` raise a
 |--------|-----------|
 | `amqp://`, `amqps://` | RabbitMQ, over aio-pika |
 | `redis://`, `rediss://`, `valkey://`, `valkeys://` | Valkey or Redis |
+| `postgresql://`, `postgres://`, `postgresql+psycopg://` | PostgreSQL |
 | `filesystem://` | a directory of message files |
 | `memory://` | in-process, for tests |
 
@@ -207,24 +208,63 @@ The result backend supports native async operations (`aget_task_meta()`,
 
 ## Behaviour that differs
 
+### Tasks and results
+
 - A `task_prerun` receiver that raises `Reject`, `Ignore` or `Retry` stops the
   task. Celery only logs the exception and runs the task
 - `on_failure` and `after_return` also run when `task_eager_propagates` or
   `apply(throw=True)` raises the error of the task to the caller
 - A task with positional-only arguments refuses them as keywords when it is
   sent. In Celery it fails in the worker
+- `self.request.children` stays empty in a task that ignores its result
+- `EagerResult.get()` works inside a task. Celery raises a `RuntimeError` in a
+  worker. `EagerResult.exists()` works too
+- `result.get(callback=f, propagate=False)` also calls `f` for a result that is
+  already known
+
+### Signatures and canvases
+
+- Sending a signature does not change it. A chain that is sent twice gets a new
+  id each time
+- Signatures that are made from the same dict or list do not share arguments,
+  options or tasks. `clone()` of a group also copies the tasks, into a list
+- `clone(args, kwargs)` of a chain gives the arguments to the tasks that run
+  first, and so does sending a chain that begins with a group. Celery loses them
+- An option of `None` does not replace the one that is set on the canvas, and
+  the options from `chunks(...).set()` are used
+- `group.apply_async(link_error=...)` works, `chord.stamp(key="value")` also
+  stamps the body, and a chord with an empty header waits for its `countdown`
+- The messages of a chord also hold `chord_size`. Celery reads this key too, so
+  workers of both versions can share a chord
+- `fallback_chord_unlock()` of a result backend takes `countdown` as one of its
+  `**kwargs` and passes it on
+
+### Settings and schedules
+
 - `acks_on_failure_or_timeout` in `task_annotations` applies to failures and to
   timeouts. Celery 5.7 ignores it there
-- Beat goes on when the clock of the host is set back while it runs. The beat of
-  Celery sends nothing until the clock has caught up
 - `task_default_priority` also applies to `send_task()` with a name that the
   sending process does not know
 - `strict_typing` can be set in the configuration too. In Celery it is only an
   argument of the app
-- `EagerResult.get()` works inside a task. Celery raises a `RuntimeError` in a
-  worker
+- The patterns in `task_routes` can use `?` and `[...]`, and
+  `app.conf.task_routes = ...` also works after the first message
 - `crontab` refuses an expression of which it would drop a part, such as
-  `"10-20-30"`. Celery reads that as `"10-20"`
+  `"10-20-30"`. Celery reads that as `"10-20"`. `crontab(minute=None)` and
+  `day_of_week="mon, wed"` work
+- Beat goes on when the clock of the host is set back while it runs. The beat of
+  Celery sends nothing until the clock has caught up
+
+### Messages, workers and commands
+
+- A content type can have a charset, a gzip body can come from any program, and
+  `Queue.from_dict()` keeps the options of an `Exchange`
+- `Connection.as_uri()` shows the virtual host as it was written, so `%2F` stays
+  `%2F`
+- Workers also look for each other at start (mingle) on Valkey and PostgreSQL
+- `celery purge` has a space after `WARNING:`, and
+  `beat.cron_starting_deadline=60` after `--` on the command line is read as a
+  number. Celery raises a `KeyError`
 
 ## Monitoring with Flower
 
