@@ -1,6 +1,6 @@
-# Merges a Dependabot pull request once CI has passed on its head commit; --match-head-commit refuses the merge if the
-# branch moved after that run. A merge made with GITHUB_TOKEN starts no other workflow, so CI does not run again on
-# main afterwards.
+# Merges a Dependabot pull request once CI has passed on its head commit, unless it contains a major update;
+# --match-head-commit refuses the merge if the branch moved after that run. A merge made with GITHUB_TOKEN starts no
+# other workflow, so CI does not run again on main afterwards.
 name: Dependabot Auto-merge
 
 on:
@@ -8,21 +8,34 @@ on:
     workflows: ["CI"]
     types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   automerge:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    # The branch has to be one of this repository: a fork can give a branch any name.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.actor.login == 'dependabot[bot]'
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    env:
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - run: gh pr merge --squash --match-head-commit "$HEAD_SHA" "$BRANCH"
-        env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          BRANCH: ${{ github.event.workflow_run.head_branch }}
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Dependabot lists every update with its type in the commit message.
+      - name: Merge unless there is a major update
+        run: |
+          MESSAGE=$(gh api "repos/$GH_REPO/commits/$HEAD_SHA" --jq .commit.message)
+          if grep -q 'update-type: version-update:semver-' <<<"$MESSAGE" && ! grep -q 'semver-major' <<<"$MESSAGE"; then
+            gh pr merge --squash --match-head-commit "$HEAD_SHA" "$BRANCH"
+          else
+            echo "::notice::Left for a person: a major update, or no update type in the commit message"
+          fi

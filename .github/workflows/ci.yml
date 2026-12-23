@@ -6,17 +6,26 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+# A new push to a pull request replaces the run before it. On main every commit keeps its own run, because a green one
+# is what tag.yml releases from.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Set up Python
-        run: uv python install 3.14
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: "3.14"
 
       - name: Install dependencies
         run: uv sync --group dev
@@ -29,14 +38,14 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Set up Python
-        run: uv python install 3.14
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: "3.14"
 
       - name: Install dependencies
         run: uv sync --group dev
@@ -52,33 +61,34 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.14", "3.14t"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The Python version is part of the cache key: without it the 3.14t job finds the cache of a 3.14 job and
+      # builds its own wheels again in every run.
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Set up Python
-        run: uv python install ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --group dev --python ${{ matrix.python-version }}
+        run: uv sync --group dev
 
       # A free-threaded build re-enables the GIL for the whole process the
       # moment it imports an extension that has not declared free-threading
       # support. _brotli (loaded by kombu's brotli compression on first use, as
-      # in its tests, and by requests) and ephem._libastro both do, so without
-      # PYTHON_GIL=0 the 3.14t job runs with the GIL back on and proves nothing.
-      # The variable is empty on 3.14, where the build rejects PYTHON_GIL=0
-      # outright.
+      # in its tests) and ephem._libastro both do, so without PYTHON_GIL=0 the
+      # 3.14t job runs with the GIL back on and proves nothing. The variable is
+      # empty on 3.14, where the build rejects PYTHON_GIL=0 outright.
       - name: Run tests
         env:
           PYTHON_GIL: ${{ matrix.python-version == '3.14t' && '0' || '' }}
-        run: uv run --python ${{ matrix.python-version }} pytest -p no:xdist
+        run: uv run pytest -p no:xdist
 
       # The dev group installs most of the optional packages, which would hide a
       # public name or a signature that depends on one of them. The versions are
@@ -86,25 +96,79 @@ jobs:
       - name: Run compatibility tests without the optional packages
         if: matrix.python-version == '3.14'
         run: >-
-          uv run --isolated --no-dev --python 3.14 --with pytest==9.2.0 --with pytest-asyncio==1.5.0
+          uv run --isolated --no-dev --with pytest==9.2.0 --with pytest-asyncio==1.5.0
           pytest -q -o addopts= tests/compat
 
       - name: Upload coverage
         if: always() && matrix.python-version == '3.14'
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ./coverage.xml
           fail_ci_if_error: false
 
-  integration:
+  # --timeout because the pytest config sets none, and a hung task would
+  # otherwise hang the job. It is a guard against hangs, not a performance
+  # budget: several of these tests wait out deliberate timeouts to prove a
+  # task did *not* run, which puts them over two minutes on their own.
+  # -rs lists every skipped test with its reason.
+  integration-suite:
+    name: integration (${{ matrix.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: kombu
+            tests: tests/kombu/integration
+          - name: kombu, Redis, 3.14t
+            tests: tests/kombu/integration
+            python-version: "3.14t"
+            redis-image: redis:8-alpine
+          # Serially this suite takes hours, so it runs on six workers, each on
+          # a Redis database of its own (see tests/integration/conftest.py). The
+          # global_pubsub tests are the ones that isolation cannot help, because
+          # Redis reports PUBSUB channels per server rather than per database;
+          # they get a serial step below.
+          - name: Valkey
+            tests: tests/integration -n 6 -m "not global_pubsub"
+          # The same tests with async def tasks that are sent and awaited with
+          # the async API.
+          - name: Valkey, async tasks
+            tests: tests/integration/test_tasks.py tests/integration/test_canvas.py -n 6 -m "not global_pubsub"
+            async: "1"
+          # Serial: the xdist workers divide up Redis databases, and there is no
+          # such division of one vhost or of the tables of one database.
+          - name: RabbitMQ
+            tests: >-
+              tests/integration/test_tasks.py
+              tests/integration/test_quorum_queue_qos_cluster_simulation.py
+              tests/integration/test_rabbitmq_chord_unlock_routing.py
+              tests/integration/test_rabbitmq_worker.py
+              tests/integration/test_concurrency.py
+              tests/integration/test_shutdown.py
+            broker: amqp://guest:guest@localhost:5672//
+          - name: PostgreSQL
+            tests: >-
+              tests/integration/test_tasks.py
+              tests/integration/test_inspect.py
+              tests/integration/test_result_compression.py
+              tests/integration/test_postgres_backend.py
+              tests/integration/test_concurrency.py
+              tests/integration/test_shutdown.py
+            broker: postgresql://postgres:postgres@localhost:5432/kombu_test
+            backend: postgresql://postgres:postgres@localhost:5432/kombu_test
+          - name: RabbitMQ and PostgreSQL
+            tests: tests/integration/test_tasks.py tests/integration/test_canvas.py
+            broker: amqp://guest:guest@localhost:5672//
+            backend: postgresql://postgres:postgres@localhost:5432/kombu_test
     services:
       valkey:
-        image: valkey/valkey:9-alpine
+        image: ${{ matrix.redis-image || 'valkey/valkey:9-alpine' }}
         ports:
           - 6379:6379
         options: >-
-          --health-cmd "valkey-cli ping"
+          --health-cmd "valkey-cli ping || redis-cli ping"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
@@ -129,67 +193,38 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+    env:
+      TEST_BROKER: ${{ matrix.broker || 'redis://' }}
+      TEST_BACKEND: ${{ matrix.backend || 'redis://' }}
+      TEST_ASYNC: ${{ matrix.async || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Set up Python
-        run: uv python install 3.14
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: ${{ matrix.python-version || '3.14' }}
 
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Run kombu integration tests
-        run: uv run pytest tests/kombu/integration/ -q --no-cov
-
-      # Serially this suite takes hours, so it runs on six workers, each on a
-      # Redis database of its own (see tests/integration/conftest.py). The
-      # global_pubsub tests are the ones that isolation cannot help, because
-      # Redis reports PUBSUB channels per server rather than per database; they
-      # get a serial step below.
-      # --timeout because the pytest config sets none, and a hung task would
-      # otherwise hang the job. It is a guard against hangs, not a performance
-      # budget: several of these tests wait out deliberate timeouts to prove a
-      # task did *not* run, which puts them over two minutes on their own. 300s
-      # is also what the suite's own `flaky` decorator already gives the tests
-      # it wraps, so this makes the budget uniform.
-      - name: Run celery integration tests
-        timeout-minutes: 45
-        run: uv run pytest tests/integration/ -q --no-cov --timeout=300 -n 6 -m "not global_pubsub"
-
-      - name: Run celery integration tests that need the broker to themselves
-        timeout-minutes: 15
-        run: uv run pytest tests/integration/ -q --no-cov --timeout=300 -m global_pubsub
-
-      # The steps above run against Valkey, which left the AMQP transport with
-      # no worker running against it anywhere in CI, and the tests marked
-      # `amqp` skipped on every broker the suite used. A worker died on its
-      # first prefetch change and nothing noticed. Serial: the xdist workers
-      # divide up Redis databases, and there is no such division of one vhost.
-      - name: Run celery integration tests against RabbitMQ
-        timeout-minutes: 20
+      # The container id lets the tests drop a connection from the broker's side.
+      - name: Run tests
         env:
-          TEST_BROKER: amqp://guest:guest@localhost:5672//
-        run: >-
-          uv run pytest
-          tests/integration/test_tasks.py
-          tests/integration/test_quorum_queue_qos_cluster_simulation.py
-          tests/integration/test_rabbitmq_chord_unlock_routing.py
-          tests/integration/test_rabbitmq_worker.py
-          -q --no-cov --timeout=300 -p no:xdist
+          PYTHON_GIL: ${{ matrix.python-version == '3.14t' && '0' || '' }}
+          KOMBU_TEST_RABBITMQ_CONTAINER: ${{ job.services.rabbitmq.id }}
+        run: uv run pytest ${{ matrix.tests }} -q -rs --no-cov --timeout=300
 
-      # Serial for the same reason: the tables are shared by every worker.
-      - name: Run celery integration tests against PostgreSQL
-        timeout-minutes: 20
-        env:
-          TEST_BROKER: postgresql://postgres:postgres@localhost:5432/kombu_test
-          TEST_BACKEND: postgresql://postgres:postgres@localhost:5432/kombu_test
-        run: >-
-          uv run pytest
-          tests/integration/test_tasks.py
-          tests/integration/test_inspect.py
-          tests/integration/test_result_compression.py
-          tests/integration/test_postgres_backend.py
-          -q --no-cov --timeout=300 -p no:xdist -m "not global_pubsub"
+      - name: Run the tests that need the broker to themselves
+        if: matrix.name == 'Valkey'
+        run: uv run pytest tests/integration -q -rs --no-cov --timeout=300 -m global_pubsub
+
+  # The one name that the branch rules require. A skipped job counts as passed there, hence always() and the check.
+  integration:
+    needs: [integration-suite]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every suite passed
+        run: test "${{ needs.integration-suite.result }}" = success

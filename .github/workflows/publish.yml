@@ -10,19 +10,60 @@ on:
         description: "Version to publish (e.g., 6.0.0a2)"
         required: true
 
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
+
+# build makes the files, test runs against them, and publish uploads the same files without a checkout. Only publish may
+# ask for a PyPI token, and no code of this repository runs in it.
 jobs:
-  test:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.version && format('v{0}', github.event.inputs.version) || github.ref }}
+          ref: refs/tags/${{ env.TAG }}
+
+      # No cache here: what a pull request left in it must not get into a release.
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: "3.14"
+          enable-cache: false
+
+      - name: Check that the tag names the version of the package
+        run: test "$TAG" = "v$(uv version --short)"
+
+      - name: Build package
+        run: uv build
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Set up Python
-        run: uv python install 3.14
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          python-version: "3.14"
+          enable-cache: false
 
       - name: Install dependencies
         run: uv sync --group dev
@@ -40,32 +81,36 @@ jobs:
       # modules inherited from upstream Celery, so for celery/ it only gates
       # the modules written from scratch for this fork. All of kombu/ is gated.
       - name: Run ty
-        run: uv run ty check kombu/ celery/concurrency/aio.py celery/utils/promises.py celery/utils/scheduling.py celery/worker/loops.py
+        run: uv run ty check kombu/ celery/backends/postgres.py celery/concurrency/aio.py celery/utils/promises.py celery/utils/scheduling.py celery/worker/loops.py
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      # The sources go away, so that the tests import the wheel and notice a file that it lacks.
+      - name: Install the built wheel in place of the sources
+        run: |
+          uv pip install --python .venv --no-deps --reinstall dist/*.whl
+          rm -r celery kombu
 
       - name: Run tests
-        run: uv run pytest -p no:xdist
+        run: uv run --no-sync pytest -p no:xdist --no-cov
 
   publish:
-    needs: [test]
+    needs: [build, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/project/celery-asyncio/
     permissions:
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ github.event.inputs.version && format('v{0}', github.event.inputs.version) || github.ref }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Set up Python
-        run: uv python install 3.14
-
-      - name: Build package
-        run: uv build
+          name: dist
+          path: dist/
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

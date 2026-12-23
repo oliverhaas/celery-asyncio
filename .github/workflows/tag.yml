@@ -6,19 +6,28 @@ on:
     types: [completed]
     branches: [main]
 
+permissions: {}
+
+# One at a time, so that two commits with the same new version do not both find it untagged.
+concurrency:
+  group: tag
+  cancel-in-progress: false
+
 jobs:
   tag:
     if: >
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       actions: write
     steps:
-      - uses: actions/checkout@v7
+      # The commit that CI has passed. Without a ref this is the newest commit of main, which may be another one.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Check version status
         id: version
@@ -26,11 +35,13 @@ jobs:
           CURRENT_VERSION=$(grep -m1 'version = ' pyproject.toml | cut -d'"' -f2)
           echo "current=$CURRENT_VERSION" >> $GITHUB_OUTPUT
 
-          if curl -s "https://pypi.org/pypi/celery-asyncio/$CURRENT_VERSION/json" | grep -q '"version"'; then
-            echo "on_pypi=true" >> $GITHUB_OUTPUT
-          else
-            echo "on_pypi=false" >> $GITHUB_OUTPUT
-          fi
+          # Only a 404 says that the version is not published. Any other answer than these two stops the release.
+          STATUS=$(curl -sS --retry 5 -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/celery-asyncio/$CURRENT_VERSION/json")
+          case "$STATUS" in
+            200) echo "on_pypi=true" >> $GITHUB_OUTPUT ;;
+            404) echo "on_pypi=false" >> $GITHUB_OUTPUT ;;
+            *) echo "::error::PyPI answered $STATUS for version $CURRENT_VERSION"; exit 1 ;;
+          esac
 
           git fetch --tags
           if git rev-parse "v$CURRENT_VERSION" >/dev/null 2>&1; then
