@@ -258,7 +258,9 @@ celery -A myapp flower
 - billiard, no longer needed (no forking)
 - vine, promises replaced by asyncio futures
 - SQS, Zookeeper, Consul transports, not yet ported
-- Database, Memcached, S3 result backends, not yet ported
+- The result backends for SQLAlchemy databases (`db+...`), Memcached, MongoDB,
+  Elasticsearch, Cassandra, Couchbase, CouchDB, DynamoDB, Cosmos DB, ArangoDB,
+  Riak, Consul, Azure Block Blob, Google Cloud Storage and S3, not yet ported
 
 ## What's new
 
