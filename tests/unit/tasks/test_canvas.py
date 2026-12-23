@@ -421,6 +421,19 @@ class test_Signature(CanvasCase):
         elected = x.type.app.control.election.call_args[0][2]
         assert elected.options["queue"] == "elected"
 
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("canvas", ["signature", "chunks"])
+    async def test_route_name_picks_the_route(self, canvas, use_async):
+        self.app.conf.task_routes = {"routed.like.this": {"queue": "other"}}
+        sig = self.add.s(1, 1) if canvas == "signature" else self.add.chunks([(1, 1)], 1)
+        with patch.object(self.app, "_asend_task_message" if use_async else "_send_task_message") as send:
+            if use_async:
+                await sig.aapply_async(route_name="routed.like.this")
+            else:
+                sig.apply_async(route_name="routed.like.this")
+
+        assert send.call_args.kwargs["queue"].name == "other"
+
     def test_AsyncResult_when_not_registered(self):
         s = signature("xxx.not.registered", app=self.app)
         assert s.AsyncResult
@@ -641,6 +654,16 @@ class test_chain(CanvasCase):
 
         assert [task.args for task in x.clone((1,)).tasks] == [(1, 2), (4,)]
         assert [task.args for task in x.tasks] == [(2,), (4,)]
+
+    @pytest.mark.parametrize("immutable", [False, True])
+    def test_from_dict_keeps_the_arguments_and_immutable(self, immutable):
+        x = _chain([self.add.s(2), self.add.s(4)], app=self.app)
+        x.args, x.immutable = (1,), immutable
+        rebuilt = signature(json.loads(json.dumps(x)), app=self.app)
+
+        assert rebuilt.immutable is immutable
+        assert [tuple(task.args) for task in rebuilt.tasks] == [(1, 2), (4,)]
+        assert rebuilt.apply().get() == 7
 
     @pytest.mark.parametrize(
         ("steps", "sent_first"),
@@ -3220,6 +3243,16 @@ class test_chord(CanvasCase):
         assert {key: sent[key] for key in ("countdown", "eta") if sent.get(key) is not None} == expected
         assert not x.body.options.keys() - body_options.keys()
 
+    @pytest.mark.parametrize("eager", [False, True])
+    def test_arguments_of_a_cloned_chord_go_to_the_header_tasks(self, eager):
+        x = chord([self.add.s(), self.mul.s()], self.xsum.s(), app=self.app).clone((3,), {"y": 5})
+        if eager:
+            assert x.apply().get() == 23
+        else:
+            with patch.object(self.app, "send_task") as send_task:
+                x.apply_async()
+            assert [sent.args[1:3] for sent in send_task.call_args_list[:2]] == [((3,), {"y": 5})] * 2
+
     @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
     async def test_a_priority_of_none_keeps_that_of_the_body(self, use_async):
         x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.xsum.s().set(priority=7))
@@ -3507,6 +3540,13 @@ class test_maybe_signature(CanvasCase):
     def test_when_sig(self):
         s = self.add.s()
         assert maybe_signature(s, app=self.app) is s
+
+    def test_tasks_of_a_nested_group_in_a_dict_belong_to_the_app(self):
+        stored = json.loads(json.dumps(group(self.add.s(1), group(self.add.s(2), self.add.s(3)))))
+
+        restored = maybe_signature(stored, app=self.app)
+
+        assert [task.app for task in (restored.tasks[0], *restored.tasks[1].tasks)] == [self.app] * 3
 
 
 class test_merge_dictionaries(CanvasCase):

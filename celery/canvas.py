@@ -556,7 +556,7 @@ class Signature(dict):
         args = args or ()
         kwargs = kwargs or {}
         # Extra options set to None are dismissed
-        options = {k: v for k, v in options.items() if v is not None}
+        options = {k: v for k, v in {**options, "route_name": route_name}.items() if v is not None}
         # For callbacks: extra args are prepended to the stored args.
         if args or kwargs or options:
             args, kwargs, options = self._merge(args, kwargs, options)
@@ -1149,7 +1149,10 @@ class _chain(Signature):
             if isinstance(tasks, tuple):  # aaaargh
                 tasks = d["kwargs"]["tasks"] = list(tasks)
             tasks = [maybe_signature(task, app=app) for task in tasks]
-        return cls(tasks, app=app, **d["options"])
+        signature = cls(tasks, app=app, **d["options"])
+        signature._give_args(d.get("args"))
+        signature.immutable = d.get("immutable", False)
+        return signature
 
     def __init__(self, *tasks, **options):
         tasks = _own_list(tasks[0]) if len(tasks) == 1 and is_list(tasks[0]) else tasks
@@ -1218,15 +1221,18 @@ class _chain(Signature):
 
     def clone(self, args=None, kwargs=None, **opts):
         signature = super().clone(**opts)
-        tasks = [maybe_signature(sig, app=self._app, clone=True) for sig in signature.kwargs["tasks"]]
-        if (args or kwargs) and not self.immutable:
-            # A chain keeps no arguments of its own: they belong to the first step that runs.
-            for index, task in enumerate(tasks):
-                if not _is_empty_group(task) and not _is_empty_chain(task):
-                    tasks[index] = task.clone(args, kwargs)
-                    break
-        signature.kwargs["tasks"] = tasks
+        signature.kwargs["tasks"] = [maybe_signature(sig, app=self._app, clone=True) for sig in signature.tasks]
+        if not self.immutable:
+            signature._give_args(args, kwargs)
         return signature
+
+    def _give_args(self, args=None, kwargs=None):
+        """Give the arguments of a copied chain to the first step that runs: they belong to it."""
+        if args or kwargs:
+            for index, task in enumerate(self.tasks):
+                if not _is_empty_group(task) and not _is_empty_chain(task):
+                    self.tasks[index] = task.clone(args, kwargs)
+                    break
 
     def unchain_tasks(self):
         """Return a list of tasks in the chain.
@@ -1970,11 +1976,12 @@ class chunks(Signature):
         """Prepare arguments for apply_async without performing I/O."""
         args = args or ()
         kwargs = kwargs or {}
+        opts["route_name"] = opts.get("route_name") or task_name_from(self.kwargs.get("task"))
         return args, kwargs, opts
 
     def apply_async(self, args=None, kwargs=None, **opts):
         args, kwargs, opts = self._prepare_apply_async(args=args, kwargs=kwargs, **opts)
-        return self.group().apply_async(args, kwargs, route_name=task_name_from(self.kwargs.get("task")), **opts)
+        return self.group().apply_async(args, kwargs, **opts)
 
     async def aapply_async(self, args=None, kwargs=None, **opts):
         """Async version of :meth:`apply_async`.
@@ -1985,7 +1992,7 @@ class chunks(Signature):
         Arguments and return value are the same as :meth:`apply_async`.
         """
         args, kwargs, opts = self._prepare_apply_async(args=args, kwargs=kwargs, **opts)
-        return await self.group().aapply_async(args, kwargs, route_name=task_name_from(self.kwargs.get("task")), **opts)
+        return await self.group().aapply_async(args, kwargs, **opts)
 
     def group(self):
         # need to evaluate generators
@@ -2880,6 +2887,13 @@ class _chord(Signature):
                 headers = self._stamp_headers(visitor_headers, append_stamps, **headers)
             self.body.stamp(visitor, append_stamps, **headers)
 
+    def _header_args(self, args, kwargs):
+        """Return the args and kwargs that a call with ``args`` and ``kwargs`` gives to the header tasks."""
+        args = tuple(args) + tuple(self.args) if args and not self.immutable else self.args
+        # clone(kwargs=...) stores them next to the header and the body.
+        (_, _), stored = self._unpack_args(**self.kwargs)
+        return args, {**(stored.pop("kwargs", None) or {}), **stored, **kwargs}
+
     def _prepare_apply_async(self, args=None, kwargs=None, task_id=None, **options):
         """Prepare chord for apply_async without performing I/O.
 
@@ -2888,9 +2902,8 @@ class _chord(Signature):
         """
         args = args or ()
         kwargs = kwargs or {}
-        args = tuple(args) + tuple(self.args) if args and not self.immutable else self.args
         body = kwargs.pop("body", None) or self.kwargs["body"]
-        kwargs = dict(self.kwargs["kwargs"], **kwargs)
+        args, kwargs = self._header_args(args, kwargs)
         # Extra options set to None are dismissed: a worker sends priority=None, which must not replace the body's.
         options = {k: v for k, v in options.items() if v is not None}
         # countdown/eta delay the header: as a run() keyword countdown is the chord_unlock retry interval.
@@ -2937,7 +2950,7 @@ class _chord(Signature):
         result_cls=None,
         **options,
     ):
-        tasks, body, args, task_id, kwargs, merged_options, app = self._prepare_apply_async(
+        tasks, body, header_args, task_id, kwargs, merged_options, app = self._prepare_apply_async(
             args=args, kwargs=kwargs, task_id=task_id, **options
         )
 
@@ -2946,7 +2959,7 @@ class _chord(Signature):
                 return self.apply(args, kwargs, body=body, task_id=task_id, **options)
 
         # chord([A, B, ...], C)
-        return self.run(tasks, body, args, task_id=task_id, kwargs=kwargs, **merged_options)
+        return self.run(tasks, body, header_args, task_id=task_id, kwargs=kwargs, **merged_options)
 
     def _prepare_apply(self, args=None, kwargs=None, body=None, **options):
         """Prepare for apply without performing task execution.
@@ -2954,8 +2967,7 @@ class _chord(Signature):
         Returns:
             tuple: (args, kwargs, body, tasks)
         """
-        args = args or ()
-        kwargs = kwargs or {}
+        args, kwargs = self._header_args(args, kwargs or {})
         body = self.body if body is None else body
         tasks = self.tasks.clone() if isinstance(self.tasks, group) else group(self.tasks, app=self.app)
         return args, kwargs, body, tasks
@@ -2987,7 +2999,7 @@ class _chord(Signature):
 
         Arguments and return value are the same as :meth:`apply_async`.
         """
-        tasks, body, args, task_id, kwargs, merged_options, app = self._prepare_apply_async(
+        tasks, body, header_args, task_id, kwargs, merged_options, app = self._prepare_apply_async(
             args=args, kwargs=kwargs, task_id=task_id, **options
         )
 
@@ -2996,7 +3008,7 @@ class _chord(Signature):
                 return await self.aapply(args, kwargs, body=body, task_id=task_id, **options)
 
         # chord([A, B, ...], C)
-        return await self.arun(tasks, body, args, task_id=task_id, kwargs=kwargs, **merged_options)
+        return await self.arun(tasks, body, header_args, task_id=task_id, kwargs=kwargs, **merged_options)
 
     async def aapply(self, args=None, kwargs=None, propagate=True, body=None, **options):
         """Async version of :meth:`apply`.
@@ -3433,7 +3445,8 @@ def maybe_signature(d, app=None, clone=False):
             if clone:
                 d = d.clone()
         elif isinstance(d, dict):
-            d = signature(d)
+            # The tasks in it need the app as well.
+            d = signature(d, app=app)
 
         if app is not None:
             d._app = app
