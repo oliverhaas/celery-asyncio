@@ -12,7 +12,7 @@ from kombu.serialization import dumps, prepare_accept_content
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
 
 import celery
-from celery import chord, group, signals, signature, states, uuid
+from celery import chain, chord, group, signals, signature, states, uuid
 from celery.app.task import Context, Task
 from celery.app.trace import build_async_tracer, build_tracer
 from celery.backends.base import (
@@ -805,6 +805,7 @@ class test_BaseBackend_dict:
         task.backend.fail_from_current_stack.assert_called_with(
             callback.id,
             exc=mock_call_errbacks.side_effect,
+            callback=callback,
         )
 
     @pytest.mark.parametrize("errback_raises", [False, True], ids=["errbacks-ok", "errback-raises"])
@@ -966,6 +967,47 @@ class test_BaseBackend_dict:
             await self.b.amark_as_failure("fail-id", ValueError("boom"), request=request)
 
         part_return.assert_awaited_once()
+
+    @pytest.mark.parametrize("kind", ["task", "chain", "chain-group", "group"])
+    def test_chord_error_from_stack_returns_the_parts_of_an_enclosing_chord(self, kind):
+        backend = self.app.backend
+        a, b, c = (signature(name, app=self.app) for name in "abc")
+        callback = {
+            "task": a,
+            "chain": chain(a, b, app=self.app),
+            "chain-group": chain(a, group([b, c], app=self.app), app=self.app),
+            "group": group([a, chain(b, c, app=self.app)], app=self.app),
+        }[kind]
+        result = callback.freeze(group_id="gid", chord=signature("outer"), group_index=0)
+        members = result.results if isinstance(result, GroupResult) else [result]
+
+        with (
+            patch.object(backend, "store_result"),
+            patch.object(backend, "get_state", return_value=states.PENDING),
+            patch.object(backend, "on_chord_part_return") as part_return,
+            patch.object(self.app.control, "revoke"),
+        ):
+            backend.chord_error_from_stack(callback, exc=ValueError("header failed"))
+
+        assert [c.args[0].id for c in part_return.call_args_list] == [member.id for member in members]
+
+    @pytest.mark.parametrize("prefix", ["", "a"])
+    async def test_mark_as_failure_fails_a_group_later_in_the_chain(self, prefix):
+        step = group([chain(signature("a"), signature("b")), signature("c")], app=self.app)
+        members = {result.id for result in step.freeze(group_id="gid", chord=signature("outer")).results}
+        request = Context(chain=[dict(step)], errbacks=[])
+
+        with (
+            patch.object(self.b, f"{prefix}store_result") as store_result,
+            patch.object(self.b, "get_state", return_value=states.PENDING),
+            patch.object(self.b, f"{prefix}on_chord_part_return") as part_return,
+        ):
+            failing = getattr(self.b, f"{prefix}mark_as_failure")("fail-id", ValueError("boom"), request=request)
+            if prefix:
+                await failing
+
+        assert members <= {c.args[0] for c in store_result.call_args_list}
+        assert {c.args[0].id for c in part_return.call_args_list} == members
 
     def test_exception_to_python_when_None(self):
         b = BaseBackend(app=self.app)
@@ -1341,7 +1383,9 @@ class test_BaseBackend_dict:
         _ = b._handle_group_chord_error(group_callback, backend, exc)
 
         # Verify correct exception was used
-        backend.fail_from_current_stack.assert_called_with("task-id-1", exc=expected_exc)
+        backend.fail_from_current_stack.assert_called_with(
+            "task-id-1", exc=expected_exc, callback=group_callback.tasks[0]
+        )
         backend.mark_as_failure.assert_called_with("group-id", expected_exc)
         frozen_group.revoke.assert_called_once()
 
@@ -1356,8 +1400,8 @@ class test_BaseBackend_dict:
         # Verify group revocation and all tasks handled
         frozen_group.revoke.assert_called_once()
         assert backend.fail_from_current_stack.call_count == 2
-        backend.fail_from_current_stack.assert_any_call("task-id-1", exc=exc)
-        backend.fail_from_current_stack.assert_any_call("task-id-2", exc=exc)
+        backend.fail_from_current_stack.assert_any_call("task-id-1", exc=exc, callback=group_callback.tasks[0])
+        backend.fail_from_current_stack.assert_any_call("task-id-2", exc=exc, callback=group_callback.tasks[1])
 
     def test_handle_group_chord_error_with_errbacks(self):
         """Test _handle_group_chord_error calls error callbacks for each task."""

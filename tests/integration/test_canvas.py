@@ -16,7 +16,7 @@ from celery.utils.eventloop import current_loop, default_loop_runner
 from kombu import Producer
 
 from . import tasks
-from .conftest import TEST_BACKEND, check_for_logs, get_redis_connection
+from .conftest import check_for_logs, get_redis_connection
 from .tasks import (
     ExpectedException,
     StampOnReplace,
@@ -50,6 +50,7 @@ from .tasks import (
     return_priority,
     second_order_replace1,
     tsum,
+    write_errback_to_file,
     write_to_file_and_return_int,
     xsum,
 )
@@ -2095,7 +2096,6 @@ class test_chord:
         res = sig.delay()
         assert res.get(timeout=TIMEOUT) == [[42, 42]]
 
-    @pytest.mark.xfail(TEST_BACKEND.startswith("redis://"), reason="Issue #6437")
     def test_error_propagates_from_chord(self, manager):
         try:
             manager.app.backend.ensure_chords_allowed()
@@ -2693,59 +2693,55 @@ class test_chord:
         res_obj = orig_sig.delay()
         assert res_obj.get(timeout=TIMEOUT) == [42]
 
-    def test_nested_chord_header_link_error(self, manager, subtests):
+    @pytest.mark.parametrize(
+        "how",
+        [
+            "method",
+            "frozen",
+            "chain_method",
+            "chain_option",
+            "deep_chain",
+            "option",
+            "group_body",
+            "chain_in_group_body",
+            "chain_ending_in_group_body",
+            "chord_body",
+            "chord_in_group_body",
+        ],
+    )
+    def test_nested_chord_header_link_error(self, how, manager, tmp_path):
         try:
             manager.app.backend.ensure_chords_allowed()
         except NotImplementedError as e:
             raise pytest.skip(e.args[0])
 
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
-        redis_connection = get_redis_connection()
-
-        errback_msg = "errback called"
-        errback_key = "echo_errback"
-        errback_sig = redis_echo.si(errback_msg, redis_key=errback_key)
-
-        body_msg = "chord body called"
-        body_key = "echo_body"
-        body_sig = redis_echo.si(body_msg, redis_key=body_key)
-
-        redis_connection.delete(errback_key, body_key)
-
         manager.app.conf.task_allow_error_cb_on_chord_header = False
-
-        chord_inner = chord(
-            [identity.si("t1"), fail.si()],
-            identity.si("t2 (body)"),
-        )
-        chord_outer = chord(
-            group(
-                [
-                    identity.si("t3"),
-                    chord_inner,
-                ],
+        calls = tmp_path / "errback-calls"
+        errback = write_errback_to_file.s(file_name=str(calls))
+        inner_body = {
+            "group_body": lambda: group(identity.si(2), identity.si(3)),
+            "chain_in_group_body": lambda: group(chain(identity.si(2), identity.s()), identity.si(3)),
+            "chain_ending_in_group_body": lambda: chain(identity.si(2), group(identity.s(), identity.s())),
+            "chord_body": lambda: chord([identity.si(2)], identity.s()),
+            "chord_in_group_body": lambda: group(
+                chord([identity.si(2)], chain(identity.s(), identity.s())), identity.si(3)
             ),
-            body_sig,
-        )
-        chord_outer.link_error(errback_sig)
-        chord_outer.delay()
+        }.get(how, lambda: identity.si(2))()
+        inner = chord([identity.si(1), fail.si()], inner_body)
+        outer = chord([identity.si(3), inner], identity.si(4))
+        if how == "deep_chain":
+            outer = chord([identity.si(5), outer], identity.si(6))
+        if how == "frozen":
+            outer.freeze()
+        workflow = chain(identity.si(0), outer) if how.startswith("chain_") or how == "deep_chain" else outer
+        if how.endswith("option"):
+            result = workflow.apply_async(link_error=errback)
+        else:
+            result = workflow.on_error(errback).apply_async()
 
-        with subtests.test(msg="Confirm the body was not executed"):
-            with pytest.raises(TimeoutError):
-                # confirm the chord body was not called
-                await_redis_echo((body_msg,), redis_key=body_key, timeout=10)
-            # Double check
-            assert not redis_connection.exists(body_key), "Chord body was called when it should have not"
-
-        with subtests.test(msg="Confirm only one errback was called"):
-            await_redis_echo((errback_msg,), redis_key=errback_key, timeout=10)
-            with pytest.raises(TimeoutError):
-                # Double check
-                await_redis_echo((errback_msg,), redis_key=errback_key, timeout=10)
-
-        # Cleanup
-        redis_connection.delete(errback_key)
+        result.get(timeout=TIMEOUT, follow_parents=False, propagate=False)
+        assert result.failed()
+        assert calls.read_text().splitlines() == [result.id]
 
     def test_enabling_flag_allow_error_cb_on_chord_header(self, manager, subtests):
         """

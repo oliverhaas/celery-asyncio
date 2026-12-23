@@ -199,6 +199,23 @@ class _nulldict(dict):
     __setitem__ = update = setdefault = ignore
 
 
+def _steps_in_group_or_chain(step):
+    """Return the tasks of a failed chain step that is a group or a chain, else None.
+
+    Such a step has no result of its own: a group completes when all its
+    members do, and a chain when its last step does.
+    """
+    subtask_type = getattr(step, "subtask_type", None)
+    if subtask_type not in ("group", "chain"):
+        return None
+    tasks = list((step.kwargs or {}).get("tasks") or ())
+    if subtask_type == "chain":
+        # A group before the last step is the header of a chord that never
+        # starts, so its members must not return to that chord.
+        tasks = [task for task in tasks[:-1] if task.get("subtask_type") != "group"] + tasks[-1:]
+    return tasks
+
+
 def _is_request_ignore_result(request):
     if request is None:
         return False
@@ -386,6 +403,10 @@ class Backend:
             chain_elem_ctx.update(chain_elem_ctx.options)
             chain_elem_ctx.id = chain_elem_ctx.options.get("task_id")
             chain_elem_ctx.group = chain_elem_ctx.options.get("group_id")
+            nested_steps = _steps_in_group_or_chain(chain_elem_ctx)
+            if nested_steps is not None:
+                chain_elems.extend(nested_steps)
+                continue
             # Only chord members read their state, so a plain chain needs no result backend.
             already_failed = (
                 "chord" in chain_elem_ctx.options
@@ -397,12 +418,8 @@ class Backend:
             # that the last chain element which controls completion of
             # the chain itself is marked as completed to avoid stalls.
             #
-            # Some chained elements may be complex signatures and have no
-            # task ID of their own, so we skip them hoping that not
-            # descending through them is OK. If the last chain element is
-            # complex, we assume it must have been uplifted to a chord by
-            # the canvas code and therefore the condition below will ensure
-            # that we mark something as being complete as avoid stalling.
+            # An element without a task id was never frozen, so nobody can
+            # wait for it.
             if store_result and state in states.PROPAGATE_STATES and chain_elem_ctx.id is not None:
                 self.store_result(
                     chain_elem_ctx.id,
@@ -518,9 +535,7 @@ class Backend:
             self._call_task_errbacks(fake_request, original_exc, None)
         except Exception as eb_exc:
             original_exc = eb_exc
-            exception_info = backend.fail_from_current_stack(callback_id, exc=original_exc)
-        else:
-            exception_info = backend.fail_from_current_stack(callback_id, exc=original_exc)
+        exception_info = backend.fail_from_current_stack(callback_id, exc=original_exc, callback=callback)
         backend._fail_chain(callback.options.get("chain"), original_exc)
         return exception_info
 
@@ -566,7 +581,12 @@ class Backend:
             if isinstance(frozen_group, GroupResult):
                 # Each task calls its own errbacks (chord.link_error() links them there) and the group's, each once.
                 group_errbacks = maybe_list(group_callback.options.get("link_error")) or []
-                task_errbacks = dict(_result_errbacks(task, self.app) for task in group_callback.tasks)
+                task_errbacks = {}
+                tasks_by_id = {}
+                for task in group_callback.tasks:
+                    result_id, errbacks = _result_errbacks(task, self.app)
+                    task_errbacks[result_id] = errbacks
+                    tasks_by_id[result_id] = task
 
                 # Handle each task in the group individually
                 for result in frozen_group.results:
@@ -591,7 +611,9 @@ class Backend:
                             pass
 
                         # Mark the individual task as failed with original exception
-                        backend.fail_from_current_stack(result.id, exc=original_exc)
+                        backend.fail_from_current_stack(
+                            result.id, exc=original_exc, callback=tasks_by_id.get(result.id)
+                        )
 
                     except Exception as task_exc:
                         # Log error but continue with other tasks
@@ -617,12 +639,20 @@ class Backend:
             # Fallback to original error handling
             return backend.fail_from_current_stack(group_callback.id, exc=exc)
 
-    def fail_from_current_stack(self, task_id, exc=None):
+    def fail_from_current_stack(self, task_id, exc=None, callback=None):
+        """Store the current exception, or `exc`, as the failure of a task.
+
+        `callback` is the signature of a chord callback that never runs. Its
+        steps fail too, and a chord it is a header task of gets its part.
+        """
         type_, real_exc, tb = sys.exc_info()
         try:
             exc = real_exc if exc is None else exc
             exception_info = ExceptionInfo((type_, exc, tb))
-            self.mark_as_failure(task_id, exc, exception_info.traceback)
+            if callback is None:
+                self.mark_as_failure(task_id, exc, exception_info.traceback)
+            else:
+                self._fail_chain([callback], exc, exception_info.traceback)
             return exception_info
         finally:
             while tb is not None:
@@ -1182,6 +1212,10 @@ class Backend:
                 chain_elem_ctx.update(chain_elem_ctx.options)
                 chain_elem_ctx.id = chain_elem_ctx.options.get("task_id")
                 chain_elem_ctx.group = chain_elem_ctx.options.get("group_id")
+                nested_steps = _steps_in_group_or_chain(chain_elem_ctx)
+                if nested_steps is not None:
+                    chain_elems.extend(nested_steps)
+                    continue
                 already_failed = (
                     "chord" in chain_elem_ctx.options
                     and chain_elem_ctx.id is not None

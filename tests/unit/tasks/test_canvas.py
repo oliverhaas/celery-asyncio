@@ -2834,6 +2834,38 @@ class test_chord(CanvasCase):
         assert "parent_id" not in body.options
         assert body.options["root_id"] == "root-id"
 
+    def _nested_chord_link_error(self, err, how):
+        inner = chord([self.add.si(1, 1), self.add.si(2, 2)], self.xsum.s())
+        outer = chord([inner, self.add.si(3, 3)], self.xsum.s())
+        if how == "chain":
+            steps = chain(self.add.si(0, 0), outer)
+            steps.prepare_steps(steps.args, steps.kwargs, steps.tasks, app=self.app, link_error=[err], clone=False)
+            outer = steps.tasks[-1]
+        else:
+            if how == "frozen":
+                outer.freeze()
+            outer.link_error(err)
+        (nested,) = (task for task in getattr(outer.tasks, "tasks", outer.tasks) if isinstance(task, chord))
+        return outer, nested
+
+    @pytest.mark.parametrize("how", ["unfrozen", "frozen", "chain"])
+    @pytest.mark.parametrize("header_errbacks", [False, True])
+    def test_link_error_on_nested_chord(self, how, header_errbacks):
+        self.app.conf.task_allow_error_cb_on_chord_header = header_errbacks
+        err = signature("err", app=self.app)
+
+        outer, nested = self._nested_chord_link_error(err, how)
+
+        assert outer.body.options["link_error"] == [err]
+        assert nested.body.options.get("link_error", []) == ([err.clone(immutable=True)] if header_errbacks else [])
+
+    def test_set_immutable_after_freeze(self):
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.mul.s(4))
+        x.freeze()
+        x.set_immutable(True)
+        assert [task.immutable for task in x.tasks.tasks] == [True, True]
+        assert not x.body.immutable
+
     def test_chord_run_ensures_body_has_valid_task_id(self):
         """Test that chord.run() ensures body always gets a valid task ID.
 

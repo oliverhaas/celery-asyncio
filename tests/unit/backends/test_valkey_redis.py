@@ -1166,19 +1166,13 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
             callback.delay.side_effect = KeyError(10)
             task = self.app._tasks["add"] = Mock(name="add_task")
             self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
-            task.backend.fail_from_current_stack.assert_called_with(
-                callback.id,
-                exc=ANY,
-            )
+            task.backend.fail_from_current_stack.assert_called_with(callback.id, exc=ANY, callback=callback)
 
     def test_on_chord_part_return__ChordError(self):
         with self.chord_context(1) as (tasks, _request, callback):
             task = self.app._tasks["add"] = Mock(name="add_task")
             self.b.on_chord_part_return(tasks[0].request, states.FAILURE, KeyError(10))
-            task.backend.fail_from_current_stack.assert_called_with(
-                callback.id,
-                exc=ANY,
-            )
+            task.backend.fail_from_current_stack.assert_called_with(callback.id, exc=ANY, callback=callback)
             callback.delay.assert_not_called()
 
     def test_on_chord_part_return__other_error(self):
@@ -1186,10 +1180,7 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
             self.b.client.hvals.side_effect = RuntimeError()
             task = self.app._tasks["add"] = Mock(name="add_task")
             self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
-            task.backend.fail_from_current_stack.assert_called_with(
-                callback.id,
-                exc=ANY,
-            )
+            task.backend.fail_from_current_stack.assert_called_with(callback.id, exc=ANY, callback=callback)
             callback.delay.assert_not_called()
 
     def test_on_chord_part_return__same_task_at_two_header_indexes(self):
