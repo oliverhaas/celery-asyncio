@@ -11,14 +11,17 @@ from inspect import markcoroutinefunction
 from typing import TYPE_CHECKING, Any, Concatenate
 
 from .compression import decompress
-from .exceptions import MessageStateError, reraise
+from .exceptions import ContentDisallowed, MessageStateError, reraise
+from .log import get_logger
 from .serialization import loads, prepare_accept_content
 from .utils.awaiting import OWN_MODULES, AwaitedCoroutine
 
 if TYPE_CHECKING:
     from .transport.base import Channel
 
-__all__ = ("Message", "run_callback")
+__all__ = ("Message", "decodes_itself", "deliver", "run_callback")
+
+logger = get_logger(__name__)
 
 ACK_STATES = {"ACK", "REJECTED", "REQUEUED"}
 
@@ -53,6 +56,32 @@ async def run_callback(message: Message, callback: Callable, *args: Any) -> Any:
         for coro in dropped:
             await coro
     return await result if asyncio.iscoroutine(result) else result
+
+
+def decodes_itself[F: Callable](callback: F) -> F:
+    """Mark a consumer callback that takes the body from the message, and gets None for it from :func:`deliver`.
+
+    To decode a pickle runs code, which only the callback knows whether to accept.
+    """
+    callback.decodes_itself = True  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    return callback
+
+
+async def deliver(callback: Callable, message: Message) -> None:
+    """Call the callback of a consumer, for a transport, with the body and the message."""
+    body = None
+    if getattr(callback, "decodes_itself", False) is not True:
+        try:
+            body = message.decode()
+        except ContentDisallowed:
+            # Only the callback knows what it accepts.
+            body = message.body
+        except Exception:
+            logger.warning("Cannot decode message %s, passing it on as it is", message.delivery_tag, exc_info=True)
+            body = message.body
+    result = callback(body, message)
+    if asyncio.iscoroutine(result):
+        await result
 
 
 class Message:

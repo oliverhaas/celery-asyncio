@@ -53,9 +53,9 @@ else:
         aio_pika = None
         aiormq_exc = None
 
-from kombu.exceptions import ContentDisallowed, UnroutableError
+from kombu.exceptions import UnroutableError
 from kombu.log import get_logger
-from kombu.message import Message
+from kombu.message import Message, deliver
 from kombu.transport.base import Transport as BaseTransport
 from kombu.utils.json import loads as json_loads
 from kombu.utils.url import maybe_sanitize_url
@@ -1281,24 +1281,7 @@ class Channel:
                 await self.basic_reject(message.delivery_tag, requeue=True)
             return
 
-        try:
-            body = message.decode()
-        except ContentDisallowed:
-            # Only the consumer knows what it accepts, and decodes it again.
-            body = message.body
-        except Exception:
-            # The callback still gets the message, but a payload that cannot
-            # be read must not pass for a normal one without a word.
-            logger.exception(
-                "Failed to decode message %s from queue %s, delivering it undecoded",
-                message.delivery_tag,
-                queue,
-            )
-            body = message.body
-
-        result = callback(body, message)
-        if asyncio.iscoroutine(result):
-            await result
+        await deliver(callback, message)
 
     def _callback_for(self, queue: str, consumer_tag: str) -> Callable | None:
         """Return the callback registered for a delivery.

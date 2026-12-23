@@ -27,9 +27,8 @@ import uuid
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from kombu.exceptions import ContentDisallowed, KombuError
 from kombu.log import get_logger
-from kombu.message import Message
+from kombu.message import Message, deliver
 
 from .base import Channel as BaseChannel
 from .base import Transport as BaseTransport
@@ -423,18 +422,7 @@ class Channel(BaseChannel):
         message: Message,
     ) -> None:
         """Deliver a message to a callback."""
-        try:
-            body = message.decode()
-        except ContentDisallowed:
-            # Only the consumer knows what it accepts, and decodes it again.
-            body = message.body
-        except KombuError as exc:
-            logger.warning("Cannot decode message %s: %r", message.delivery_tag, exc)
-            body = message.body
-
-        result = callback(body, message)
-        if asyncio.iscoroutine(result):
-            await result
+        await deliver(callback, message)
 
     def _create_message(
         self,

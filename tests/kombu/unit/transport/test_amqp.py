@@ -1136,11 +1136,11 @@ class TestChannelDrainEvents:
         channel._consumers["tag1"] = ("q1", lambda body, message: received.append(body), False)
         await channel._message_queue.put(("q1", msg))
 
-        with caplog.at_level("ERROR", logger="kombu.transport.amqp"):
+        with caplog.at_level("WARNING", logger="kombu.message"):
             await channel.drain_events(timeout=1.0)
 
         assert received == [b"raw bytes"]
-        assert "Failed to decode message 7 from queue q1" in caplog.text
+        assert "Cannot decode message 7" in caplog.text
         assert "DecodeError" in caplog.text
 
     async def test_a_cancelled_drain_loses_no_message(self, channel):

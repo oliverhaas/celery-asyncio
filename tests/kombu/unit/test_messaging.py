@@ -17,6 +17,7 @@ from kombu.exceptions import (
 )
 from kombu.message import Message
 from kombu.messaging import Consumer, Producer
+from kombu.serialization import register, unregister
 from kombu.simple import SimpleQueue
 from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.json import dumps as json_dumps
@@ -651,6 +652,17 @@ class test_Consumer_accept:
         )
         assert received == []
         assert [type(exc) for exc in errors] == [ContentDisallowed]
+
+    @pytest.mark.parametrize(("accept", "calls"), [(["json"], 0), (["recorded"], 1)])
+    async def test_only_an_accepted_body_is_decoded_and_only_once(self, accept, calls):
+        decoded = []
+        register("recorded", str, decoded.append, "application/x-recorded")
+        try:
+            await self._consume(serializer="recorded", accept=accept, on_decode_error=lambda message, exc: None)
+        finally:
+            unregister("recorded")
+
+        assert len(decoded) == calls
 
     async def test_an_empty_list_accepts_nothing(self):
         with pytest.raises(ContentDisallowed):

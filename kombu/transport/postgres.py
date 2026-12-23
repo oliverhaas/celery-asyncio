@@ -87,9 +87,9 @@ from functools import partial
 from time import time
 from typing import TYPE_CHECKING, Any, LiteralString, NamedTuple
 
-from kombu.exceptions import ContentDisallowed, InconsistencyError
+from kombu.exceptions import InconsistencyError
 from kombu.log import get_logger
-from kombu.message import Message
+from kombu.message import Message, deliver
 from kombu.utils.json import loads as json_loads
 
 from .base import Channel as BaseChannel
@@ -859,17 +859,7 @@ class Channel(BaseChannel):
 
     async def _call(self, callback: Callable[..., Any], message: Message, tag: str) -> None:
         """Pass a message on. When that fails the caller gets the error, and the message stays unacknowledged."""
-        try:
-            body = message.decode()
-        except ContentDisallowed:
-            # Only the consumer knows what it accepts, and decodes it again.
-            body = message.body
-        except Exception:
-            logger.warning("Could not decode message %s; passing the raw body.", tag, exc_info=True)
-            body = message.body
-        result = callback(body, message)
-        if asyncio.iscoroutine(result):
-            await result
+        await deliver(callback, message)
 
     def _create_message(
         self,

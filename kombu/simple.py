@@ -6,6 +6,7 @@ from queue import Empty
 from typing import TYPE_CHECKING, Any
 
 from .entity import Exchange, Queue
+from .message import decodes_itself
 from .messaging import Producer, connection_and_channel
 from .serialization import prepare_accept_content
 from .utils.awaiting import must_await
@@ -140,7 +141,8 @@ class SimpleQueue:
         )
         self._consuming = True
 
-    def _receive(self, body: Any, message: Message) -> None:
+    @decodes_itself
+    def _receive(self, _body: None, message: Message) -> None:
         """Callback for received messages."""
         if self._accept is not None:
             # get_nowait() hands `accept` to the transport, which cannot be

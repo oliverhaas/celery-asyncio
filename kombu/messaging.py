@@ -12,7 +12,7 @@ from .compression import compress
 from .entity import Exchange, Queue, maybe_delivery_mode
 from .exceptions import UnroutableError
 from .log import get_logger
-from .message import run_callback
+from .message import decodes_itself, run_callback
 from .serialization import dumps, prepare_accept_content
 from .utils.awaiting import must_await
 from .utils.functional import maybe_list
@@ -621,11 +621,10 @@ class Consumer:
                     # Cancelled, or the channel replaced, during the call.
                     await channel.basic_cancel(tag)
 
-    async def _on_message(self, body: Any, message: Message) -> None:
+    @decodes_itself
+    async def _on_message(self, _body: None, message: Message) -> None:
         """Handle received message."""
         if self.accept is not None:
-            # The transport decoded the body before it knew what this consumer
-            # accepts, so hand the message the restriction and decode again under it.
             message.accept = self.accept
 
         if self.on_message is not None:
@@ -637,8 +636,6 @@ class Consumer:
         try:
             if message.errors:
                 message._reraise_error()
-            # The transport keeps a failed decode to itself, so the decode is
-            # repeated here, a cache hit when it worked, to have the failure to report.
             body = message.decode()
         except Exception as exc:
             if self.on_decode_error is None:

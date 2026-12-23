@@ -531,7 +531,7 @@ class test_drain_events:
         await channel.basic_consume("q", lambda body, message: received.append(body))
         await channel.publish(envelope("{truncated", **{"content-type": "application/json"}), "", "q")
 
-        with caplog.at_level(logging.WARNING, logger="kombu.transport.filesystem"):
+        with caplog.at_level(logging.WARNING, logger="kombu.message"):
             assert await channel.drain_events(timeout=1) is True
 
         assert received == [b"{truncated"]
