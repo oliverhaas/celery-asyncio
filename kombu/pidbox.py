@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import Consumer, Exchange, Producer, Queue
 from .clocks import LamportClock
-from .common import maybe_declare, oid_from
+from .common import maybe_declare
 from .exceptions import InconsistencyError
 from .log import get_logger
 from .matcher import match
@@ -252,6 +252,9 @@ class Mailbox:
 
     def __call__(self, connection):
         bound = copy(self)
+        # Another connection cannot use the reply queue of this one.
+        for name in ("oid", "reply_queue"):
+            vars(bound).pop(name, None)
         bound.connection = connection
         return bound
 
@@ -491,10 +494,9 @@ class Mailbox:
 
     @cached_property
     def oid(self):
-        """This mailbox's identity, and the routing key of its reply queue.
+        """The routing key of this mailbox's reply queue, and what names that queue.
 
-        Cached: the identity mixes in the calling thread, so recomputing it
-        would hand a caller on another thread a different reply queue from the
-        one the replies are addressed to.
+        Random: made from id(self) it came back for the next mailbox, whose
+        queue is locked while the broker still closes the connection before.
         """
-        return oid_from(self)
+        return uuid()

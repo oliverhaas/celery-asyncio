@@ -247,3 +247,10 @@ def test_oid_stays_the_same_on_another_thread():
 
     assert seen == [mailbox.oid]
     assert mailbox.get_reply_queue().routing_key == mailbox.oid
+
+
+def test_every_bound_mailbox_has_a_reply_queue_of_its_own():
+    mailbox = Mailbox("testns")
+    names = {mailbox.reply_queue.name, *(mailbox(None).reply_queue.name for _ in range(20))}
+
+    assert len(names) == 21

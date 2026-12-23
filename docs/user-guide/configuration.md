@@ -348,6 +348,15 @@ those tasks instead and lets the redelivery be the only run. It is off by
 default, and leaving it off logs a pending-deprecation warning on every
 reconnect.
 
+On RabbitMQ the worker reconnects as well when the broker closes its channel or
+stops one of its consumers, for example because the queue was deleted.
+
+RabbitMQ can take a few minutes to notice that a connection is lost, and the
+control queue of the worker stays locked for as long. The worker then runs
+tasks and logs a warning, and answers `inspect` and `control` once the queue is
+free. A second worker with the same node name waits in the same way, so give
+each worker its own name with `-n`.
+
 ## Beat remote control
 
 | Setting | CLI flag | Default | Description |

@@ -158,6 +158,7 @@ class test_Pidbox:
     async def test_a_control_message_that_cannot_be_decoded_is_not_handled_as_a_task(self, caplog):
         parent = Mock()
         parent.connection.default_channel = AsyncMock()
+        parent.connection.resource_locked_errors = ()
         pbox = Pidbox(parent)
         pbox.node = pidbox.Mailbox("test").Node("worker")
 
@@ -166,6 +167,42 @@ class test_Pidbox:
 
         parent.on_decode_error.assert_not_called()
         assert "Cannot decode message: ValueError('not json')" in caplog.text
+
+    @pytest.fixture
+    def locked(self, monkeypatch):
+        """A mailbox whose queue another connection holds, and the channel that says so."""
+        monkeypatch.setattr("celery.worker.pidbox._LOCKED_RETRY_INTERVAL_START", 0)
+        monkeypatch.setattr("celery.worker.pidbox._LOCKED_RETRY_INTERVAL_MAX", 0)
+        monkeypatch.setattr("celery.worker.pidbox._LOCKED_RETRY_LIMIT", 0)
+        parent = Mock(connection_errors=(OSError,), channel_errors=(BlockingIOError,))
+        parent.connection.resource_locked_errors = (BlockingIOError,)
+        parent.connection.default_channel = AsyncMock()
+        parent.connection.channel = AsyncMock()
+        probe = parent.connection.channel.return_value.__aenter__.return_value
+        pbox = Pidbox(parent)
+        pbox.node = pidbox.Mailbox("test").Node("worker")
+        return parent, pbox, probe
+
+    async def test_a_control_queue_locked_for_too_long_is_logged_once(self, locked, caplog):
+        parent, pbox, probe = locked
+        probe.declare_queue.side_effect = [BlockingIOError, BlockingIOError, BlockingIOError, "worker.test.pidbox"]
+
+        await pbox.start(parent)
+        async with asyncio.timeout(5):
+            await pbox._waiter
+
+        assert caplog.text.count("another worker with the same node name") == 1
+
+    async def test_stop_ends_the_wait_for_a_locked_control_queue(self, locked):
+        parent, pbox, probe = locked
+        probe.declare_queue.side_effect = BlockingIOError
+
+        await pbox.start(parent)
+        waiter = pbox._waiter
+        await pbox.stop(parent)
+
+        await asyncio.wait([waiter], timeout=5)
+        assert waiter.cancelled()
 
 
 class test_ControlPanel:
