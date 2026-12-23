@@ -1249,6 +1249,9 @@ class Channel:
             with suppress(TimeoutError):
                 async with asyncio.timeout(timeout):
                     await self._wakeup.wait()
+            # The other messages that have arrived get here in one more pass,
+            # and each wait that they save costs more than the pass.
+            await asyncio.sleep(0)
             self._raise_if_consumers_lost()
             self._raise_if_connection_lost()
 
