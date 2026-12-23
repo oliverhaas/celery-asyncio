@@ -9,7 +9,9 @@
 #                 All rights reserved.
 # :license:   BSD (3 Clause), see LICENSE for more details.
 
+import os
 import re
+import warnings
 from collections import namedtuple
 from typing import TYPE_CHECKING
 
@@ -65,6 +67,34 @@ _temp = re.match(r"(\d+)\.(\d+)\.(\d+)(.+)?", __version__).groups()  # type: ign
 VERSION = version_info = version_info_t(int(_temp[0]), int(_temp[1]), int(_temp[2]), _temp[3] or "", "")
 del _temp
 del re
+
+W_MIXED_INSTALLATION = """\
+{names} and celery-asyncio are installed in the same folder, {folder}. They have files of the same names, so what \
+runs is a mix of both. Uninstall celery, kombu and celery-asyncio, then install only celery-asyncio. "Installation" \
+in the migration guide says what to do about a package that requires celery."""
+
+
+def _warn_about_mixed_installation(package_folder):
+    """Warn if Celery or kombu have been installed over this package, or under it.
+
+    The metadata next to the package tells. A copy elsewhere, and a distribution without these files, do no harm.
+    """
+    folder = os.path.dirname(package_folder)
+    names = []
+    try:
+        for entry in os.listdir(folder):
+            name, _, rest = entry.partition("-")
+            if name in {"celery", "kombu"} and rest.endswith(".dist-info"):
+                with open(os.path.join(folder, entry, "RECORD"), encoding="utf-8") as record:
+                    if any(line.startswith(f"{name}/__init__.py") for line in record):
+                        names.append(f"{name} {rest.removesuffix('.dist-info')}")
+    except OSError:
+        return  # a zip file, or an installer that keeps no records
+    if names:
+        warnings.warn(W_MIXED_INSTALLATION.format(names=" and ".join(sorted(names)), folder=folder), stacklevel=3)
+
+
+_warn_about_mixed_installation(os.path.dirname(os.path.abspath(__file__)))
 
 if TYPE_CHECKING:
     from celery._state import current_app, current_task
