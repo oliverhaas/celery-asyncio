@@ -25,7 +25,7 @@ from celery.exceptions import (
     Retry,
 )
 from celery.local import class_property
-from celery.result import EagerResult, denied_join_result
+from celery.result import EagerResult, allow_join_result, denied_join_result
 from celery.utils import abstract, deprecated
 from celery.utils.eventloop import current_loop, default_loop_runner
 from celery.utils.functional import mattrgetter, maybe_list
@@ -281,6 +281,14 @@ class Context:
         if self._children is None:
             self._children = []
         return self._children
+
+
+class EagerReplaced(Replaced):
+    """Ends the body of an eager task: its replacement has run already and gave `result`."""
+
+    def __init__(self, result):
+        self.result = result
+        super().__init__(result)
 
 
 @abstract.CallableTask.register
@@ -1520,7 +1528,7 @@ class Task:
             sig (Signature): signature to replace with.
 
         Raises:
-            ~@Replaced: This is always raised when called in asynchronous context.
+            ~@Replaced: This is always raised, also when the task runs eagerly.
             It is best to always use ``return self.replace(...)`` to convey
             to the reader that the task won't continue after being replaced.
 
@@ -1529,14 +1537,20 @@ class Task:
             on while the replacement is published. ``return await
             self.areplace(...)`` does the same without stalling it.
         """
-        return self.on_replace(self._prepare_replace(sig))
+        result = self.on_replace(self._prepare_replace(sig))
+        if self.request.is_eager:
+            raise EagerReplaced(result)
+        return result
 
     async def areplace(self, sig):
         """Async version of :meth:`replace`.
 
         Arguments and return value are the same as :meth:`replace`.
         """
-        return await self.aon_replace(self._prepare_replace(sig))
+        result = await self.aon_replace(self._prepare_replace(sig))
+        if self.request.is_eager:
+            raise EagerReplaced(result)
+        return result
 
     def _prepare_replace(self, sig):
         """Build the replacement signature without sending it."""
@@ -1548,10 +1562,12 @@ class Task:
 
         # Ensure callbacks or errbacks from the replaced signature are retained
         sig = _end_with_one_task(sig, self.app.tasks["celery.accumulate"].s(index=0))
-        for callback in maybe_list(self.request.callbacks) or []:
-            sig.link(callback)
-        for errback in maybe_list(self.request.errbacks) or []:
-            sig.link_error(errback)
+        if not self.request.is_eager:
+            # An eager task runs them itself, with the result of its replacement.
+            for callback in maybe_list(self.request.callbacks) or []:
+                sig.link(callback)
+            for errback in maybe_list(self.request.errbacks) or []:
+                sig.link_error(errback)
         # If the replacement signature is a chain, we need to move callbacks
         # down to the final task so they run at the right time even if we
         # proceed to link further tasks from the original request below.
@@ -1760,7 +1776,8 @@ class Task:
         """
         # Finally, either apply or send the new signature!
         if self.request.is_eager:
-            return sig.apply().get()
+            with allow_join_result():
+                return sig.apply().get()
         _publish_from_any_context(sig)
         raise Replaced("Replaced by new task")
 
@@ -1774,7 +1791,8 @@ class Task:
             sig (Signature): signature to replace with.
         """
         if self.request.is_eager:
-            return (await sig.aapply()).get()
+            with allow_join_result():
+                return (await sig.aapply()).get()
         await sig.aapply_async()
         raise Replaced("Replaced by new task")
 

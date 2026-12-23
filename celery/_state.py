@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import weakref
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from celery.local import Proxy
@@ -54,6 +55,9 @@ _on_app_finalizers: set[Callable] = set()
 
 _task_join_will_block = False
 
+#: What allow_join_result() and denied_join_result() say instead, for the code inside them.
+_task_join_will_block_here: ContextVar[bool | None] = ContextVar("task_join_will_block_here", default=None)
+
 
 def connect_on_app_finalize(callback):
     """Connect callback to be called when any app is finalized."""
@@ -75,7 +79,8 @@ def _set_task_join_will_block(blocks):
 
 
 def task_join_will_block():
-    return _task_join_will_block
+    here = _task_join_will_block_here.get()
+    return _task_join_will_block if here is None else here
 
 
 class _TLS(threading.local):

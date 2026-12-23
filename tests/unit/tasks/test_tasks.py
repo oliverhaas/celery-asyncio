@@ -1358,6 +1358,32 @@ class test_tasks(TasksCase):
         assert isinstance(res, EagerResult)
         assert res.get() == "replaced"
 
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("form", ["return", "raise", "statement"])
+    def test_replace_ends_an_eager_task_with_the_result_of_the_replacement(self, form, is_async):
+        callback = Mock(return_value=None)
+
+        @self.app.task(shared=False)
+        def linked(value):
+            callback(value)
+
+        def replaced(self_):
+            if form == "return":
+                return self_.replace(group(self.mytask.si(), self.mytask.si()))
+            if form == "raise":
+                raise self_.replace(group(self.mytask.si(), self.mytask.si()))
+            self_.replace(group(self.mytask.si(), self.mytask.si()))
+            return "went on"
+
+        async def areplaced(self_):
+            return replaced(self_)
+
+        self.app.conf.task_always_eager = True
+        task = self.app.task(areplaced if is_async else replaced, bind=True, shared=False)
+
+        assert task.apply_async(link=linked.s()).get() == [True, True]
+        callback.assert_called_once_with([True, True])
+
     def test_add_trail__no_trail(self):
         mytask = self.increment_counter._get_current_object()
         mytask.trail = False

@@ -16,7 +16,7 @@ from kombu.utils.objects import cached_property
 from celery.utils.promises import Thenable, barrier, promise
 
 from . import current_app, states
-from ._state import _set_task_join_will_block, task_join_will_block
+from ._state import _task_join_will_block_here, task_join_will_block
 from .app import app_or_default
 from .exceptions import ImproperlyConfigured, IncompleteStream, TaskRevokedError, TimeoutError
 from .utils.graph import DependencyGraph, GraphFormatter
@@ -48,23 +48,22 @@ def assert_will_not_block():
 
 
 @contextmanager
+def _join_result(blocks):
+    previous = _task_join_will_block_here.get()
+    _task_join_will_block_here.set(blocks)
+    try:
+        yield
+    finally:
+        # Not reset(), which fails in a fixture that ends in another context than it began in.
+        _task_join_will_block_here.set(previous)
+
+
 def allow_join_result():
-    reset_value = task_join_will_block()
-    _set_task_join_will_block(False)
-    try:
-        yield
-    finally:
-        _set_task_join_will_block(reset_value)
+    return _join_result(False)
 
 
-@contextmanager
 def denied_join_result():
-    reset_value = task_join_will_block()
-    _set_task_join_will_block(True)
-    try:
-        yield
-    finally:
-        _set_task_join_will_block(reset_value)
+    return _join_result(True)
 
 
 def _report_new_states(on_message):

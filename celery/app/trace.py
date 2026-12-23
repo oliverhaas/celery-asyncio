@@ -28,7 +28,7 @@ from kombu.utils.encoding import safe_repr, safe_str
 from celery import current_app, group, signals, states
 from celery._state import _task_stack
 from celery.app.amqp import _callback_publish_retry
-from celery.app.task import Context
+from celery.app.task import Context, EagerReplaced
 from celery.app.task import Task as BaseTask
 from celery.app.task import get_actual_ignore_result
 from celery.backends.base import _store_retry
@@ -847,6 +847,8 @@ def build_tracer(
                                 context = contextvars.copy_context()
                                 with concurrent.futures.ThreadPoolExecutor(1) as pool:
                                     R = retval = pool.submit(context.run, asyncio.run, retval).result()
+                    except EagerReplaced as exc:
+                        R = retval = exc.result
                     finally:
                         try:
                             if body_window is not None:
@@ -1306,6 +1308,8 @@ def build_async_tracer(
                             R = retval = fun(*args, **kwargs)
                             if inspect.isawaitable(retval):
                                 R = retval = await retval
+                    except EagerReplaced as exc:
+                        R = retval = exc.result
                     finally:
                         _callback_publish_retry.reset(body_publish_token)
                         _store_retry.reset(body_token)

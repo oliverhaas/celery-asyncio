@@ -13,7 +13,8 @@ from typing import Any
 
 import celery.worker.consumer  # noqa
 from celery import Celery, worker
-from celery.result import _set_task_join_will_block, allow_join_result
+from celery._state import _set_task_join_will_block
+from celery.result import allow_join_result
 from celery.utils.dispatch import Signal
 from celery.utils.eventloop import default_loop_runner
 from celery.utils.nodenames import anon_nodename

@@ -1,3 +1,4 @@
+import asyncio
 import copy
 from datetime import UTC, datetime
 import time
@@ -17,6 +18,7 @@ from celery.result import (
     EagerResult,
     GroupResult,
     ResultSet,
+    allow_join_result,
     assert_will_not_block,
     denied_join_result,
     result_from_tuple,
@@ -1067,6 +1069,23 @@ class test_GroupResult:
             ajoined = await ts.aget(propagate=False, disable_sync_subtasks=False)
 
         assert repr(joined) == repr(ajoined) == "[0, [1, ValueError('failed')]]"
+
+    async def test_overlapping_blocks_do_not_change_each_other(self):
+        will_block = _state.orig_task_join_will_block
+        before = will_block()
+        seen = []
+
+        async def enter(block, seconds):
+            with block():
+                await asyncio.sleep(seconds)
+                seen.append(will_block())
+
+        await asyncio.gather(
+            enter(denied_join_result, 0.02), enter(allow_join_result, 0.05), enter(denied_join_result, 0.08)
+        )
+
+        assert seen == [True, False, True]
+        assert will_block() == before
 
     @pytest.mark.parametrize("variant", ["sync", "async"])
     async def test_the_timeout_of_a_join_covers_its_nested_groups(self, variant):

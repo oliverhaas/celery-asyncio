@@ -359,6 +359,9 @@ results that workers of the other version store.
   sends, unless the class overrides `asend_task()` too. It then runs in a
   thread. A `send_task` that is patched into an app or a class that exists
   counts only for the sync calls
+- `self.replace()` always ends the task, also in an eager one. In Celery an
+  eager `raise self.replace(...)` fails with a `TypeError`, and without `return`
+  the body goes on
 - `self.retry()` works in the calls of `map()`, `starmap()` and `chunks()`. It
   sends that call and those after it again
 - `self.retry(max_retries=...)` does not change the limit of later runs of a
