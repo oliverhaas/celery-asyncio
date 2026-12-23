@@ -722,14 +722,6 @@ the loader [the loader of an app] cmdline_config_parser, beat: raises KeyError -
 '''
 
 [[difference]]
-cause = "Receivers of the signals of a worker cannot send tasks"
-kind = "bug"
-reason = "delay() raises a RuntimeError on the event loop of the worker, and send() of the signal only logs it (S8 of the compatibility report)."
-behaviour = '''
-receivers of worker_ready [a task that it sends]: runs -> ['RuntimeError']
-'''
-
-[[difference]]
 cause = "Callbacks of result.then()"
 kind = "bug"
 reason = "A callback that is added to what then() returns gets the result, and not what the first callback returned. All callbacks run again if the result becomes ready twice, for example after forget()."

@@ -7,10 +7,18 @@ transport belongs to the loop that opened it and cannot outlive it.
 
 from kombu.utils.eventloop import (
     LoopRunner,
+    blocking_allowed,
     close_with_loop,
     current_loop,
     default_loop_runner,
     drop_closed_loops,
 )
 
-__all__ = ("LoopRunner", "close_with_loop", "current_loop", "default_loop_runner", "drop_closed_loops")
+__all__ = (
+    "LoopRunner",
+    "blocking_allowed",
+    "close_with_loop",
+    "current_loop",
+    "default_loop_runner",
+    "drop_closed_loops",
+)

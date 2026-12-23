@@ -139,6 +139,21 @@ class test_Signal:
             a_signal.disconnect(fails)
         self._testIsClean(a_signal)
 
+    async def test_a_receiver_on_a_running_loop_can_send_a_task(self):
+        @self.app.task
+        def add(x, y):
+            return x + y
+
+        def send(val, **kwargs):
+            return add.delay(2, 2).id
+
+        a_signal.connect(send)
+        try:
+            [(_, task_id)] = a_signal.send(sender=self, val="test")
+        finally:
+            a_signal.disconnect(send)
+        assert isinstance(task_id, str)
+
     def test_disconnection(self):
         receiver_1 = Callable()
         receiver_2 = Callable()

@@ -12,6 +12,7 @@ from kombu.utils.functional import retry_over_time
 
 from celery.exceptions import CDeprecationWarning
 from celery.local import PromiseProxy, Proxy
+from celery.utils.eventloop import blocking_allowed
 from celery.utils.functional import fun_accepts_kwargs
 from celery.utils.log import get_logger
 from celery.utils.time import humanize_seconds
@@ -308,7 +309,9 @@ class Signal:  # pragma: no cover
 
         for receiver in self._live_receivers(sender):
             try:
-                response = receiver(signal=self, sender=sender, **named)
+                # Celery calls the receivers of a worker on its event loop.
+                with blocking_allowed():
+                    response = receiver(signal=self, sender=sender, **named)
             except Exception as exc:
                 if not hasattr(exc, "__traceback__"):
                     exc.__traceback__ = sys.exc_info()[2]

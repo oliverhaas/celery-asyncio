@@ -40,6 +40,16 @@ in the event loop: they must not block, and cannot call `delay()` themselves.
 worker (`worker_loop_workers`), in its thread. The threads of the sync tasks do
 not send them.
 
+The receivers of `celeryd_init` and `worker_init` run before the worker starts
+its event loop.
+
+The receivers of the others run in the main thread, on the event loop, and so do
+those of `task_received`, `task_unknown`, `task_rejected` and the `task_revoked`
+of a task that has not started. They can call `delay()` and the other sync
+methods, and the loop waits for them: a receiver that takes long holds up
+everything else in the worker. `asyncio.run()` and the sync ORM of Django refuse
+to work next to a running loop, so do that in a task which the receiver sends.
+
 ::: celery.signals
     options:
       members:

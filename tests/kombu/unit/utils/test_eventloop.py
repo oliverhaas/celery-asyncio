@@ -7,7 +7,7 @@ import threading
 
 import pytest
 
-from kombu.utils.eventloop import LoopRunner, close_with_loop, current_loop, default_loop_runner
+from kombu.utils.eventloop import LoopRunner, blocking_allowed, close_with_loop, current_loop, default_loop_runner
 
 
 class test_current_loop:
@@ -86,6 +86,40 @@ class test_LoopRunner:
         coro = answer()
         with pytest.raises(RuntimeError, match="asend_task"):
             runner.run(coro)
+
+    async def test_blocks_a_running_loop_for_code_that_may(self, runner):
+        async def answer():
+            return 42
+
+        with blocking_allowed():
+            assert runner.run(answer()) == 42
+
+        with pytest.raises(RuntimeError, match="asend_task"):
+            runner.run(answer())
+
+    def test_blocks_its_own_loop_for_code_that_may(self, runner):
+        async def answer():
+            return asyncio.get_running_loop()
+
+        async def on_the_runner():
+            with blocking_allowed():
+                return runner.run(answer()), asyncio.get_running_loop()
+
+        used, own = runner.run(asyncio.wait_for(on_the_runner(), 20))
+
+        assert own is runner.loop
+        assert used is not own
+
+    async def test_a_task_started_by_code_that_may_block_may_not(self, runner):
+        async def block():
+            coro = asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="asend_task"):
+                runner.run(coro)
+
+        with blocking_allowed():
+            task = asyncio.create_task(block())
+
+        await task
 
     def test_stop_then_run_starts_a_fresh_loop(self, runner):
         async def which_loop():

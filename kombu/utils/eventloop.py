@@ -3,15 +3,23 @@
 import asyncio
 import atexit
 import concurrent.futures
+import contextlib
 import contextvars
 import os
 import selectors
 import threading
-from collections.abc import AsyncGenerator, Callable, Coroutine, MutableMapping
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
-__all__ = ("LoopRunner", "close_with_loop", "current_loop", "default_loop_runner", "drop_closed_loops")
+__all__ = (
+    "LoopRunner",
+    "blocking_allowed",
+    "close_with_loop",
+    "current_loop",
+    "default_loop_runner",
+    "drop_closed_loops",
+)
 
 _R = TypeVar("_R")
 
@@ -23,6 +31,25 @@ def current_loop() -> asyncio.AbstractEventLoop | None:
         return asyncio.get_running_loop()
     except RuntimeError:
         return None
+
+
+class _ThreadState(threading.local):
+    may_block = False
+
+
+_state = _ThreadState()
+
+
+@contextlib.contextmanager
+def blocking_allowed() -> Generator[None]:
+    """Let :meth:`LoopRunner.run` block the running loop of this thread, for sync code that cannot await."""
+
+    # Not a context variable: a task that this code starts would inherit it.
+    before, _state.may_block = _state.may_block, True
+    try:
+        yield
+    finally:
+        _state.may_block = before
 
 
 def close_with_loop(
@@ -153,7 +180,8 @@ class LoopRunner:
 
         Refuses to run from inside a running loop, where the caller has an
         async form to await instead. A caller with no such choice, a sync
-        dunder invoked by third-party code, uses `run_from_any_thread`.
+        dunder invoked by third-party code, uses `run_from_any_thread`, and
+        what calls user code that has none uses `blocking_allowed`.
         """
 
         try:
@@ -161,12 +189,17 @@ class LoopRunner:
         except RuntimeError:
             coro.close()
             raise
+        loop = current_loop()
+        if loop is not None and loop is self._loop:
+            # A worker embedded in this process blocks its own loop, so the coroutine needs another.
+            with concurrent.futures.ThreadPoolExecutor(1) as executor:
+                return executor.submit(contextvars.copy_context().run, asyncio.run, coro).result()
         return self.run_from_any_thread(coro)
 
     def refuse_in_running_loop(self) -> None:
         """Raise the RuntimeError of :meth:`run` if a loop runs in this thread."""
 
-        if current_loop() is not None:
+        if current_loop() is not None and not _state.may_block:
             raise RuntimeError(
                 "Cannot block on the background loop from inside a running event loop. "
                 "Await the async form instead, for example asend_task() rather than send_task(), "
