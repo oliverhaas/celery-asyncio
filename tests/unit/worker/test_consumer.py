@@ -424,6 +424,15 @@ class test_Consumer(ConsumerTestCase):
 
         assert caplog.text.count("worker_eta_task_limit") == warnings
 
+    def test_a_drain_starts_no_task_that_waits_for_its_rate_limit(self, monkeypatch):
+        c, bucket = self.consumer_with_waiting_tasks(1)
+        monkeypatch.setattr(worker_state, "is_draining", True)
+        bucket.can_consume.return_value = True
+
+        c._on_bucket_wakeup(bucket)
+
+        c.on_task_request.assert_not_called()
+
     @pytest.mark.parametrize("rate_limit", ["1000/s", None])
     def test_a_new_rate_limit_reaches_the_tasks_that_wait_for_the_old_one(self, rate_limit):
         self.add.rate_limit = "1/h"

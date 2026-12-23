@@ -327,7 +327,8 @@ class Consumer:
         self._count_limited(-1)
 
     def _schedule_bucket_request(self, bucket):
-        while True:
+        # A drain ends once no task is reserved. The restart gives back the ones that wait here.
+        while not state.is_draining:
             try:
                 request, tokens = bucket.pop()
             except IndexError:
