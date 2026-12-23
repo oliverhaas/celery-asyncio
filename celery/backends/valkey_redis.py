@@ -37,10 +37,8 @@ except ImportError:
         CredentialProvider = None  # type: ignore[assignment,misc]
 
 _SSL_CONNECTION_CLASSES: list[type] = []
-_URL_QUERY_ARGUMENT_PARSERS: dict = {}
 
 try:
-    from redis.connection import URL_QUERY_ARGUMENT_PARSERS as _URL_QUERY_ARGUMENT_PARSERS
     from redis.connection import SSLConnection as _RedisSSLConnection
 
     _SSL_CONNECTION_CLASSES.append(_RedisSSLConnection)
@@ -48,16 +46,21 @@ except ImportError:
     pass
 
 try:
-    from valkey.connection import (  # type: ignore[attr-defined]
-        URL_QUERY_ARGUMENT_PARSERS as _vk_URL_QUERY_ARGUMENT_PARSERS,
-    )
     from valkey.connection import SSLConnection as _ValkeySSLConnection
 
     _SSL_CONNECTION_CLASSES.append(_ValkeySSLConnection)
-    if not _URL_QUERY_ARGUMENT_PARSERS:
-        _URL_QUERY_ARGUMENT_PARSERS = _vk_URL_QUERY_ARGUMENT_PARSERS
 except ImportError:
-    pass
+    _ValkeySSLConnection = None  # type: ignore[assignment,misc]
+
+# Apart from the classes above, so that a library that moves this table does
+# not lose the check of ssl_cert_reqs as well.
+try:
+    from redis.connection import URL_QUERY_ARGUMENT_PARSERS as _URL_QUERY_ARGUMENT_PARSERS
+except ImportError:
+    try:
+        from valkey._parsers.url_parser import URL_QUERY_ARGUMENT_PARSERS as _URL_QUERY_ARGUMENT_PARSERS  # type: ignore[assignment]
+    except ImportError:
+        _URL_QUERY_ARGUMENT_PARSERS = {}
 
 _SSLConnection = tuple(_SSL_CONNECTION_CLASSES) or None
 from kombu.utils.encoding import bytes_to_str
@@ -118,8 +121,8 @@ rediss:// or valkeys://.
 """
 
 E_REDIS_SSL_CERT_REQS_MISSING_INVALID = """
-A rediss:// or valkeys:// URL must have parameter ssl_cert_reqs and this \
-must be set to CERT_REQUIRED, CERT_OPTIONAL, or CERT_NONE
+The parameter ssl_cert_reqs must be set to CERT_REQUIRED, CERT_OPTIONAL, or \
+CERT_NONE. A rediss:// URL must have it, a valkeys:// URL may leave it out.
 """
 
 E_REDIS_NO_ASYNC_CONNECTION_CLASS = """
@@ -417,6 +420,10 @@ return 1
         # via query string ssl_cert_reqs will be a string so convert it here
         conn_class = self.connparams.get("connection_class")
         if conn_class is not None and _SSLConnection and issubclass(conn_class, _SSLConnection):
+            is_valkey = _ValkeySSLConnection is not None and issubclass(conn_class, _ValkeySSLConnection)
+            if is_valkey:
+                # The default of valkey-py, so a valkeys:// URL may leave it out.
+                self.connparams.setdefault("ssl_cert_reqs", "required")
             ssl_cert_reqs_missing = "MISSING"
             ssl_string_to_constant = {
                 "CERT_REQUIRED": CERT_REQUIRED,
@@ -425,6 +432,8 @@ return 1
                 "required": CERT_REQUIRED,
                 "optional": CERT_OPTIONAL,
                 "none": CERT_NONE,
+                # As in redis-py and valkey-py.
+                None: CERT_NONE,
             }
             ssl_cert_reqs = self.connparams.get("ssl_cert_reqs", ssl_cert_reqs_missing)
             ssl_cert_reqs = ssl_string_to_constant.get(ssl_cert_reqs, ssl_cert_reqs)
@@ -435,6 +444,9 @@ return 1
                 logger.warning(W_REDIS_SSL_CERT_OPTIONAL)
             elif ssl_cert_reqs == CERT_NONE:
                 logger.warning(W_REDIS_SSL_CERT_NONE)
+            if is_valkey:
+                # Its async client fails on the constants, it takes the names only.
+                ssl_cert_reqs = {CERT_REQUIRED: "required", CERT_OPTIONAL: "optional", CERT_NONE: "none"}[ssl_cert_reqs]
             self.connparams["ssl_cert_reqs"] = ssl_cert_reqs
 
         self.url = url
@@ -1439,24 +1451,26 @@ return 1
             return []
 
         all_results = []
-        task_ids = set()
+        remaining = {}
         for res in results:
             # Check if it's a ResultSet (has .results attribute)
             if hasattr(res, "results") and hasattr(res, "id"):
                 all_results.append((res.id, res.results))
             else:
-                task_ids.add(res.id)
+                remaining[res.id] = res
 
-        if task_ids:
+        if remaining:
             many_results = await self.aget_many(
-                task_ids,
+                remaining,
                 timeout=timeout,
                 interval=interval,
                 no_ack=no_ack,
                 on_message=on_message,
                 on_interval=on_interval,
             )
-            all_results.extend(many_results)
+            for task_id, meta in many_results:
+                remaining[task_id]._maybe_set_cache(meta)
+                all_results.append((task_id, meta))
 
         return all_results
 

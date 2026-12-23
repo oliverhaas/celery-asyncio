@@ -101,6 +101,28 @@ class test_FilesystemBackend:
         tb = FilesystemBackend(app=self.app, url=self.url, serializer="pickle")
         assert pickle.loads(pickle.dumps(tb))
 
+    @pytest.mark.usefixtures("depends_on_current_app")
+    def test_pickling_keeps_expires(self):
+        tb = FilesystemBackend(app=self.app, url=self.url, expires=123)
+        assert pickle.loads(pickle.dumps(tb)).expires == 123
+
+    async def test_a_missing_result_can_be_forgotten(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        tb.forget(uuid())
+        await tb.aforget(uuid())
+        tb.delete_group(uuid())
+
+    def test_cleanup_skips_a_file_that_was_deleted_meanwhile(self):
+        tb = FilesystemBackend(app=self.app, url=self.url, expires=60)
+        gone, expired = (tb.get_key_for_task(tid) for tid in ("gone", "expired"))
+        tb.set(expired, "x")
+        os.utime(tb._filename(expired), (0, 0))
+
+        with patch("celery.backends.filesystem.os.listdir", return_value=[gone, expired]):
+            tb.cleanup()
+
+        assert os.listdir(tb.path) == []
+
     @pytest.mark.skipif(
         sys.platform == "win32", reason="Test can fail on Windows/FAT due to low granularity of st_mtime"
     )

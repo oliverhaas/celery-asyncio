@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from pickle import dumps, loads
 from unittest.mock import ANY, AsyncMock, Mock, call, patch
+from uuid import UUID
 
 import pytest
 from kombu.utils.encoding import ensure_bytes
@@ -1467,6 +1468,31 @@ class test_RedisBackend_async_client:
 
         return RedisBackend(app=self.app, url=url)
 
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("", ssl.CERT_REQUIRED),
+            ("?ssl_cert_reqs=CERT_REQUIRED", ssl.CERT_REQUIRED),
+            ("?ssl_cert_reqs=CERT_NONE", ssl.CERT_NONE),
+            ("?ssl_cert_reqs=none", ssl.CERT_NONE),
+        ],
+    )
+    async def test_valkeys_url_sets_the_certificate_check_of_both_clients(self, query, expected, caplog):
+        pytest.importorskip("valkey")
+        b = self.get_backend(f"valkeys://localhost:6379/1{query}")
+        assert b.client.connection_pool.make_connection().cert_reqs == expected
+        assert b.async_client.connection_pool.make_connection().ssl_context.get().verify_mode == expected
+        assert ("man in the middle" in caplog.text) == (expected == ssl.CERT_NONE)
+
+    @pytest.mark.parametrize("scheme", ["rediss", "valkeys"])
+    async def test_ssl_cert_reqs_of_none_turns_the_certificate_check_off(self, scheme, caplog):
+        pytest.importorskip("valkey")
+        self.app.conf.redis_backend_use_ssl = {"ssl_cert_reqs": None}
+        b = self.get_backend(f"{scheme}://localhost:6379/1")
+        assert b.client.connection_pool.make_connection().cert_reqs == ssl.CERT_NONE
+        assert b.async_client.connection_pool.make_connection().ssl_context.get().verify_mode == ssl.CERT_NONE
+        assert "man in the middle" in caplog.text
+
     def test_plain_url_leaves_the_pool_default(self):
         b = self.get_backend("redis://localhost:6379/1")
         assert "connection_class" not in b._async_connparams()
@@ -2064,6 +2090,18 @@ class test_RedisBackend_aget_many:
                 return _AsyncRedis(self_inner.client)
 
         self.b = _RedisBackend(app=self.app)
+
+    async def test_a_group_result_calls_its_callback(self):
+        ids = [uuid(), UUID(uuid())]
+        result = self.app.GroupResult(uuid(), [self.app.AsyncResult(tid, backend=self.b) for tid in ids])
+        for child in result:
+            self.b.store_result(child.id, "x", states.SUCCESS)
+        callback = Mock()
+        result.then(callback)
+
+        await self.b.aiter_native(result, timeout=1)
+
+        callback.assert_called_once_with(result)
 
     @pytest.mark.timeout(30)
     async def test_raises_at_once_on_a_timeout_of_zero(self):

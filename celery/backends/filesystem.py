@@ -60,7 +60,7 @@ class FilesystemBackend(KeyValueStoreBackend):
 
     def __reduce__(self, args=(), kwargs=None):
         kwargs = {} if not kwargs else kwargs
-        return super().__reduce__(args, {**kwargs, "url": self.url})
+        return super().__reduce__(args, {**kwargs, "expires": self.expires, "url": self.url})
 
     def _find_path(self, url):
         if not url:
@@ -145,6 +145,8 @@ class FilesystemBackend(KeyValueStoreBackend):
             for prefix in (self.task_keyprefix, self.group_keyprefix, self.chord_keyprefix):
                 if filename.startswith(prefix):
                     path = os.path.join(self.path, filename)
-                    if os.stat(path).st_mtime < cutoff_ts:
-                        self.unlink(path)
+                    # Another cleanup, or a forget, can delete the file meanwhile.
+                    with suppress(FileNotFoundError):
+                        if os.stat(path).st_mtime < cutoff_ts:
+                            self.unlink(path)
                     break
