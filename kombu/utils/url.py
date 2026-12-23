@@ -2,11 +2,36 @@
 # https://github.com/celery/kombu
 """URL Utilities."""
 
+import re
 from functools import partial
 from typing import Any, NamedTuple
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse
+from urllib.parse import ParseResult, parse_qsl, quote, unquote, urlencode, urlparse
 
 safequote = partial(quote, safe="")
+
+#: Splits ``;``-joined URLs. A ``;`` that is not in front of a scheme can be
+#: part of a password (upstream d977c27e7).
+_NEXT_URL = re.compile(r";(?=[A-Za-z][A-Za-z0-9+.-]*://)")
+
+#: Several servers in one URL, as in ``cache+memcached://h1:11211;h2:11211/``
+#: and ``postgresql://h1:5432,h2:5433/db``.
+_SERVERS = re.compile(r"[^:;,@]+(?::\d+)?(?:[;,][^:;,@]+(?::\d+)?)*")
+
+#: The password of a server without a scheme, as in ``sentinel://h1:1/0;:pw@h2:2/0``.
+_SERVER_PASSWORD = re.compile(r"((?:^|;)[^:;/@]*:)(?!//).*@")
+
+#: ``password`` and ``sslpassword`` of PostgreSQL, ``ssl_password`` of Redis, and
+#: what other services call it.
+_QUERY_PASSWORD = re.compile(
+    r"([?&][^=&#]*(?:password|passwd|secret|token|api_?key)[^=&#]*=)[^&#]*",
+    re.IGNORECASE,
+)
+
+#: The passwords of a libpq connection string, ``host=h password='a b' user=u``.
+_DSN_PASSWORD = re.compile(r"((?:^|\s)\w*password\s*=\s*)(?:'(?:\\.|[^'\\])*'|(?:\\.|\S)+)", re.IGNORECASE)
+
+#: ``redis://:1234/x@h``: digits in front of a raw ``/``, which parse as a port without a host.
+_PORT_PASSWORD = re.compile(r"(?<=://:)\d+[/?#].*@")
 
 
 class urlparts(NamedTuple):
@@ -21,6 +46,14 @@ class urlparts(NamedTuple):
     query: dict[str, Any]
 
 
+def parsed_port(url: ParseResult) -> int | None:
+    """Return the port of a parsed URL. An error does not show it, as it can be the start of a password."""
+    try:
+        return url.port
+    except ValueError:
+        raise ValueError("The port of the URL is not valid. In a password, quote `/`, `#` and `?`.") from None
+
+
 def url_to_parts(url: str) -> urlparts:
     """Parse URL into :class:`urlparts` tuple of components."""
     scheme = urlparse(url).scheme
@@ -32,7 +65,7 @@ def url_to_parts(url: str) -> urlparts:
     return urlparts(
         scheme,
         unquote(parts.hostname or "") or None,
-        parts.port,
+        parsed_port(parts),
         unquote(parts.username or "") or None,
         unquote(parts.password or "") or None,
         unquote(path or "") or None,
@@ -65,7 +98,8 @@ def as_url(
             else:
                 parts.extend([":", safequote(password)])
         parts.append("@")
-    parts.append(safequote(host) if host else "")
+    if host:
+        parts.append(f"[{quote(host, safe=':')}]" if ":" in host else safequote(host))
     if port:
         parts.extend([":", port])
     parts.extend(["/", path])
@@ -76,12 +110,40 @@ def as_url(
 
 
 def sanitize_url(url: str, mask: str = "**") -> str:
-    """Return copy of URL with password removed."""
-    return as_url(*_parse_url(url), sanitize=True, mask=mask)
+    """Return copy of URL with its passwords removed."""
+    url = _PORT_PASSWORD.sub(lambda _: f"{mask}@", url)
+    try:
+        # The path as it was written: unquoted, ``%2Fa`` cannot be told from ``/a``.
+        path = urlparse("http://" + url.partition("://")[2]).path.removeprefix("/")
+        masked = as_url(*_parse_url(url)._replace(path=path), sanitize=True, mask=mask)
+    except ValueError:
+        masked = _sanitize_servers(url, mask)
+    return _mask_query(masked, mask)
+
+
+def _mask_query(url: str, mask: str) -> str:
+    return _QUERY_PASSWORD.sub(lambda match: match[1] + mask, url)
+
+
+def _sanitize_servers(url: str, mask: str) -> str:
+    """Mask a URL that lists several servers, which is one bad port to ``urlparse``."""
+    scheme, _, rest = url.partition("://")
+    authority = re.split("[/?#]", rest, maxsplit=1)[0]
+    # Up to the last `@`, as for one host: `;` and `@` can be in a password.
+    userinfo, at, servers = authority.rpartition("@")
+    if not _SERVERS.fullmatch(servers):
+        return "<unparsable url>"
+    if at:
+        servers = f"{userinfo.partition(':')[0]}:{mask}@{servers}"
+    return f"{scheme}://{servers}{rest[len(authority) :]}"
 
 
 def maybe_sanitize_url(url: Any, mask: str = "**") -> Any:
-    """Sanitize url, or do nothing if url undefined."""
-    if isinstance(url, str) and "://" in url:
-        return sanitize_url(url, mask)
-    return url
+    """Sanitize url or ``;``-joined urls, or do nothing if url undefined."""
+    if not isinstance(url, str):
+        return url
+    if "://" in url:
+        url = ";".join(sanitize_url(part, mask) for part in _NEXT_URL.split(url))
+    else:
+        url = _DSN_PASSWORD.sub(lambda match: match[1] + mask, _mask_query(url, mask))
+    return _SERVER_PASSWORD.sub(lambda match: f"{match[1]}{mask}@", url)

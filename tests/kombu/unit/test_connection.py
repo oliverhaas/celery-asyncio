@@ -212,6 +212,14 @@ class test_Connection:
         uri = conn.as_uri(include_password=True)
         assert "secret" in uri
 
+    async def test_the_password_is_not_in_the_repr_the_info_or_the_log(self, caplog):
+        with caplog.at_level("DEBUG", logger="kombu"):
+            async with Connection("memory://user:secret@localhost/?password=secret") as conn:
+                shown = [repr(conn), str(conn.info()), caplog.text]
+
+        assert ["secret" in text for text in shown] == [False, False, False]
+        assert "user:**@localhost" in caplog.text
+
     def test_as_uri_no_password(self):
         conn = Connection("memory://")
         uri = conn.as_uri()

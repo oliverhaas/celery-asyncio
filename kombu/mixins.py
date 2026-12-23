@@ -268,7 +268,7 @@ class ConsumerMixin:
         """
         async with self.establish_connection() as conn:
             await self.on_connection_revived()
-            info("Connected to %s", conn._url)
+            info("Connected to %s", conn.as_uri())
 
             channel = await conn.default_channel()
             ConsumerFactory = partial(

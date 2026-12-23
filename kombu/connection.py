@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from .log import get_logger
 from .transport.base import Transport as BaseTransport  # noqa: TC001
 from .utils.eventloop import default_loop_runner
-from .utils.url import maybe_sanitize_url
+from .utils.url import maybe_sanitize_url, parsed_port
 
 if TYPE_CHECKING:
     from .entity import Queue
@@ -166,7 +166,7 @@ class Connection:
             self._failure = exc
             raise
         self._failure = None
-        logger.debug("Connected to %s", self._url)
+        logger.debug("Connected to %s", self.as_uri())
 
     async def close(self) -> None:
         """Close the connection.
@@ -434,7 +434,7 @@ class Connection:
         default_loop_runner().run_from_any_thread(self.close())
 
     def __repr__(self) -> str:
-        return f"<Connection: {self._url} connected={self.is_connected}>"
+        return f"<Connection: {self.as_uri()} connected={self.is_connected}>"
 
     # Connection error tuples
 
@@ -505,7 +505,7 @@ class Connection:
         transport = self._transport
         return {
             "hostname": parsed.hostname or "localhost",
-            "port": parsed.port or (transport.default_port if transport else None),
+            "port": parsed_port(parsed) or (transport.default_port if transport else None),
             "transport": self._scheme,
             "is_connected": self.is_connected,
             "uri": self.as_uri(),
