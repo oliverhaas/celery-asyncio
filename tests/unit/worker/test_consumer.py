@@ -22,7 +22,7 @@ from kombu import Connection as KombuConnection
 from kombu import Consumer as KombuConsumer
 from kombu import Message, Queue
 from kombu.common import Broadcast, QoS
-from kombu.exceptions import ContentDisallowed, DecodeError
+from kombu.exceptions import ContentDisallowed, DecodeError, OperationalError
 from kombu.utils.limits import TokenBucket
 
 from celery import bootsteps, signals
@@ -703,6 +703,17 @@ class test_Consumer(ConsumerTestCase):
         assert error.call_args[0][3] == "Trying again in 12.00 seconds... (3/3)"
         errback(Mock(), 0)
         assert getattr(c, "broker_connection_retry_attempt", 0) == 3
+
+    async def test_a_broker_that_stays_away_ends_the_retries(self):
+        self.app.conf.broker_connection_max_retries = 0
+        c = self.get_consumer()
+        c.app.connection_for_read = lambda **_: KombuConnection("memory://")
+
+        with (
+            patch.object(KombuConnection, "connect", side_effect=ConnectionError("refused")),
+            pytest.raises(OperationalError, match="refused"),
+        ):
+            await c.connect()
 
     async def test_cancel_long_running_tasks_on_connection_loss(self):
         c = self.get_consumer()
@@ -1916,6 +1927,21 @@ class test_Consumer_TaskQueues(ConsumerTestCase):
 
             assert c.task_consumer.consuming_from(queue)
             assert list(c.app.amqp.queues.consume_from) == list(c.app.amqp.queues) == [queue.name]
+
+    async def test_a_worker_that_drains_takes_no_new_queue(self, monkeypatch):
+        monkeypatch.setattr(worker_state, "is_draining", True)
+        received = []
+        async with KombuConnection("memory://") as conn:
+            c = await self.consumer_on(conn, received)
+            await c.task_consumer.cancel()
+
+            await c.add_task_queue(self.extra)
+            async with conn.Producer() as producer:
+                await producer.publish({"to": "first"}, routing_key=self.first)
+            with pytest.raises(TimeoutError):
+                await conn.drain_events(timeout=0.2)
+
+        assert received == []
 
     async def test_a_queue_the_broker_refuses_costs_no_channel_with_tasks_and_is_forgotten(self):
         async with KombuConnection("memory://") as conn:

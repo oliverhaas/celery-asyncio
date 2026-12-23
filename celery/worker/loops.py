@@ -137,7 +137,9 @@ def _check_restart_conditions(obj, pool) -> str | None:
 
     # --- max_memory_per_child ---
     max_memory = app.conf.worker_max_memory_per_child
-    if max_memory and (now - getattr(obj, "_last_memory_check", 0.0)) >= _MEMORY_CHECK_INTERVAL:
+    # Before the first task a restart frees nothing, so a limit below the size of the worker had it restart for ever.
+    ran_tasks = state.all_total_count[0]
+    if max_memory and ran_tasks and (now - getattr(obj, "_last_memory_check", 0.0)) >= _MEMORY_CHECK_INTERVAL:
         obj._last_memory_check = now
         rss = _get_rss_kib()
         if rss > max_memory:
@@ -171,7 +173,9 @@ async def asynloop(
     # kombu callbacks receive (body, message) but celery's handler expects (message).
     on_task_received = obj.create_task_handler()
     consumer.register_callback(lambda body, message: on_task_received(message))
-    await consumer.consume()
+    if not state.is_draining:
+        # A reconnect ends the drain of a busy queue otherwise.
+        await consumer.consume()
 
     # Notify that the consumer is ready
     obj.on_ready()

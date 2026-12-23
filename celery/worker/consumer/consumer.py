@@ -15,7 +15,7 @@ import time
 import warnings
 from collections import defaultdict
 
-from kombu.exceptions import ContentDisallowed, DecodeError
+from kombu.exceptions import ContentDisallowed, DecodeError, OperationalError
 from kombu.utils.encoding import safe_repr
 from kombu.utils.limits import TokenBucket
 
@@ -603,10 +603,8 @@ class Consumer:
             if retry_disabled:
                 warnings.warn(
                     CPendingDeprecationWarning(
-                        "The broker_connection_retry configuration setting will no longer determine\n"
-                        "whether broker connection retries are made during startup in Celery 6.0 and above.\n"
-                        "If you wish to refrain from retrying connections on startup,\n"
-                        "you should set broker_connection_retry_on_startup to False instead."
+                        "broker_connection_retry is False. It turns off the retries at startup as well, because\n"
+                        "broker_connection_retry_on_startup is not set. Set that one too, to say what you want at startup."
                     ),
                     stacklevel=2,
                 )
@@ -620,11 +618,15 @@ class Consumer:
             self.first_connection_attempt = False
             return conn
 
-        conn = await conn.ensure_connection(
-            _error_handler,
-            self.app.conf.broker_connection_max_retries,
-            callback=maybe_shutdown,
-        )
+        try:
+            conn = await conn.ensure_connection(
+                _error_handler,
+                self.app.conf.broker_connection_max_retries,
+                callback=maybe_shutdown,
+            )
+        except (*self.connection_errors, OSError) as exc:
+            # The retries are used up, and start() would begin them again.
+            raise OperationalError(str(exc)) from exc
         self.first_connection_attempt = False
         self.broker_connection_retry_attempt = 0
         return conn
@@ -686,7 +688,7 @@ class Consumer:
             q = queues.select_add(
                 queue, exchange=exchange, exchange_type=exchange_type, routing_key=routing_key, **options
             )
-        if cset.consuming_from(queue):
+        if cset.consuming_from(queue) or state.is_draining:
             return
         try:
             if self.connection.transport.driver_type == "amqp":

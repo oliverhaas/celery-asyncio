@@ -304,13 +304,21 @@ class test_check_restart_conditions(LoopCase):
     def test_max_memory_per_child_exceeded(self, monkeypatch):
         monkeypatch.setattr(loops, "_get_rss_kib", lambda: 2048)
         obj = self.make_obj(worker_max_tasks_per_child=None, worker_max_memory_per_child=1024)
+        state.all_total_count[0] = 1
 
         assert _check_restart_conditions(obj, FakePool()) == "memory limit exceeded (RSS 2048 KiB > 1024 KiB)"
+
+    def test_a_memory_limit_below_the_size_of_an_idle_worker_restarts_nothing(self, monkeypatch):
+        monkeypatch.setattr(loops, "_get_rss_kib", lambda: 2048)
+        obj = self.make_obj(worker_max_tasks_per_child=None, worker_max_memory_per_child=1024)
+
+        assert _check_restart_conditions(obj, FakePool()) is None
 
     def test_memory_is_only_sampled_every_few_seconds(self, monkeypatch):
         samples = []
         monkeypatch.setattr(loops, "_get_rss_kib", lambda: samples.append(1) or 2048)
         obj = self.make_obj(worker_max_tasks_per_child=None, worker_max_memory_per_child=1024)
+        state.all_total_count[0] = 1
 
         assert _check_restart_conditions(obj, FakePool())
         assert _check_restart_conditions(obj, FakePool()) is None
@@ -395,6 +403,16 @@ class test_asynloop_draining(LoopCase):
         assert task_consumer.cancelled
         assert prefetched.rejected is None
         assert restarts == ["all tasks finished during drain"]
+
+    async def test_a_reconnect_does_not_end_the_drain(self, monkeypatch):
+        monkeypatch.setattr(loops, "_trigger_restart", lambda reason: None)
+        monkeypatch.setattr(state, "is_draining", True)
+        coro, obj, _, task_consumer, _ = self.make_loop()
+
+        await coro
+
+        assert obj.ready
+        assert not task_consumer.consuming
 
 
 @pytest.fixture(autouse=True)

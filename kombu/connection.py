@@ -499,7 +499,8 @@ class Connection:
             interval_start: Initial retry interval.
             interval_step: Interval increase per retry.
             interval_max: Maximum retry interval.
-            callback: Optional callback called between retries (e.g., for shutdown checks).
+            callback: Optional callback called before each retry and every second
+                of the wait for it (e.g., for shutdown checks).
 
         Returns:
             self
@@ -541,7 +542,13 @@ class Connection:
                     interval,
                     exc,
                 )
-                await asyncio.sleep(interval)
+                pause = interval
+                while callback and pause > 1.0:
+                    # In steps, or a worker told to stop sits out the interval.
+                    await asyncio.sleep(1.0)
+                    callback()
+                    pause -= 1.0
+                await asyncio.sleep(pause)
 
                 retries += 1
                 interval = min(interval + interval_step, interval_max)

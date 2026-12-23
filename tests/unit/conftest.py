@@ -206,12 +206,9 @@ def sanity_no_shutdown_flags_set():
     # Make sure no test left the shutdown flags enabled.
     from celery.worker import state as worker_state
 
-    # check for EX_OK
-    assert worker_state.should_stop is not False
-    assert worker_state.should_terminate is not False
-    # check for other true values
-    assert not worker_state.should_stop
-    assert not worker_state.should_terminate
+    # A flag holds an exit code, and EX_OK is 0.
+    assert worker_state.should_stop is None
+    assert worker_state.should_terminate is None
 
 
 @pytest.fixture(autouse=True)

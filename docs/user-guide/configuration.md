@@ -425,7 +425,8 @@ Left unset, or set to `"auto"`, the concurrency is the pool's slots,
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `worker_max_tasks_per_child` | None | Restart worker after N tasks |
-| `worker_max_memory_per_child` | None | Restart worker if RSS exceeds N KiB |
+| `worker_max_memory_per_child` | None | Restart worker if RSS exceeds N KiB once it has run a task |
+| `broker_connection_max_retries` | 100 | How often the worker tries to reach a broker that is away, with pauses of 2 to 30 seconds. After that it ends with exit code 1, which is about 47 minutes with the default. `None` for no limit |
 | `task_soft_time_limit` | None | Soft time limit in seconds |
 | `task_time_limit` | None | Hard time limit in seconds |
 | `task_acks_late` | False | Acknowledge tasks after execution |
@@ -694,6 +695,6 @@ Options:
   --sync-workers=N         Number of sync worker threads (default: 1)
   -c / --concurrency=N     Sizes the prefetch count, not the pool (default: the pool's slots)
   --max-tasks-per-child=N  Restart after N tasks
-  --max-memory-per-child=N Restart if RSS exceeds N KiB
+  --max-memory-per-child=N Restart if RSS exceeds N KiB once a task has run
   --prefetch-multiplier=N  Prefetch count per concurrency slot (default: 4)
 ```
