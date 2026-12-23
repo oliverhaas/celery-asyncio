@@ -1763,7 +1763,6 @@ class _LoopState:
             pool = self._pool
             self._pool = None
         if pool is not None:
-            pool.hang_up()
             await pool.close()
         # Last, so that a close that is cancelled is made up for when the loop shuts down.
         self._guard = None

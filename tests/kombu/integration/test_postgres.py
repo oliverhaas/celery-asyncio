@@ -605,6 +605,21 @@ class TestLostServer:
                 await conn.drain_events(timeout=1)
             await conn.close()
 
+    async def test_the_close_of_many_channels_waits_only_once_for_a_silent_server(self, connect, proxy):
+        conn = await connect(proxy.url, connect_timeout=3)
+        queue = direct_queue()
+        await publish(conn, queue, *range(4))
+        for _ in range(4):
+            assert await (await conn.channel()).get(queue.name) is not None
+        proxy.fall_silent()
+        unanswered = asyncio.ensure_future(conn.transport.fetch("SELECT 1"))
+        await asyncio.sleep(2.5)
+
+        async with asyncio.timeout(2.5):
+            await conn.close()
+        with pytest.raises(conn.connection_errors):
+            await unanswered
+
     async def test_a_statement_without_an_answer_ends_as_a_lost_connection(self, connect, proxy):
         conn = await connect(proxy.url)
         proxy.fall_silent()

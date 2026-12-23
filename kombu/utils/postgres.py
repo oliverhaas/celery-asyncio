@@ -6,6 +6,7 @@ import copy
 import math
 import selectors
 import socket
+import time
 from collections.abc import AsyncGenerator, Generator, Iterable
 from typing import Any, LiteralString
 
@@ -207,7 +208,9 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
     ) -> None:
         self._connecting = connecting = _Connecting()
         self._waits: set[asyncio.Timeout] = set()
-        self._used: set[AsyncConnection] = set()
+        #: The connections in use, with the time since when.
+        self._used: dict[AsyncConnection, float] = {}
+        self._last_answer = 0.0
         self._connect_timeout = connect_timeout
         self._keep = min_size
         self._notify_lock = asyncio.Lock()
@@ -243,7 +246,7 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
             async with wait:
                 self._waits.add(wait)
                 conn = await super().getconn(timeout)
-                self._used.add(conn)
+                self._used[conn] = time.monotonic()
                 return conn
         except TimeoutError:
             if self._connecting.error is None or not wait.expired():
@@ -256,7 +259,7 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
         try:
             await super().putconn(conn)
         finally:
-            self._used.discard(conn)
+            self._used.pop(conn, None)
         if self.min_size < self._keep:
             await self.resize(self._keep, self.max_size)
 
@@ -276,6 +279,12 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
                 if _is_lost(conn, exc):
                     await self.drain()
                 raise
+            self._last_answer = time.monotonic()
+
+    def silent_for(self) -> float:
+        """Seconds for which the server has not answered anything that waits for it."""
+        now = time.monotonic()
+        return now - max(min(self._used.values(), default=now), self._last_answer)
 
     async def notify(self, channel: str, payloads: Iterable[str]) -> None:
         """Send notifications, in one statement with those of others that wait for the same."""
@@ -298,10 +307,11 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
                 self._notifications |= batch
                 raise
 
-    def hang_up(self) -> None:
-        """End the connections in use."""
+    async def close(self, timeout: float = 1.0) -> None:
+        """Close the pool, and the connections in use under their statements, which fail."""
         for conn in list(self._used):
             conn.hang_up()
+        await super().close(timeout)
 
 
 class SyncPool(ConnectionPool[SyncConnection]):

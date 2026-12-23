@@ -1237,24 +1237,34 @@ class Transport(BaseTransport):
     async def close(self) -> None:
         async with self._lock:
             self._closing = True
+            closing = asyncio.ensure_future(self._close_channels())
             try:
-                for channel in list(self._channels):
-                    await channel.close()
+                # One limit for all channels together, as a worker that stops may not have much time.
+                silent_for = self._pool.silent_for() if self._pool is not None else 0
+                done, _ = await asyncio.wait({closing}, timeout=max(self.connect_timeout - silent_for, 0))
+                if not done:
+                    logger.warning(
+                        "Closed without the PostgreSQL server, which does not answer."
+                        " Unacknowledged messages return after the visibility timeout."
+                    )
             finally:
                 # Also when a channel's close fails or is cancelled.
-                self._channels.clear()
+                self._connected = False
+                pool, self._pool = self._pool, None
+                if pool is not None:
+                    await pool.close()
                 tasks = [task for task in (self._listener_task, self._sweep_task) if task is not None]
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 self._listener_task = self._sweep_task = None
                 self.listening = False
-                self._connected = False
-                pool, self._pool = self._pool, None
-                if pool is not None:
-                    # Statements a channel did not wait for any longer.
-                    pool.hang_up()
-                    await pool.close()
+                self._channels.clear()
+            await closing
+
+    async def _close_channels(self) -> None:
+        for channel in list(self._channels):
+            await channel.close()
 
     async def create_channel(self) -> _Channel:
         if not self._connected:
