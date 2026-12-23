@@ -377,6 +377,8 @@ class Backend:
             if not errback._app:
                 # Ensure all signatures have an application
                 errback._app = self.app
+            # A chain takes the arguments of its first task.
+            first = errback.tasks[0] if errback.subtask_type == "chain" and errback.tasks else errback
             try:
                 if (
                     # Celery tasks type created with the @task decorator have
@@ -384,12 +386,13 @@ class Backend:
                     # Task class do not have this property.
                     # That's why we have to check if this property exists
                     # before checking is it partial function.
-                    hasattr(errback.type, "__header__")
+                    hasattr(first.type, "__header__")
                     and
                     # workaround to support tasks with bind=True executed as
                     # link errors. Otherwise, retries can't be used
-                    not isinstance(errback.type.__header__, partial)
-                    and self._errback_arity_greater(errback, 1)
+                    # (a chain is sent, so its first task can retry)
+                    (first is not errback or not isinstance(first.type.__header__, partial))
+                    and self._errback_arity_greater(first, 1)
                 ):
                     try:
                         result = errback(request, exc, traceback)

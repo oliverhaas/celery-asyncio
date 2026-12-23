@@ -202,6 +202,15 @@ class test_link_error:
         exception = ExpectedException("Task expected to fail", "test")
         assert (fail.delay().get(timeout=TIMEOUT / 10, propagate=False), True) == (exception, True)
 
+    def test_a_chain_as_errback_starts_with_the_id_of_the_failed_task(self, manager):
+        get_redis_connection().delete("redis-echo")
+        failing = fail.si()
+        failing.link_error(chain(identity.s(), redis_echo.s()))
+
+        result = failing.delay()
+
+        await_redis_echo({result.id})
+
 
 class test_chain:
     @flaky

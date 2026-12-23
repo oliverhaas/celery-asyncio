@@ -799,6 +799,24 @@ class test_BaseBackend_dict:
             (request.id,), parent_id=request.id, root_id=request.root_id
         )
 
+    @pytest.mark.parametrize(("takes_failure", "bind"), [(False, False), (True, False), (True, True)])
+    def test_a_chain_as_errback_gets_what_its_first_task_takes(self, takes_failure, bind):
+        @self.app.task(shared=False, bind=bind)
+        def failure_errback(*args): ...
+
+        b = BaseBackend(app=self.app)
+        b._store_result = Mock()
+        request = Mock(name="request", delivery_info={})
+        first = failure_errback.s() if takes_failure else self.errback.s(1)
+        request.errbacks = [first | self.errback.s(2)]
+        exc = KeyError()
+
+        with patch("celery.canvas._chain.apply_async") as send, patch("celery.backends.base.group") as group:
+            b.mark_as_failure("id", exc, request=request)
+
+        call = send.call_args or group.return_value.apply_async.call_args
+        assert call.args[0] == ((request, exc, None) if takes_failure else (request.id,))
+
     def test_new_style_errback_with_a_stored_arg_gets_the_failure(self):
         b = BaseBackend(app=self.app)
         b._store_result = Mock()
