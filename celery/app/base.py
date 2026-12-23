@@ -221,13 +221,22 @@ def pydantic_wrapper(
     # be strings. `typing.get_type_hints()` can turn these back into real
     # types, but can also sometimes fail due to circular imports. Try that
     # first, and fall back to annotations from `inspect.signature()`.
-    task_signature = inspect.signature(task_fun)
+    # A name that is unknown now, for example because it is imported under
+    # TYPE_CHECKING, becomes a ForwardRef and leaves the other hints usable.
+    task_signature = inspect.signature(task_fun, annotation_format=annotationlib.Format.FORWARDREF)
 
     try:
-        type_hints = typing.get_type_hints(task_fun)
+        type_hints = typing.get_type_hints(task_fun, format=annotationlib.Format.FORWARDREF)
     except NameError, AttributeError, TypeError:
         # Fall back to raw annotations from inspect if get_type_hints fails
         type_hints = None
+
+    def resolve(annotation):
+        """Look an unknown name up again: a model defined after the task is known by now."""
+        if isinstance(annotation, annotationlib.ForwardRef):
+            # A name from a string knows no module, so say where to look.
+            return annotation.evaluate(owner=inspect.unwrap(task_fun), format=annotationlib.Format.FORWARDREF)
+        return annotation
 
     def argument_model(arg_name, arg_value):
         """Return the model the wrapper validates this argument with, or ``None``."""
@@ -236,6 +245,7 @@ def pydantic_wrapper(
         else:
             arg_annotation = task_signature.parameters[arg_name].annotation
 
+        arg_annotation = resolve(arg_annotation)
         optional_arg = _get_optional_arg(arg_annotation)
         if optional_arg is not None and arg_value is not None:
             arg_annotation = optional_arg
@@ -267,6 +277,7 @@ def pydantic_wrapper(
         else:
             return_annotation = task_signature.return_annotation
 
+        return_annotation = resolve(return_annotation)
         optional_return_annotation = _get_optional_arg(return_annotation)
         if optional_return_annotation is not None:
             return_annotation = optional_return_annotation
@@ -1174,6 +1185,10 @@ class Celery:
                 if conf.task_inherit_parent_priority:
                     options.setdefault("priority", parent.request.delivery_info.get("priority"))
 
+        # A registered task brings the default with it, see `Task.from_config`.
+        if task_type is None and options.get("priority") is None and conf.task_default_priority is not None:
+            options["priority"] = conf.task_default_priority
+
         # alias for 'task_as_v2'
         message = amqp.create_task_message(
             task_id,
@@ -1521,6 +1536,10 @@ class Celery:
         return bugreport(self)
 
     def _get_backend(self):
+        # From conf, which knows the namespace and later changes; the loader does not.
+        overrides = self.conf.get("override_backends")
+        if overrides is not None:
+            self.loader.override_backends = overrides
         backend, url = backends.by_url(self.backend_cls or self.conf.result_backend, self.loader)
         return backend(app=self, url=url)
 
@@ -1872,7 +1891,10 @@ class Celery:
     @_backend.setter
     def _backend(self, backend):
         """Set the backend object on the app"""
-        if backend.thread_safe:
+        if backend is None:
+            # Forget it, so that the next use builds a new one.
+            self._backend_cache = self._local.backend = None
+        elif backend.thread_safe:
             self._backend_cache = backend
         else:
             self._local.backend = backend

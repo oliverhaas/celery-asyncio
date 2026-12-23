@@ -920,6 +920,38 @@ class test_App:
 
             assert send_task.call_args.args[1][0] is arg
 
+    def test_task_with_pydantic_with_type_hints_unknown_at_its_creation(self):
+        if typing.TYPE_CHECKING:
+            from decimal import Decimal
+
+        class Known(BaseModel):
+            arg_value: int
+
+        with self.Celery() as app:
+
+            @app.task(pydantic=True)
+            def foo(known: Known, later: Later | None = None, never: Decimal = 0) -> Later:
+                assert isinstance(known, Known)
+                return later
+
+            app.finalize()
+
+            class Later(BaseModel):
+                arg_value: int
+
+            assert foo({"arg_value": 1}, {"arg_value": 2}) == {"arg_value": 2}
+
+    def test_task_with_pydantic_with_a_quoted_model_defined_after_the_task(self):
+        namespace = {"__name__": "later"}
+        exec("def foo(arg: 'Later'): return arg.value", namespace)
+
+        with self.Celery() as app:
+            foo = app.task(pydantic=True)(namespace["foo"])
+            app.finalize()
+            namespace["Later"] = PydanticArgModel
+
+            assert foo({"value": 1}) == 1
+
     def test_task_with_pydantic_with_pydantic_not_installed(self):
         """Test configuring a task with Pydantic when pydantic is not installed."""
 
@@ -1160,8 +1192,8 @@ class test_App:
 
         with pytest.raises(ImproperlyConfigured) as exc:
             self.app.config_from_object(Config(), force=True)
-            assert exc.args[0].startswith("CELERY_DEFAULT_DELIVERY_MODE")
-            assert "task_default_delivery_mode" in exc.args[0]
+        assert "CELERY_DEFAULT_DELIVERY_MODE" in exc.value.args[0]
+        assert "task_default_delivery_mode" in exc.value.args[0]
 
     def test_config_from_object__mixing_old_and_new(self):
 
@@ -1174,8 +1206,8 @@ class test_App:
 
         with pytest.raises(ImproperlyConfigured) as exc:
             self.app.config_from_object(Config(), force=True)
-            assert exc.args[0].startswith("task_default_delivery_mode")
-            assert "CELERY_DEFAULT_DELIVERY_MODE" in exc.args[0]
+        assert "task_default_delivery_mode" in exc.value.args[0]
+        assert "CELERY_DEFAULT_DELIVERY_MODE" in exc.value.args[0]
 
     def test_config_form_object__module_attr_does_not_exist(self):
         module_name = __name__
@@ -1479,6 +1511,19 @@ class test_App:
             assert type(app.backend) is Backend
             assert app.backend.app is app
 
+    def test_setting_the_backend_to_none_builds_a_new_one(self):
+        with self.Celery(set_as_current=False, backend="cache+memory://") as app:
+            old = app.backend
+            app._backend = None
+            assert isinstance(app.backend, type(old))
+            assert app.backend is not old
+
+    @pytest.mark.parametrize("namespace, name", [(None, "override_backends"), ("CELERY", "CELERY_OVERRIDE_BACKENDS")])
+    def test_override_backends_is_read_from_the_configuration(self, namespace, name):
+        with self.Celery(set_as_current=False, backend="mine://") as app:
+            app.config_from_object({name: {"mine": f"{Backend.__module__}:Backend"}}, namespace=namespace)
+            assert type(app.backend) is Backend
+
     def test_thread_backend(self):
         # Test that app.backend returns the new backend for each thread
         main_backend = self.app.backend
@@ -1745,6 +1790,12 @@ class test_send_task_exec_options:
         # The whole point of send_task is naming a task that lives elsewhere.
         _, _, published = self._send("not.registered.anywhere")
         assert "serializer" not in published
+
+    @pytest.mark.parametrize("options, priority", [({}, 7), ({"priority": 0}, 0), ({"priority": 3}, 3)])
+    def test_a_name_this_process_does_not_know_gets_the_default_priority(self, options, priority):
+        self.app.conf.task_default_priority = 7
+        _, _, published = self._send("not.registered.anywhere", **options)
+        assert published["priority"] == priority
 
     def test_it_does_not_finalize_the_app(self):
         # Looking the name up must not force finalization, which would raise

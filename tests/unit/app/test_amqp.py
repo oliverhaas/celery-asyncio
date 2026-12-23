@@ -548,8 +548,10 @@ class test_AMQP(test_AMQP_Base):
             (None, lambda conf, routes: conf.update(pair for pair in [("task_routes", routes)])),
             (None, lambda conf, routes: conf.update(CELERY_ROUTES=routes)),
             ("CELERY", lambda conf, routes: conf.update({"CELERY_TASK_ROUTES": routes})),
+            (None, lambda conf, routes: setattr(conf, "task_routes", routes)),
+            ("CELERY", lambda conf, routes: conf.__setitem__("CELERY_TASK_ROUTES", routes)),
         ],
-        ids=["keyword", "mapping", "pairs", "generator", "old-name", "namespaced"],
+        ids=["keyword", "mapping", "pairs", "generator", "old-name", "namespaced", "attribute", "item"],
     )
     def test_updating_task_routes_reroutes_a_task_routed_before(self, namespace, update):
         with self.Celery(namespace=namespace, set_as_current=False) as app:
@@ -629,6 +631,13 @@ class test_as_task_v2(test_AMQP_Base):
     def test_raises_if_kwargs_is_not_mapping(self):
         with pytest.raises(TypeError):
             self.app.amqp.as_task_v2(uuid(), "foo", kwargs=(1, 2, 3))
+
+    @pytest.mark.parametrize("maxlevels, argsrepr", [(1, "[[...]]"), (3, "[[[[...]]]]"), (0, "[[[[[1]]]]]")])
+    def test_repr_maxlevels(self, maxlevels, argsrepr):
+        self.app.conf.task_repr_maxlevels = maxlevels
+        m = self.app.amqp.as_task_v2(uuid(), "foo", args=[[[[[1]]]]], kwargs={"a": [[[[1]]]]})
+        assert m.headers["argsrepr"] == argsrepr
+        assert m.headers["kwargsrepr"] == "{'a': %s}" % argsrepr[1:-1]
 
     def test_countdown_to_eta(self):
         now = to_utc(datetime.now(UTC)).astimezone(self.app.timezone)

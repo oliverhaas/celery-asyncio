@@ -65,6 +65,13 @@ class test_Settings:
             assert app.conf.value_set_for("task_always_eager")
             assert not app.conf.value_set_for("task_eager_propagates")
 
+    def test_a_setting_with_a_namespace_is_not_deprecated(self):
+        with self.Celery(set_as_current=False) as app:
+            app.config_from_object({"CELERY_RESULT_BACKEND": "cache+memory://"}, namespace="CELERY")
+
+            assert app.conf.result_backend == "cache+memory://"
+            assert not app.conf.deprecated_settings
+
     @pytest.mark.parametrize("copy_settings", [copy, methodcaller("copy")], ids=["copy", "method"])
     @pytest.mark.parametrize("configured", [False, True], ids=["pending", "configured"])
     @pytest.mark.parametrize(

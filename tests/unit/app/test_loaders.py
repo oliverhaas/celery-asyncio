@@ -109,6 +109,10 @@ class test_LoaderBase:
     def test_cmdline_config_unknown_setting_with_a_type_is_kept(self):
         assert self.loader.cmdline_config_parser(["broker.port=(int)5672"]) == {"broker_port": 5672}
 
+    def test_cmdline_config_reads_a_setting_whose_default_is_none(self):
+        config = self.loader.cmdline_config_parser(["beat.cron_starting_deadline=60"])
+        assert config == {"beat_cron_starting_deadline": 60}
+
 
 class test_DefaultLoader:
     @patch("celery.loaders.base.find_module")

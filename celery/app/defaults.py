@@ -86,7 +86,7 @@ NAMESPACES = Namespace(
         scheduler=Option("celery.beat:PersistentScheduler"),
         schedule_filename=Option("celerybeat-schedule"),
         sync_every=Option(0, type="int"),
-        cron_starting_deadline=Option(None, type=int),
+        cron_starting_deadline=Option(None, type="int"),
     ),
     broker=Namespace(
         url=Option(None, type="string"),
@@ -134,7 +134,9 @@ NAMESPACES = Namespace(
     ),
     redis=Namespace(
         __old__=old_ns("celery_redis"),
+        backend_credential_provider=Option(type="any"),
         backend_use_ssl=Option(type="dict"),
+        client_name=Option(type="string"),
         db=Option(type="int"),
         host=Option(type="string"),
         max_connections=Option(type="int"),
@@ -223,6 +225,7 @@ NAMESPACES = Namespace(
         reject_on_worker_lost=Option(type="bool"),
         retry_on_worker_lost=Option(False, type="bool"),
         remote_tracebacks=Option(False, type="bool"),
+        repr_maxlevels=Option(3, type="int"),
         routes=Option(type="any"),
         send_sent_event=Option(
             False,

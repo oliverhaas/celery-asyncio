@@ -203,6 +203,8 @@ class ChainMap(MutableMapping):
 
     def __setitem__(self, key, value):
         self.changes[self._key(key)] = value
+        for callback in self._observers:
+            callback({key: value})
 
     def __delitem__(self, key):
         try:
@@ -343,9 +345,6 @@ class ConfigurationView(ChainMap, AttributeDictMixin):
                 raise KeyError(f"Key not found: {keys[1]!r} (with prefix: {keys[0]!r})") from None
             raise
 
-    def __setitem__(self, key, value):
-        self.changes[self._key(key)] = value
-
     def first(self, *keys):
         return first(None, (self.get(key) for key in keys))
 
@@ -445,7 +444,7 @@ class LimitedSet:
             # import items from data
             self.update(data)
 
-        if not self.maxlen >= self.minlen >= 0:
+        if self.maxlen < 0 or self.minlen < 0 or 0 < self.maxlen < self.minlen:
             raise ValueError("minlen must be a positive number, less or equal to maxlen.")
         if self.expires < 0:
             raise ValueError("expires cannot be negative!")

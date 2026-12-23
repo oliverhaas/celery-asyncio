@@ -89,6 +89,8 @@ class test_MapRoute(RouteCase):
                 ("proj.tasks.*", "routeA"),
                 ("demoapp.tasks.bar.*", {"exchange": "routeB"}),
                 (compile(r"(video|image)\.tasks\..*"), {"queue": "media"}),
+                ("feed?.import", {"queue": "one"}),
+                ("shard[0-3].import", {"queue": "low"}),
             ]
         )
         assert route("proj.tasks.bar") == {"queue": "routeC"}
@@ -98,6 +100,10 @@ class test_MapRoute(RouteCase):
         assert route("video.tasks.foo") == {"queue": "media"}
         assert route("image.tasks.foo") == {"queue": "media"}
         assert route("demoapp.foo.bar.moo") is None
+        assert route("feed1.import") == {"queue": "one"}
+        assert route("feed12.import") is None
+        assert route("shard2.import") == {"queue": "low"}
+        assert route("shard4.import") is None
 
     def test_expand_route_not_found(self):
         expand = E(self.app, self.app.amqp.Queues(self.app.conf.task_queues, False))

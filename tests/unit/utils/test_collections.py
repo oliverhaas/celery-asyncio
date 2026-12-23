@@ -224,6 +224,13 @@ class test_LimitedSet:
         assert s.minlen == len(s)
         assert len(s._heap) <= s.maxlen * (100.0 + s.max_heap_percent_overload) / 100
 
+    def test_minlen_without_a_maxlen(self):
+        s = LimitedSet(minlen=2)
+        s.update(["a", "b", "c"])
+        assert len(s) == 3
+        with pytest.raises(ValueError):
+            LimitedSet(maxlen=1, minlen=2)
+
     def test_readding_an_item_refreshes_its_expiry(self):
         s = LimitedSet(expires=10)
         for i, item in enumerate("abcdefghij", start=1):

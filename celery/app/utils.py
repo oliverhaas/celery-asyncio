@@ -265,7 +265,7 @@ def detect_settings(conf, preconf=None, ignore_keys=None, prefix=None, all_keys=
 
     if prefix:
         # always use new format if prefix is used.
-        info, left = _settings_info, set()
+        info, left, is_in_old = _settings_info, set(), set()
 
     # only raise error for keys that the user didn't provide two keys
     # for (e.g., both ``result_expires`` and ``CELERY_TASK_RESULT_EXPIRES``).
