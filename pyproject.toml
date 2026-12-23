@@ -40,6 +40,8 @@ dependencies = [
   "click-didyoumean>=0.3.0",
   "click-plugins>=1.1.1",
   "python-dateutil>=2.8.2",
+  # zoneinfo has no zones, not even UTC, on Windows and in very small images.
+  "tzdata>=2026.2",
   "tzlocal",
 ]
 

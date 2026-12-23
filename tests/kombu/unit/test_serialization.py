@@ -244,6 +244,14 @@ class test_Serialization:
         register_yaml()
         assert loads(yaml_data, content_type="application/x-yaml", content_encoding="utf-8") == py_data
 
+    @pytest.mark.parametrize("buffer_type", [bytearray, memoryview])
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+    def test_yaml_loads__buffer(self, insecure_serializers, buffer_type, encoding):
+        pytest.importorskip("yaml")
+        register_yaml()
+        data = buffer_type(yaml_data.encode(encoding))
+        assert loads(data, content_type="application/x-yaml", content_encoding=encoding) == py_data
+
     def test_yaml_dumps(self, insecure_serializers):
         pytest.importorskip("yaml")
         register_yaml()
@@ -302,6 +310,17 @@ class test_Serialization:
     def test_loads__trusted_content(self):
         assert loads("tainted", "application/data", "binary", accept=[]) == "tainted"
         assert loads("tainted", "application/text", "utf-8", accept=[]) == "tainted"
+
+    @pytest.mark.parametrize("accept", [None, ["json"]])
+    @pytest.mark.parametrize("content_type", ["application/json; charset=utf-8", b"application/json;charset=utf-8"])
+    def test_loads__content_type_with_a_parameter(self, content_type, accept):
+        assert loads(b'{"a": 1}', content_type, None, accept=accept) == {"a": 1}
+
+    @pytest.mark.parametrize("accept", [None, ["json"]])
+    def test_loads__a_parameter_does_not_get_a_disabled_type_through(self, restore_disabled_content_types, accept):
+        disable_insecure_serializers()
+        with pytest.raises(ContentDisallowed):
+            loads(pickle.dumps(1), "application/x-python-serialize; a=b", "binary", accept=accept)
 
     def test_loads__not_accepted(self):
         with pytest.raises(ContentDisallowed):

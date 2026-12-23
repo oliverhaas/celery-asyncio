@@ -2,7 +2,6 @@
 # https://github.com/celery/kombu
 """Logical Clocks and Synchronization."""
 
-from itertools import islice
 from operator import itemgetter
 from threading import Lock
 from typing import Any
@@ -148,16 +147,9 @@ class LamportClock:
 
         Will return the latest event.
         """
-        if len(h) > 1 and h[0][0] == h[1][0]:
-            same = []
-            for PN in zip(h, islice(h, 1, None), strict=False):
-                if PN[0][0] != PN[1][0]:
-                    break  # Prev and Next's clocks differ
-                same.append(PN[0])
-            # return first item sorted by process id
-            return min(same, key=lambda event: event[1])
-        # clock values unique, return first item
-        return h[0]
+        first = h[0][0]
+        # of the events with the first clock value, the first by process id
+        return min((event for event in h if event[0] == first), key=lambda event: event[1])
 
     def __str__(self) -> str:
         return str(self.value)

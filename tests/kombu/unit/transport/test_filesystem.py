@@ -177,6 +177,32 @@ class test_bindings:
         with pytest.raises(ChannelError, match="fan"):
             await channel.publish(envelope("hi"), "fan", "")
 
+    @pytest.mark.parametrize("operation", ["queue_bind", "queue_unbind"])
+    async def test_a_control_file_that_cannot_be_opened_is_reported(self, options, control_folder, operation):
+        channel = await make_channel(options)
+        (control_folder / "fan.exchange.lock").mkdir()
+
+        with pytest.raises(ChannelError, match="fan") as raised:
+            await getattr(channel, operation)("one", "fan")
+        with pytest.raises(ChannelError, match="fan"):
+            await channel.publish(envelope("hi"), "fan", "")
+
+        assert isinstance(raised.value.__cause__, IsADirectoryError)
+
+    async def test_an_exchange_type_counts_only_for_connections_on_the_same_folder(self, options, tmp_path):
+        channel = await make_channel(options)
+        same_folder = await make_channel(options)
+        elsewhere = await make_channel(options, control_folder=str(tmp_path / "elsewhere"))
+        for each in (channel, elsewhere):
+            await each.queue_bind("q", "ex", "bound")
+        await channel.declare_exchange(Exchange("ex", type="fanout"))
+
+        await elsewhere.publish(envelope("lost"), "ex", "other")
+        await same_folder.publish(envelope("hi"), "ex", "other")
+
+        assert (await channel.get("q")).body == b"hi"
+        assert await channel.get("q") is None
+
     async def test_deleting_an_exchange_removes_its_control_file(self, options, control_folder):
         channel = await make_channel(options)
         await channel.declare_exchange(Exchange("fan", type="fanout"))
@@ -256,6 +282,17 @@ class test_acknowledgement:
         await message.requeue()
 
         assert (await channel.get("q")).body == b"hi"
+
+    async def test_a_message_that_comes_back_is_marked_as_redelivered(self, options):
+        channel = await make_channel(options)
+        await channel.publish(envelope("hi"), "", "q")
+        seen = []
+        for _ in range(3):
+            message = await channel.get("q")
+            seen.append(message.delivery_info["redelivered"])
+            await channel.basic_reject(message.delivery_tag, requeue=True)
+
+        assert seen == [False, True, True]
 
     async def test_reject_without_requeue_drops_the_message(self, options, data_folder):
         channel = await make_channel(options)

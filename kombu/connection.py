@@ -380,7 +380,7 @@ class Connection:
             self
         """
         retries = 0
-        interval = interval_start
+        interval = min(interval_start, interval_max)
 
         # Only broker failures, so that a bad argument does not retry forever.
         # OSError covers the socket and DNS errors under the transport's tuple.

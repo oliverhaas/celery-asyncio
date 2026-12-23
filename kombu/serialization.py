@@ -254,6 +254,9 @@ class SerializerRegistry:
             Any: The unserialized data.
         """
         content_type = bytes_to_str(content_type) if content_type else "application/data"
+        if content_type not in self._decoders:
+            # Before the checks below: "application/json; charset=utf-8" is JSON.
+            content_type = content_type.partition(";")[0].strip()
         if accept is not None:
             accept = self.prepare_accept_content(accept)
             if content_type not in _trusted_content and content_type not in accept:
@@ -317,10 +320,14 @@ def register_yaml():
     try:
         import yaml
 
+        def yaml_loads(s):
+            # PyYAML takes whatever is not a string or bytes for a stream to read.
+            return yaml.safe_load(bytes(s) if isinstance(s, (bytearray, memoryview)) else s)
+
         registry.register(
             "yaml",
             yaml.safe_dump,
-            yaml.safe_load,
+            yaml_loads,
             content_type="application/x-yaml",
             content_encoding="utf-8",
         )

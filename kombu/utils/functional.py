@@ -54,6 +54,8 @@ class LRUCache(UserDict):
     data: OrderedDict[Any, Any]  # ty: ignore[incompatible-mutable-override]
 
     def __init__(self, limit=None):
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must not be negative, got {limit!r}")
         self.limit = limit
         self.mutex = threading.RLock()
         self.data = OrderedDict()
@@ -65,12 +67,37 @@ class LRUCache(UserDict):
 
     def update(self, *args, **kwargs):
         with self.mutex:
-            data, limit = self.data, self.limit
-            data.update(*args, **kwargs)
-            if limit and len(data) > limit:
-                # pop additional items in case limit exceeded
-                for _ in range(len(data) - limit):
-                    data.popitem(last=False)
+            for key, value in dict(*args, **kwargs).items():
+                self[key] = value
+
+    # UserDict's own copies and operators lose the limit or share the lock.
+
+    def copy(self):
+        with self.mutex:
+            new = type(self)(self.limit)
+            new.data.update(self.data)
+            return new
+
+    __copy__ = copy
+
+    def __or__(self, other):
+        if not isinstance(other, (dict, UserDict)):
+            return NotImplemented
+        new = self.copy()
+        new.update(other)
+        return new
+
+    def __ror__(self, other):
+        if not isinstance(other, (dict, UserDict)):
+            return NotImplemented
+        new = type(self)(self.limit)
+        new.update(other)
+        new.update(self.copy())
+        return new
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
 
     def popitem(self, last=True):
         with self.mutex:
@@ -80,7 +107,9 @@ class LRUCache(UserDict):
         with self.mutex:
             # Overwriting a key adds nothing, so only an insertion can push
             # the cache over its limit and evict the least recently used key.
-            if key not in self.data and self.limit and len(self.data) >= self.limit:
+            if key in self.data:
+                self.data.move_to_end(key)
+            elif self.limit and len(self.data) >= self.limit:
                 self.data.pop(next(iter(self.data)))
             self.data[key] = item
 
@@ -118,7 +147,7 @@ class LRUCache(UserDict):
         with self.mutex:
             # this acts as memcached does- store as a string, but return a
             # integer as long as it exists and we can cast it
-            newval = int(self.data.pop(key)) + delta
+            newval = int(self.data[key]) + delta
             self[key] = str(newval)
             return newval
 
@@ -322,6 +351,9 @@ def retry_over_time(
             tts = float(errback(exc, interval_range, retries) if errback else next(interval_range))
             # An errback may return more than the range offers; the ceiling holds for it too.
             tts = min(tts, float(interval_max))
+            if end:
+                # The last attempt is made when the time is up, not one interval later.
+                tts = min(tts, max(end - time(), 0.0))
             if tts:
                 for _ in range(int(tts)):
                     if callback:

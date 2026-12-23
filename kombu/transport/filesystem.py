@@ -55,6 +55,7 @@ import re
 import tempfile
 import uuid
 from collections import namedtuple
+from contextlib import suppress
 from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -97,6 +98,9 @@ EXCHANGE_NAME_RE = re.compile(r"\A[A-Za-z0-9._-]*\Z")
 #: a consumer but not acknowledged yet.
 INFLIGHT_DIR = "inflight"
 
+#: In front of the first dot of a message file that has been delivered before.
+REDELIVERED_SUFFIX = "_redelivered"
+
 #: How often drain_events looks for new files while waiting. Nothing tells the
 #: transport a file arrived, so waiting means polling.
 POLL_INTERVAL = 0.05
@@ -119,8 +123,9 @@ class Channel(BaseChannel):
     Uses asyncio.to_thread() for non-blocking file I/O operations.
     """
 
-    # Shared state across all channels
-    _exchanges: ClassVar[dict[str, dict]] = {}
+    #: Declared exchanges by control folder and name: channels that share the
+    #: folder share its exchanges, other connections in the process have their own.
+    _exchanges: ClassVar[dict[tuple[Path, str], dict]] = {}
 
     def __init__(
         self,
@@ -184,7 +189,7 @@ class Channel(BaseChannel):
         self._consumers.clear()
         for delivery_tag, (queue, filepath) in unacked:
             try:
-                await asyncio.to_thread(self._move, filepath, self._data_folder_in)
+                await asyncio.to_thread(self._requeue, filepath)
             except OSError as exc:
                 logger.warning(
                     "Cannot requeue message %s of queue %r: %r",
@@ -197,7 +202,7 @@ class Channel(BaseChannel):
 
     async def declare_exchange(self, exchange: Exchange) -> None:
         """Declare an exchange."""
-        self._exchanges[exchange.name] = {
+        self._exchanges[self._control_folder, exchange.name] = {
             "type": exchange.type,
             "durable": exchange.durable,
             "auto_delete": exchange.auto_delete,
@@ -206,7 +211,7 @@ class Channel(BaseChannel):
 
     async def exchange_delete(self, exchange: str) -> None:
         """Delete an exchange."""
-        self._exchanges.pop(exchange, None)
+        self._exchanges.pop((self._control_folder, exchange), None)
         await asyncio.to_thread(self._delete_control_files, exchange)
 
     # The control file is the only record of a binding, so other workers can see it.
@@ -244,7 +249,7 @@ class Channel(BaseChannel):
         handle, name = tempfile.mkstemp(dir=str(self._control_folder), prefix=path.name, suffix=".tmp")
         temporary = Path(name)
         try:
-            with os.fdopen(handle, "w") as f:
+            with os.fdopen(handle, "w", encoding="utf-8") as f:
                 f.write(json_dumps([list(binding) for binding in bindings]))
                 f.flush()
                 os.fsync(f.fileno())
@@ -259,21 +264,28 @@ class Channel(BaseChannel):
         change: Callable[[list[exchange_queue_t]], list[exchange_queue_t]],
     ) -> None:
         """Apply `change` to an exchange's bindings, holding its lock."""
-        self._control_folder.mkdir(parents=True, exist_ok=True)
-        with self._control_lock_path(exchange).open("a") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            bindings = self._read_bindings(exchange)
-            updated = change(bindings)
-            if updated != bindings:
-                self._write_bindings(exchange, updated)
+        lock_path = self._control_lock_path(exchange)
+        try:
+            self._control_folder.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                bindings = self._read_bindings(exchange)
+                updated = change(bindings)
+                if updated != bindings:
+                    self._write_bindings(exchange, updated)
+        except OSError as exc:
+            raise ChannelError(f"Cannot update the bindings of exchange {exchange!r}: {exc}") from exc
 
     def _locked_read_bindings(self, exchange: str) -> list[exchange_queue_t]:
         lock_path = self._control_lock_path(exchange)
-        if not lock_path.exists():
-            return self._read_bindings(exchange)
-        with lock_path.open("a") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
-            return self._read_bindings(exchange)
+        try:
+            if not lock_path.exists():
+                return self._read_bindings(exchange)
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+                return self._read_bindings(exchange)
+        except OSError as exc:
+            raise ChannelError(f"Cannot read the bindings of exchange {exchange!r}: {exc}") from exc
 
     # Queue operations
 
@@ -397,7 +409,7 @@ class Channel(BaseChannel):
         await self._ensure_directories()
 
         exchange = exchange or ""
-        exchange_meta = self._exchanges.get(exchange, {"type": "direct"})
+        exchange_meta = self._exchanges.get((self._control_folder, exchange), {"type": "direct"})
         exchange_type = exchange_meta.get("type", "direct")
 
         if exchange_type == "fanout":
@@ -462,6 +474,13 @@ class Channel(BaseChannel):
             return filepath.replace(folder / filepath.name)
         except FileNotFoundError:
             return None
+
+    def _requeue(self, filepath: Path) -> None:
+        """Put a claimed message back in its queue, marked as delivered before."""
+        stem, _, rest = filepath.name.partition(".")
+        stem = stem.removesuffix(REDELIVERED_SUFFIX) + REDELIVERED_SUFFIX
+        with suppress(FileNotFoundError):
+            filepath.replace(self._data_folder_in / f"{stem}.{rest}")
 
     def _claim(self, filepath: Path) -> Path | None:
         """Take a queued message, or None if another consumer got there first."""
@@ -606,6 +625,7 @@ class Channel(BaseChannel):
             delivery_info={
                 "exchange": "",
                 "routing_key": queue,
+                "redelivered": filepath is not None and filepath.name.partition(".")[0].endswith(REDELIVERED_SUFFIX),
             },
             properties=envelope.properties,
             headers=envelope.headers,
@@ -644,7 +664,7 @@ class Channel(BaseChannel):
             return
         _, filepath = entry
         if requeue:
-            await asyncio.to_thread(self._move, filepath, self._data_folder_in)
+            await asyncio.to_thread(self._requeue, filepath)
         else:
             await asyncio.to_thread(self._retire, filepath)
 
@@ -654,7 +674,7 @@ class Channel(BaseChannel):
         self._unacked.clear()
         for _queue, filepath in outstanding:
             if requeue:
-                await asyncio.to_thread(self._move, filepath, self._data_folder_in)
+                await asyncio.to_thread(self._requeue, filepath)
             else:
                 await asyncio.to_thread(self._retire, filepath)
 

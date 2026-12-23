@@ -51,6 +51,7 @@ class test_LamportClock:
         assert c.sort_heap(events) == m1
         assert c.sort_heap([m4, m5]) == m4
         assert c.sort_heap([m4, m5, m1]) == m4
+        assert c.sort_heap([(30, "c"), (30, "b"), (30, "a")]) == (30, "a")
 
     def test_sort_single_event(self) -> None:
         c = LamportClock()

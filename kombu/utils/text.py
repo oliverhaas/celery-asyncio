@@ -7,7 +7,8 @@ from kombu import version_info_t
 
 def version_string_as_tuple(s: str) -> version_info_t:
     """Convert version string to version info tuple."""
-    v = _unpack_version(*s.split("."))
+    # Without the build metadata, as in RabbitMQ's 4.0.0+beta.2.6.g65c3daf.
+    v = _unpack_version(*s.partition("+")[0].split(".", 4))
     # X.Y.3a1 -> (X, Y, 3, 'a1')
     if isinstance(v.micro, str):
         v = version_info_t(v.major, v.minor, *_splitmicro(*v[2:]))

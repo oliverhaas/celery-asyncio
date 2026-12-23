@@ -50,6 +50,10 @@ logger = get_logger("kombu.transport.memory")
 MAX_WAIT = 1.0
 
 
+class _Redelivered(bytes):
+    """A message that was put back in its queue after a delivery."""
+
+
 def _resolve(waiter: Future[None]) -> None:
     if not waiter.done():
         waiter.set_result(None)
@@ -153,7 +157,7 @@ class Channel(BaseChannel):
         self._closed = True
 
         for queue, data in self._unacked.values():
-            self._put(queue, data)
+            self._put(queue, _Redelivered(data))
         self._unacked.clear()
         self._consumers.clear()
 
@@ -432,6 +436,7 @@ class Channel(BaseChannel):
             delivery_info={
                 "exchange": "",
                 "routing_key": queue,
+                "redelivered": isinstance(data, _Redelivered),
             },
             properties=envelope.properties,
             headers=envelope.headers,
@@ -469,13 +474,13 @@ class Channel(BaseChannel):
         entry = self._unacked.pop(delivery_tag, None)
         if entry and requeue:
             queue, data = entry
-            self._put(queue, data)
+            self._put(queue, _Redelivered(data))
 
     async def basic_recover(self, requeue: bool = True) -> None:
         """Recover unacknowledged messages."""
         if requeue:
             for queue, data in list(self._unacked.values()):
-                self._put(queue, data)
+                self._put(queue, _Redelivered(data))
         self._unacked.clear()
 
 

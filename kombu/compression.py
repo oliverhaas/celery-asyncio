@@ -7,6 +7,7 @@ import lzma
 import zlib
 from collections.abc import Callable
 from compression import zstd
+from functools import partial
 from importlib import import_module
 from importlib.util import find_spec
 
@@ -84,7 +85,13 @@ def decompress(body, content_type):
     return get_decoder(content_type)(body)
 
 
-register(zlib.compress, zlib.decompress, "application/x-gzip", aliases=["gzip", "zlib"])
+register(
+    zlib.compress,
+    # Reads the zlib format written here and also real gzip.
+    partial(zlib.decompress, wbits=zlib.MAX_WBITS | 32),
+    "application/x-gzip",
+    aliases=["gzip", "zlib"],
+)
 
 register(bz2.compress, bz2.decompress, "application/x-bz2", aliases=["bzip2", "bzip"])
 

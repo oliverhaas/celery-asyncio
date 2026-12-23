@@ -133,6 +133,19 @@ class test_Connection:
         assert result is conn
         assert calls == ["boom", ("errback", 0), "callback"]
 
+    async def test_ensure_connection_caps_the_first_wait_at_interval_max(self):
+        conn = Connection("memory://")
+        intervals = []
+
+        async def connect_once():
+            if not intervals:
+                raise OSError("broker down")
+
+        conn.connect = connect_once
+        await conn.ensure_connection(lambda exc, interval: intervals.append(interval), interval_max=0.01)
+
+        assert intervals == [0.01]
+
     async def test_ensure_connection_does_not_retry_a_bad_argument(self):
         conn = Connection("memory://")
         attempts = []

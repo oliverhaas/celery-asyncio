@@ -95,6 +95,14 @@ class test_JSONEncoder:
         loaded_value = loads(dumps({"u": value}))
         assert loaded_value == {"u": "custom"}
 
+    def test_register_type_with_a_subclass_of_a_known_type(self):
+        class Euro(Decimal):
+            pass
+
+        register_type(Euro, "euro", lambda o: f"{o} EUR", lambda o: o)
+
+        assert loads(dumps([Euro(1), Decimal(1)])) == ["1 EUR", Decimal(1)]
+
     def test_register_type_with_empty_marker(self):
         register_type(datetime, None, lambda o: o.isoformat(), lambda o: "should never be used")
         now = datetime.now(UTC)

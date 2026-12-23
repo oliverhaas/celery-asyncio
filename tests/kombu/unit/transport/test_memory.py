@@ -153,6 +153,17 @@ class test_acknowledgement:
 
         assert (await channel.get("q")).body == b"hi"
 
+    async def test_a_message_that_comes_back_is_marked_as_redelivered(self):
+        channel = await make_channel()
+        await channel.publish(envelope("hi"), "", "q")
+        seen = []
+        for _ in range(3):
+            message = await channel.get("q")
+            seen.append(message.delivery_info["redelivered"])
+            await channel.basic_reject(message.delivery_tag, requeue=True)
+
+        assert seen == [False, True, True]
+
     async def test_reject_without_requeue_drops_the_message(self):
         channel = await make_channel()
         await channel.declare_queue(Queue("q"))

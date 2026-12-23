@@ -572,6 +572,21 @@ class test_Producer_retry:
         assert reported == [("attempt 0", 1.0), ("attempt 1", 3.0), ("attempt 2", 4.0)]
         assert sleeps == [1.0, 3.0, 4.0]
 
+    async def test_the_first_wait_is_capped_at_interval_max(self, sleeps):
+        conn, _ = await self._flaky_connection([ConnectionError("broker went away")])
+        async with conn:
+            producer = conn.Producer(auto_declare=False)
+            await producer.publish({"a": 1}, routing_key="retry_q", retry=True, retry_policy={"interval_max": 0.5})
+
+        assert sleeps == [0.5]
+
+    async def test_reply_to_can_be_a_queue(self):
+        async with Connection("memory://") as conn:
+            await conn.Producer(auto_declare=False).publish(1, routing_key="reply_q", reply_to=Queue("answers"))
+            message = await (await conn.default_channel()).get("reply_q", no_ack=True)
+
+        assert message.properties["reply_to"] == "answers"
+
     async def test_a_redial_that_fails_is_retried_too(self):
         conn, attempts = await self._flaky_connection([ConnectionError("broker went away")])
         connect = conn.connect

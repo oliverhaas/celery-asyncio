@@ -1,3 +1,4 @@
+import copy
 import pickle
 from itertools import count
 from unittest.mock import Mock, patch
@@ -79,6 +80,44 @@ class test_LRUCache:
         assert list(x.keys()) == [1, 2]
         assert dict(x.items()) == {1: 1, 2: "two"}
 
+    @pytest.mark.parametrize("write", [lambda x: x.update({1: "one", 3: 3}), lambda x: (x.incr(1), x.update({3: 3}))])
+    def test_a_write_makes_a_key_the_most_recently_used(self, write):
+        x = LRUCache(limit=2)
+        x[1], x[2] = "1", "2"
+
+        write(x)
+
+        assert list(x.keys()) == [1, 3]
+
+    def test_update_from_another_cache(self):
+        x, y = LRUCache(limit=2), LRUCache()
+        y.update({1: 1, 2: 2, 3: 3})
+
+        x.update(y)
+
+        assert list(x.items()) == [(2, 2), (3, 3)]
+
+    @pytest.mark.parametrize(
+        "make",
+        [LRUCache.copy, copy.copy, lambda x: x | {}, lambda x: {} | x],
+        ids=["copy", "copy-module", "or", "reflected-or"],
+    )
+    def test_a_copy_is_a_cache_of_its_own(self, make):
+        x = LRUCache(limit=2)
+        x.update({1: 1, 2: 2})
+
+        y = make(x)
+        y |= {3: 3}
+
+        assert (type(y), y.limit) == (LRUCache, 2)
+        assert list(y.items()) == [(2, 2), (3, 3)]
+        assert list(x.items()) == [(1, 1), (2, 2)]
+        assert y.mutex is not x.mutex
+
+    def test_a_negative_limit_is_refused(self):
+        with pytest.raises(ValueError, match="negative"):
+            LRUCache(limit=-2)
+
     def test_items(self):
         c = LRUCache()
         c.update(a=1, b=2, c=3)
@@ -89,6 +128,15 @@ class test_LRUCache:
         c.update(a="1")
         c.incr("a")
         assert c["a"] == "2"
+
+    def test_incr_keeps_a_value_that_is_not_a_number(self):
+        c = LRUCache()
+        c["a"] = "x"
+
+        with pytest.raises(ValueError):
+            c.incr("a")
+
+        assert c["a"] == "x"
 
 
 def test_memoize():
@@ -252,6 +300,25 @@ class test_retry_over_time:
 
         assert retry_over_time(fun, self.Predicate, max_retries=None, errback=None, interval_max=14) == 42
         assert fun.calls == 11
+
+    def test_stops_when_the_timeout_is_over(self):
+        now = [1000.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        def fun():
+            now[0] += 0.001
+            raise self.Predicate
+
+        with (
+            patch("kombu.utils.functional.sleep", sleep),
+            patch("kombu.utils.functional.time", lambda: now[0]),
+            pytest.raises(self.Predicate),
+        ):
+            retry_over_time(fun, self.Predicate, timeout=3)
+
+        assert now[0] == pytest.approx(1003, abs=0.1)
 
     @pytest.mark.parametrize(
         "errback",

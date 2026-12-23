@@ -177,7 +177,7 @@ class Producer:
         """
         recoverable = self._connection.connection_errors + self._connection.channel_errors
         retries = 0
-        interval = interval_start
+        interval = min(interval_start, interval_max)
         reconnect = False
         session = None
 
@@ -282,6 +282,8 @@ class Producer:
             properties["expiration"] = str(int(expiration * 1000))
         if delivery_mode is not None:
             properties["delivery_mode"] = delivery_mode
+        if isinstance(properties.get("reply_to"), Queue):
+            properties["reply_to"] = properties["reply_to"].name
 
         # Encode body for JSON envelope
         body_str = serialized_body

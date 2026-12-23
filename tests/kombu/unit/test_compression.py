@@ -1,4 +1,5 @@
 import base64
+import gzip
 import subprocess
 import sys
 import zlib
@@ -51,6 +52,9 @@ class test_compression:
         assert text != c
         d = compression.decompress(c, ctype)
         assert d == text
+
+    def test_decompress__real_gzip(self):
+        assert compression.decompress(gzip.compress(b"The Quick Brown Fox"), "gzip") == b"The Quick Brown Fox"
 
     def test_compress__decompress__bzip2(self):
         text = b"The Brown Quick Fox Over The Lazy Dog Jumps"

@@ -31,8 +31,11 @@ class JSONEncoder(json.JSONEncoder):
         if isinstance(o, textual_types):
             return str(o)
 
-        for t, (marker, encoder) in _encoders.items():
-            if isinstance(o, t):
+        # The nearest base first, so that a registered subclass wins over its
+        # base. The types after the MRO are for classes that only act as one.
+        for t in (*type(o).__mro__, *_encoders):
+            if t in _encoders and isinstance(o, t):
+                marker, encoder = _encoders[t]
                 return encoder(o) if marker is None else _as(marker, encoder(o))
 
         # Bytes is slightly trickier, so we cannot put them directly
