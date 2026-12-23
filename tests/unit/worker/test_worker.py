@@ -90,6 +90,16 @@ class test_WorkController(ConsumerCase):
             self.worker._send_worker_shutdown()
             ws.send.assert_called_with(sender=self.worker)
 
+    @pytest.mark.parametrize("calls", [("stop", "terminate"), ("terminate", "stop"), ("terminate", "terminate")])
+    async def test_a_warm_or_cold_shutdown_sends_worker_shutdown_once(self, calls):
+        self.worker.blueprint = Mock(state=RUN, stop=AsyncMock(), join=AsyncMock())
+        self.worker.consumer = mock_consumer()
+
+        with patch("celery.signals.worker_shutdown") as ws:
+            for call in calls:
+                await getattr(self.worker, call)()
+                ws.send.assert_called_once_with(sender=self.worker)
+
     async def test_shutdown_no_blueprint(self):
         self.worker.blueprint = None
         await self.worker._shutdown()

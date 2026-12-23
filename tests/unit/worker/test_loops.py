@@ -269,7 +269,7 @@ class test_enter_draining:
         state.task_accepted(running)
         task_consumer = FakeTaskConsumer()
 
-        await _enter_draining(task_consumer, "max tasks per child (1) reached")
+        await _enter_draining(None, task_consumer, "max tasks per child (1) reached")
 
         assert task_consumer.cancelled
         assert queued.rejected is None

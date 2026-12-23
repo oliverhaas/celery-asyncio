@@ -6,6 +6,7 @@ from kombu.common import QoS
 
 from celery import bootsteps
 from celery.utils.log import get_logger
+from celery.worker.background import wait_for_broker
 
 from .mingle import Mingle
 
@@ -46,7 +47,7 @@ class Tasks(bootsteps.StartStopStep):
         if c.task_consumer:
             debug("Canceling task consumer...")
             try:
-                await c.task_consumer.cancel()
+                await wait_for_broker(c.task_consumer.cancel(), c.connection)
             except (OSError, *c.connection_errors, *c.channel_errors):
                 # A broker that is already gone cannot be told to stop
                 # sending, which is what stopping the consumer is for.
@@ -58,7 +59,7 @@ class Tasks(bootsteps.StartStopStep):
             await self.stop(c)
             debug("Closing consumer channel...")
             try:
-                await c.task_consumer.close()
+                await wait_for_broker(c.task_consumer.close(), c.connection)
             except (OSError, *c.connection_errors, *c.channel_errors):
                 logger.debug("Error closing task consumer", exc_info=True)
             c.task_consumer = None

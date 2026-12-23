@@ -6,6 +6,7 @@ from kombu.utils.url import maybe_sanitize_url
 
 from celery import bootsteps
 from celery.utils.log import get_logger
+from celery.worker.background import wait_for_broker
 
 __all__ = ("Connection",)
 
@@ -28,7 +29,7 @@ class Connection(bootsteps.StartStopStep):
         connection, c.connection = c.connection, None
         if connection:
             try:
-                await connection.close()
+                await wait_for_broker(connection.close(), connection)
             except (OSError, *c.connection_errors, *c.channel_errors):
                 # The worker is on its way out and the socket is already
                 # broken; releasing it is all that was left to do.

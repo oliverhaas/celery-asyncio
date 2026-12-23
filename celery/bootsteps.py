@@ -455,14 +455,17 @@ class ConsumerStep(StartStopStep):
         return [channel for channel in channels if channel and channel is not shared]
 
     async def _close(self, c, cancel_consumers=True):
+        # The worker package imports this module.
+        from celery.worker.background import wait_for_broker
+
         for consumer in self.consumers or []:
             if cancel_consumers:
                 try:
-                    await consumer.cancel()
+                    await wait_for_broker(consumer.cancel(), c.connection)
                 except Exception:
                     logger.debug("Error cancelling consumer during close", exc_info=True)
         for channel in self._own_channels(c):
             try:
-                await channel.close()
+                await wait_for_broker(channel.close(), c.connection)
             except Exception:
                 logger.debug("Error closing channel during close", exc_info=True)

@@ -3,8 +3,20 @@ import gc
 import logging
 import threading
 import time
+from concurrent.futures import Future
+from functools import partial
+from unittest.mock import AsyncMock, Mock
 
-from celery.worker.background import _running, call_blocking, spawn, spawn_threadsafe
+import pytest
+
+from celery import bootsteps
+from celery.worker import background, state
+from celery.worker.background import _running, call_blocking, spawn, spawn_threadsafe, wait_for_broker
+from celery.worker.consumer.connection import Connection
+from celery.worker.consumer.events import Events
+from celery.worker.consumer.tasks import Tasks
+from celery.worker.loops import _enter_draining
+from celery.worker.pidbox import Pidbox
 
 
 class test_spawn:
@@ -99,3 +111,116 @@ class test_call_blocking:
 
         assert "backend down" in caplog.text
         assert not _running
+
+
+def _pidbox(c, silent):
+    step = Pidbox(c)
+    step.consumer = Mock(cancel=silent)
+    return step.stop
+
+
+def _task_consumer(c, silent):
+    step = Tasks(c)
+    c.task_consumer = Mock(cancel=silent, close=silent)
+    return step.shutdown
+
+
+def _consumer_step(c, silent):
+    step = bootsteps.ConsumerStep(c)
+    step.consumers = [Mock(cancel=silent, _channel=Mock(close=silent))]
+    return step.stop
+
+
+def _event_dispatcher(c, silent):
+    step = Events(c)
+    c.event_dispatcher = Mock(connection=c.connection, pending_publishes=Mock(return_value=()))
+    c.connection.close = silent
+    return step.shutdown
+
+
+def _connection(c, silent):
+    connection = c.connection
+    step = Connection(c)
+    c.connection = connection
+    connection.close = silent
+    return step.shutdown
+
+
+def _drain(c, silent):
+    return partial(_enter_draining, c.connection, Mock(cancel=silent), reason="max tasks per child")
+
+
+STEPS = [_pidbox, _task_consumer, _consumer_step, _event_dispatcher, _connection]
+
+
+class test_wait_for_broker:
+    @pytest.mark.parametrize("step", [*STEPS, _drain])
+    async def test_a_silent_rabbitmq_does_not_hold_up_a_step(self, step, monkeypatch):
+        monkeypatch.setattr(state, "is_draining", False)
+        monkeypatch.setattr(background, "BROKER_REPLY_TIMEOUT", 0.01, raising=False)
+        answer = asyncio.Event()
+        outcomes = []
+
+        async def silent():
+            try:
+                await answer.wait()
+            except asyncio.CancelledError:
+                outcomes.append("cancelled")
+                raise
+            outcomes.append("answered")
+
+        c = Mock(connection_errors=(OSError,), channel_errors=())
+        c.connection.transport.driver_type = "amqp"
+
+        async with asyncio.timeout(5):
+            await step(c, AsyncMock(side_effect=silent))(*([] if step is _drain else [c]))
+        answer.set()
+        await asyncio.sleep(0.01)
+
+        assert outcomes
+        assert set(outcomes) == {"answered"}
+        assert not background._unanswered
+
+    async def test_only_the_first_call_on_a_silent_connection_is_waited_for(self, monkeypatch):
+        monkeypatch.setattr(background, "BROKER_REPLY_TIMEOUT", 0.01)
+        answer = asyncio.Event()
+        connection = Mock()
+        connection.transport.driver_type = "amqp"
+
+        await wait_for_broker(answer.wait(), connection)
+        monkeypatch.setattr(background, "BROKER_REPLY_TIMEOUT", 60)
+        async with asyncio.timeout(5):
+            await wait_for_broker(answer.wait(), connection)
+        answer.set()
+        await asyncio.sleep(0.01)
+
+        assert not background._unanswered
+
+    @pytest.mark.parametrize("step", STEPS)
+    async def test_a_call_that_the_driver_cancels_is_a_lost_connection(self, step):
+        c = Mock(connection_errors=(), channel_errors=())
+        c.connection.transport.driver_type = "amqp"
+
+        await step(c, AsyncMock(side_effect=asyncio.CancelledError))(c)
+
+    async def test_no_event_is_waited_for_once_the_consumer_got_no_answer(self, monkeypatch):
+        answer = asyncio.Event()
+        c = Mock(connection_errors=(), channel_errors=())
+        c.connection.transport.driver_type = "amqp"
+        step = Events(c)
+        events = Mock(close=AsyncMock(side_effect=answer.wait))
+        events.transport.driver_type = "amqp"
+        publish = Future()
+        c.event_dispatcher = Mock(connection=events, pending_publishes=Mock(return_value=[publish]))
+        monkeypatch.setattr(background, "BROKER_REPLY_TIMEOUT", 0.01)
+        await wait_for_broker(answer.wait(), c.connection)
+        monkeypatch.setattr(background, "BROKER_REPLY_TIMEOUT", 60)
+
+        async with asyncio.timeout(step.shutdown_publish_timeout / 2):
+            await step.shutdown(c)
+        answer.set()
+        await asyncio.sleep(0.01)
+
+        events.close.assert_awaited_once_with()
+        assert publish.cancelled()
+        assert not background._unanswered

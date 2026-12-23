@@ -6,6 +6,7 @@ import asyncio
 
 from celery import bootsteps
 from celery.utils.log import get_logger
+from celery.worker.background import is_silent, wait_for_broker
 
 from .connection import Connection
 
@@ -62,7 +63,9 @@ class Events(bootsteps.StartStopStep):
             # before it closes anything, and connections piled up on reconnect.
             if dispatcher.connection:
                 try:
-                    await dispatcher.connection.close()
+                    await wait_for_broker(
+                        dispatcher.connection.close(), dispatcher.connection, silent=is_silent(c.connection)
+                    )
                 except (OSError, *c.connection_errors, *c.channel_errors):
                     logger.warning("Failed to close the event dispatcher connection", exc_info=True)
             # disable(), not close(): close() only drops the producer, so the
@@ -76,14 +79,14 @@ class Events(bootsteps.StartStopStep):
         if dispatcher is not None:
             # Buffered task events wait for the next pass of the loop, and there is none.
             dispatcher.flush(errors=False)
-            await self._wait_for_publishes(dispatcher)
+            await self._wait_for_publishes(dispatcher, 0 if is_silent(c.connection) else self.shutdown_publish_timeout)
         await self._close(c)
 
-    async def _wait_for_publishes(self, dispatcher):
+    async def _wait_for_publishes(self, dispatcher, timeout):
         publishes = [asyncio.wrap_future(publish) for publish in dispatcher.pending_publishes()]
         if not publishes:
             return
-        _, unfinished = await asyncio.wait(publishes, timeout=self.shutdown_publish_timeout)
+        _, unfinished = await asyncio.wait(publishes, timeout=timeout)
         for publish in unfinished:
             publish.cancel()
         if unfinished:

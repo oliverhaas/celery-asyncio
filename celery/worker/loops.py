@@ -12,6 +12,7 @@ from celery.bootsteps import RUN
 from celery.platforms import EX_OK
 from celery.utils.log import get_logger
 from celery.worker import state
+from celery.worker.background import wait_for_broker
 from celery.worker.state import maybe_shutdown
 
 logger = get_logger(__name__)
@@ -72,7 +73,7 @@ def _trigger_restart(reason: str) -> None:
     state.should_stop = EX_OK
 
 
-async def _enter_draining(consumer, reason: str) -> None:
+async def _enter_draining(connection, consumer, reason: str) -> None:
     """Stop consuming new messages and let the tasks already in hand finish."""
     state.is_draining = True
     with state._lock:
@@ -84,7 +85,7 @@ async def _enter_draining(consumer, reason: str) -> None:
     )
 
     # Stop fetching new messages from the broker.
-    await consumer.cancel()
+    await wait_for_broker(consumer.cancel(), connection)
 
     # Prefetched tasks stay here: once the pool has a job, rejecting the message
     # would run it twice. The drain waits on the reserved set, running and queued alike.
@@ -219,7 +220,7 @@ async def asynloop(
         # Check restart conditions (max_tasks, max_memory, stuck threads).
         drain_reason = _check_restart_conditions(obj, pool)
         if drain_reason and not state.is_draining:
-            await _enter_draining(consumer, drain_reason)
+            await _enter_draining(connection, consumer, drain_reason)
 
 
 async def read_channel(step, channel):

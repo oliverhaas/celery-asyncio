@@ -69,6 +69,8 @@ class WorkController:
     #: contains the exit code if a :exc:`SystemExit` event is handled.
     exitcode = None
 
+    _worker_shutdown_sent = False
+
     class Blueprint(bootsteps.Blueprint):
         """Worker bootstep blueprint."""
 
@@ -193,7 +195,10 @@ class WorkController:
         return kwargs
 
     def _send_worker_shutdown(self):
-        signals.worker_shutdown.send(sender=self)
+        # stop() and terminate() can both run, in either order.
+        if not self._worker_shutdown_sent:
+            self._worker_shutdown_sent = True
+            signals.worker_shutdown.send(sender=self)
 
     async def start(self):
         """Start the worker using native asyncio."""
@@ -241,6 +246,7 @@ class WorkController:
         if self.blueprint.state != TERMINATE:
             await self.signal_consumer_close()
             await self._shutdown(warm=False)
+            self._send_worker_shutdown()
 
     async def _shutdown(self, warm=True):
         if self.blueprint is not None:

@@ -11,7 +11,7 @@ from celery.utils.functional import pass1
 from celery.utils.log import get_logger
 
 from . import control, state
-from .background import spawn
+from .background import spawn, wait_for_broker
 
 __all__ = ("Pidbox",)
 
@@ -127,7 +127,7 @@ class Pidbox:
         if self.consumer:
             debug("Canceling broadcast consumer...")
             try:
-                await self.consumer.cancel()
+                await wait_for_broker(self.consumer.cancel(), c.connection)
             except (OSError, *c.connection_errors, *c.channel_errors):
                 # The channel this consumer sits on is the shared one, and it
                 # is gone whenever this fails, so there is nothing to cancel.
