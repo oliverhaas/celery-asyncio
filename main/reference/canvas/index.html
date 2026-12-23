@@ -2570,6 +2570,10 @@ freezing.</p>
     </div>
 
 </div><h2 id="chain">chain<a class="headerlink" href="#chain" title="Permanent link">&para;</a></h2>
+<p><code>chain.link()</code> and the <code>link</code> option go to the last step of the chain. When that
+is a group, every task of the group calls the link with its own result, so it
+runs once for each of them. Add the callback as another step, <code>chain | callback</code>,
+to run it once with all results.</p>
 
 
 <div class="doc doc-object doc-class">

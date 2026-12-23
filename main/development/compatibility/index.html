@@ -1216,6 +1216,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#fuzzing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fuzzing
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#recording-again" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1322,6 +1333,17 @@
     <span class="md-ellipsis">
       
         Rows
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#fuzzing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Fuzzing
       
     </span>
   </a>
@@ -1506,13 +1528,65 @@ breakpoint in a row does not stop there. Call the row instead:</p>
 <p>Every setting, signal, event, command, option and measured member has a row, or
 a line with a reason in <code>tests/compat/not_covered_yet.toml</code>. That list may only
 get shorter. <code>test_completeness.py</code> says which classes are measured.</p>
+<h2 id="fuzzing">Fuzzing<a class="headerlink" href="#fuzzing" title="Permanent link">&para;</a></h2>
+<p>The rows only show what somebody thought of. <code>tests/compat/fuzz/</code> makes up
+random programs, runs each on both versions and reports what differs. It is not
+part of the test run. Start it before a release, and after changes to messages,
+canvas or serializers:</p>
+<div class="language-console highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="go">uv run --with hypothesis python -m tests.compat.fuzz messages --seed 1</span>
+</span></code></pre></div>
+<p><code>uv</code> starts the classic Celery in an environment of its own, as for the
+recording below. Nothing needs a broker or a worker.</p>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>What a program does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>messages</code></td>
+<td>sends one task with random queues, routes, settings and options</td>
+</tr>
+<tr>
+<td><code>canvas</code></td>
+<td>combines tasks to chains, groups and chords, changes them, then sends them or runs them eagerly</td>
+</tr>
+<tr>
+<td><code>serialization</code></td>
+<td>writes a value and a result, which both versions then read</td>
+</tr>
+</tbody>
+</table>
+<p>Without an area, all of them run. <code>--seconds</code> is the time for each area,
+<code>--seed</code> repeats a run, and <code>--classic "path/to/python"</code> takes an environment
+that has Celery already.</p>
+<p>Each new difference comes with the smallest program that shows it:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>messages: *.priority: None -&gt; int
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  case     {'settings': {'task_default_priority': 0}, …, 'how': 'send_task'}
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>  where    (0, 'priority')
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>  classic  None
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>  ours     0
+</span></code></pre></div>
+<p>First run that program by hand on both versions. Then repair the code, and add a
+row if no row would have shown it. If the difference is meant to be, or is a bug
+of Celery, add its cause to <code>tests/compat/fuzz/known.py</code>, so that the next run
+finds what is behind it:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nd">@known</span><span class="p">(</span><span class="s2">"messages"</span><span class="p">,</span> <span class="s2">"task_default_priority is also for send_task()"</span><span class="p">)</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">_</span><span class="p">(</span><span class="n">case</span><span class="p">,</span> <span class="n">path</span><span class="p">,</span> <span class="n">classic</span><span class="p">,</span> <span class="n">ours</span><span class="p">):</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>    <span class="n">default</span> <span class="o">=</span> <span class="n">case</span><span class="p">[</span><span class="s2">"settings"</span><span class="p">]</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"task_default_priority"</span><span class="p">)</span>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>    <span class="k">return</span> <span class="n">path</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">:]</span> <span class="o">==</span> <span class="p">(</span><span class="s2">"priority"</span><span class="p">,)</span> <span class="ow">and</span> <span class="n">case</span><span class="p">[</span><span class="s2">"how"</span><span class="p">]</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"send_task"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">classic</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">ours</span> <span class="o">==</span> <span class="n">default</span>
+</span></code></pre></div>
+<p>Look at as much as possible there: whatever the function returns true for is
+never shown again. Do not add bugs that are still open.</p>
 <h2 id="recording-again">Recording again<a class="headerlink" href="#recording-again" title="Permanent link">&para;</a></h2>
 <p>After a new release of Celery, put its version into this command. It runs in an
 environment of its own, takes one to three minutes and rewrites the files in
 <code>recorded/</code>:</p>
-<div class="language-console highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="go">uv run --isolated --no-project --python 3.14 \</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="go">    --with 'celery[django,msgpack,pytest,redis,sqlalchemy,tblib,yaml]==5.7.0' \</span>
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="go">    python tests/compat/record.py</span>
+<div class="language-console highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="go">uv run --isolated --no-project --python 3.14 \</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="go">    --with 'celery[django,msgpack,pytest,redis,sqlalchemy,tblib,yaml]==5.7.0' \</span>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="go">    python tests/compat/record.py</span>
 </span></code></pre></div>
 <p>The extras are there because some modules cannot be imported without them. The
 files have one entry per line, so <code>git diff</code> shows what the release changed.

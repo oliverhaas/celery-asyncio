@@ -1387,8 +1387,8 @@
 <li><strong>Native asyncio worker</strong> with hybrid thread pool for mixed async/sync workloads</li>
 <li><strong><code>async def</code> tasks</strong> run directly on the event loop, no thread overhead</li>
 <li><strong>Sync tasks</strong> run in a thread pool alongside async tasks in the same worker</li>
-<li><strong>Valkey/Redis and AMQP transports</strong> via the bundled asyncio <code>kombu</code> package</li>
-<li><strong>Familiar CLI</strong> (<code>celery -A app worker</code>, <code>celery inspect</code>, <code>celery beat</code>), minus the flags that only applied to the prefork pool</li>
+<li><strong>Valkey/Redis, AMQP and PostgreSQL transports</strong> via the bundled asyncio <code>kombu</code> package</li>
+<li><strong>Familiar CLI</strong> (<code>celery -A app worker</code>, <code>celery inspect</code>, <code>celery beat</code>), minus <a href="getting-started/migration/#removed-commands">some commands</a> and the flags of the prefork pool</li>
 <li><strong>Celery Flower</strong> for monitoring, installed with <code>--no-deps</code> alongside the <code>flower</code> extra (<a href="getting-started/quickstart/">how</a>)</li>
 <li><strong>Django 6.0 Tasks</strong> support via <a href="https://github.com/oliverhaas/django-tasks-celery">django-tasks-celery</a></li>
 <li><strong>Targeting Python 3.14t</strong> free-threading for true parallelism</li>
@@ -1412,7 +1412,7 @@
 <h2 id="requirements">Requirements<a class="headerlink" href="#requirements" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Python 3.14+</li>
-<li>Valkey 8+ or Redis 7+ or RabbitMQ 4+</li>
+<li>Valkey 8+, Redis 7+, RabbitMQ 4+ or PostgreSQL</li>
 </ul>
 <h2 id="license">License<a class="headerlink" href="#license" title="Permanent link">&para;</a></h2>
 <p>BSD-3-Clause (same as Celery)</p>

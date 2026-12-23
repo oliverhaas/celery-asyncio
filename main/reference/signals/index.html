@@ -1085,6 +1085,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#celery.signals.worker_process_init" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        worker_process_init
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#celery.signals.worker_process_shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        worker_process_shutdown
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#celery.signals.celeryd_init" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1824,6 +1846,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#celery.signals.worker_process_init" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        worker_process_init
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#celery.signals.worker_process_shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        worker_process_shutdown
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#celery.signals.celeryd_init" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1978,11 +2022,34 @@
 <h1 id="signals">Signals<a class="headerlink" href="#signals" title="Permanent link">&para;</a></h1>
 <p>Celery uses signals to allow decoupled applications to receive
 notifications when actions occur elsewhere.</p>
+<p>A receiver can be a plain function or an <code>async def</code>. The code that sends a
+signal waits for both, and in an async program so does its event loop.</p>
+<p>A plain receiver can call <code>delay()</code> and the other sync methods there, for
+example one of <code>after_task_publish</code> when the program awaits <code>adelay()</code>. The loop
+then stands still until the task is sent, for a minute or more when the broker
+does not answer. To avoid that, <code>await other.adelay()</code> in the program before the
+call that sends the signal, or let the receiver start an asyncio task for it,
+with <code>asyncio.create_task(other.adelay())</code>.</p>
+<p>An <code>async def</code> receiver uses <code>await other.adelay()</code>. It runs to its end in an
+event loop of its own, in another thread if the thread of the sender runs a loop.
+It cannot use a connection that another loop opened.</p>
+<p>The signals around the body of an async task do not stop its event loop:
+<code>task_prerun</code>, <code>task_success</code>, <code>task_failure</code>, <code>task_retry</code> and <code>task_postrun</code>.
+See <a href="../../user-guide/async-tasks/#hooks-and-signal-receivers">Hooks and signal receivers</a>.</p>
+<p>A signal of your own has a method for each case. <code>signal.send()</code> works as
+described above. <code>await signal.asend()</code> awaits the <code>async def</code> receivers on the
+running loop and calls the others in a thread, so it does not stop the loop.</p>
 <h2 id="task-signals">Task signals<a class="headerlink" href="#task-signals" title="Permanent link">&para;</a></h2>
 <p>A <code>task_prerun</code> receiver can stop the task: when it raises <code>Ignore</code>, <code>Reject</code> or
 <code>Retry</code>, the body does not run, and the task ends as if the body had raised it.
 A <code>task.retry()</code> there fails the task when it has no retries left. Any other
 error is logged, and the task runs.</p>
+<p>The receivers of <code>before_task_publish</code> and <code>after_task_publish</code> run in the
+thread that sends the task, so <code>delay()</code> in a request or in a sync task gives
+them its database transaction and its thread locals. They run once for each
+task, however often the publish is retried, and <code>after_task_publish</code> runs when
+the broker has the message. With <code>adelay()</code> and the other async forms they run
+on the event loop, which waits for them.</p>
 
 
 <div class="doc doc-object doc-module">
@@ -2366,6 +2433,19 @@ callbacks are sent and its result is stored: the time the worker logs in
     </div>
 
 </div><h2 id="worker-signals">Worker signals<a class="headerlink" href="#worker-signals" title="Permanent link">&para;</a></h2>
+<p><code>worker_process_init</code> and <code>worker_process_shutdown</code> are sent once for each loop
+worker (<code>worker_loop_workers</code>), in its thread. The threads of the sync tasks do
+not send them. An <code>async def</code> receiver runs on the event loop that also runs the
+async tasks, so it can open and close a connection that they share.</p>
+<p>The receivers of <code>celeryd_init</code> and <code>worker_init</code> run before the worker starts
+its event loop.</p>
+<p>The receivers of the others run in the main thread, on the event loop, and so do
+those of <code>task_received</code>, <code>task_unknown</code>, <code>task_rejected</code> and the <code>task_revoked</code>
+of a task that has not started. They can call <code>delay()</code> and the other sync
+methods, and the loop waits for them: a receiver that takes long holds up
+everything else in the worker. <code>asyncio.run()</code> and the sync ORM of Django refuse
+to work next to a running loop, so use an <code>async def</code> receiver, or do that in a
+task which the receiver sends.</p>
 
 
 <div class="doc doc-object doc-module">
@@ -2481,6 +2561,52 @@ functions are called whenever a signal is called.</p>
 
 <a href="#celery.signals.worker_shutting_down" class="headerlink" title="Permanent link">&para;</a></h2>
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">worker_shutting_down</span> <span class="o">=</span> <span class="n">Signal</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s1">'worker_shutting_down'</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h2 id="celery.signals.worker_process_init" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">worker_process_init</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
+  </span>
+
+<a href="#celery.signals.worker_process_init" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">worker_process_init</span> <span class="o">=</span> <span class="n">Signal</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s1">'worker_process_init'</span><span class="p">)</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h2 id="celery.signals.worker_process_shutdown" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">worker_process_shutdown</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
+  </span>
+
+<a href="#celery.signals.worker_process_shutdown" class="headerlink" title="Permanent link">&para;</a></h2>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">worker_process_shutdown</span> <span class="o">=</span> <span class="n">Signal</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">"worker_process_shutdown"</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">

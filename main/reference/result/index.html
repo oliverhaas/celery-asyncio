@@ -2441,6 +2441,10 @@
     no_ack (bool): Enable amqp no ack (automatically acknowledge
         message).  If this is :const:<code>False</code> then the message will
         <strong>not be acked</strong>.
+    on_message (Callable): Called with the result's meta-data for
+        every new state that the wait sees, the final one included.
+    on_interval (Callable): Called without arguments after every
+        poll that did not find the result.
     follow_parents (bool): Re-raise any exception raised by
         parent tasks.
     disable_sync_subtasks (bool): Disable tasks to wait for sub tasks

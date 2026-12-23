@@ -1725,6 +1725,17 @@ is '1-7,15-21' means every first and third Monday of every month
 present in <code>month_of_year</code>.</p>
 <p>:exc:<code>ValueError</code> is raised if none of the days in <code>day_of_month</code>
 occur in any month in <code>month_of_year</code> (e.g., the 30th of February).</p>
+<p>The fields are matched against the local time of the app
+(:setting:<code>timezone</code>). On the days when the clock changes:</p>
+<ul>
+<li>A local time that the clock skips is run as much later as the clock
+  jumped: 02:30 runs at 03:30, and <code>minute='*/15', hour=2</code> runs four
+  times from 03:00 on. Runs that fall on the same moment are run once.</li>
+<li>A local time that comes twice is run the first time only, so a daily
+  task never runs twice. A crontab for every hour of the day follows the
+  clock through both: an hourly task runs 25 times that day, and
+  <code>minute='*/5'</code> does not pause.</li>
+</ul>
 
 
 

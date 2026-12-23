@@ -635,6 +635,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#hooks-and-signal-receivers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hooks and signal receivers
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#many-calls-in-one-task" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Many calls in one task
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#delayed-and-scheduled-tasks" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -650,6 +672,17 @@
     <span class="md-ellipsis">
       
         Priority
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#routing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Routing
       
     </span>
   </a>
@@ -1384,6 +1417,28 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#hooks-and-signal-receivers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Hooks and signal receivers
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#many-calls-in-one-task" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Many calls in one task
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#delayed-and-scheduled-tasks" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1399,6 +1454,17 @@
     <span class="md-ellipsis">
       
         Priority
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#routing" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Routing
       
     </span>
   </a>
@@ -1484,34 +1550,81 @@
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="k">try</span><span class="p">:</span>
 </span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>        <span class="k">return</span> <span class="k">await</span> <span class="n">fetch</span><span class="p">(</span><span class="n">url</span><span class="p">)</span>
 </span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="k">except</span> <span class="ne">ConnectionError</span><span class="p">:</span>
-</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>        <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">retry</span><span class="p">(</span><span class="n">countdown</span><span class="o">=</span><span class="mi">5</span><span class="p">)</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>        <span class="k">await</span> <span class="bp">self</span><span class="o">.</span><span class="n">aretry</span><span class="p">(</span><span class="n">countdown</span><span class="o">=</span><span class="mi">5</span><span class="p">)</span>
 </span></code></pre></div>
-<h2 id="delayed-and-scheduled-tasks">Delayed and scheduled tasks<a class="headerlink" href="#delayed-and-scheduled-tasks" title="Permanent link">&para;</a></h2>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">datetime</span><span class="w"> </span><span class="kn">import</span> <span class="n">datetime</span><span class="p">,</span> <span class="n">timedelta</span><span class="p">,</span> <span class="n">UTC</span>
+<p>Use <code>await self.aretry(...)</code> in an async task. It takes the arguments of <code>self.retry(...)</code> and raises the same exception. <code>self.retry()</code> works there too, but it blocks the event loop, and so all other tasks on it, until the state <code>RETRY</code> is stored and the message is sent. If the result backend does not answer, that takes 5 seconds.</p>
+<h2 id="hooks-and-signal-receivers">Hooks and signal receivers<a class="headerlink" href="#hooks-and-signal-receivers" title="Permanent link">&para;</a></h2>
+<p>The hooks of a task (<code>before_start</code>, <code>on_success</code>, <code>on_failure</code>, <code>on_retry</code>, <code>after_return</code>), the receivers of the signals around its body (<code>task_prerun</code>, <code>task_success</code>, <code>task_failure</code>, <code>task_retry</code>, <code>task_postrun</code>) and the error callbacks with the arguments <code>request, exc, traceback</code> can be plain functions or <code>async def</code>:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">celery</span><span class="w"> </span><span class="kn">import</span> <span class="n">Task</span><span class="p">,</span> <span class="n">signals</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="c1"># Countdown (seconds from now)</span>
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">countdown</span><span class="o">=</span><span class="mi">30</span><span class="p">)</span>
-</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>
-</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="c1"># ETA (specific time)</span>
-</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="n">eta</span> <span class="o">=</span> <span class="n">datetime</span><span class="o">.</span><span class="n">now</span><span class="p">(</span><span class="n">tz</span><span class="o">=</span><span class="n">UTC</span><span class="p">)</span> <span class="o">+</span> <span class="n">timedelta</span><span class="p">(</span><span class="n">hours</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">eta</span><span class="o">=</span><span class="n">eta</span><span class="p">)</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="k">class</span><span class="w"> </span><span class="nc">Notifying</span><span class="p">(</span><span class="n">Task</span><span class="p">):</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">on_failure</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">exc</span><span class="p">,</span> <span class="n">task_id</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="p">,</span> <span class="n">einfo</span><span class="p">):</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>        <span class="n">report_failure</span><span class="o">.</span><span class="n">delay</span><span class="p">(</span><span class="n">task_id</span><span class="p">)</span>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="nd">@signals</span><span class="o">.</span><span class="n">task_prerun</span><span class="o">.</span><span class="n">connect</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">count_start</span><span class="p">(</span><span class="n">task_id</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>    <span class="k">await</span> <span class="n">redis</span><span class="o">.</span><span class="n">incr</span><span class="p">(</span><span class="s2">"started"</span><span class="p">)</span>
 </span></code></pre></div>
+<p>Around an async task:</p>
+<ul>
+<li>A plain hook or receiver runs in a thread, so it can block and send tasks with <code>delay()</code>. The task waits for it, and the other tasks of the loop go on.</li>
+<li>An <code>async def</code> hook or receiver runs on the event loop, like the task. It needs no thread, and must not block.</li>
+<li>They run in the same order as for a sync task. The task sees the context variables that a <code>task_prerun</code> receiver or <code>before_start</code> sets. It does not see a <code>threading.local</code>, because it runs in another thread. Keep such state in a <code>ContextVar</code>, or in a dict with the task id as key.</li>
+<li>An error callback always runs in a thread. An <code>async def</code> one gets an event loop of its own there.</li>
+</ul>
+<p>Around a sync task, an <code>async def</code> hook or receiver runs to its end in the thread of the task, in an event loop of its own. It cannot use a connection that another loop opened.</p>
+<p>To open and close such a resource once per loop worker, use <code>async def</code> receivers of <code>worker_process_init</code> and <code>worker_process_shutdown</code>. Both run on the event loop that later runs the async tasks.</p>
+<p><code>on_success</code>, <code>on_failure</code>, <code>on_retry</code> and <code>after_return</code> run after the worker has stored the outcome of the task. An error in one of them is logged and does not change the outcome.</p>
+<h2 id="many-calls-in-one-task">Many calls in one task<a class="headerlink" href="#many-calls-in-one-task" title="Permanent link">&para;</a></h2>
+<p><code>task.map()</code> and <code>task.starmap()</code> call the task several times in one message, and <code>task.chunks()</code> does so in one message for each chunk. As in Celery, the calls of a message run one after the other, also for an async task. They share an event loop in a sync worker thread, not the loop of the loop worker. For calls that run at the same time, or that use a connection of the loop worker, send a <code>group</code>.</p>
+<p>A <code>self.retry()</code> in one of the calls sends the rest of the message again: that call, and those that did not run yet. The results so far are kept. The hooks of the task do not run for the calls.</p>
+<h2 id="delayed-and-scheduled-tasks">Delayed and scheduled tasks<a class="headerlink" href="#delayed-and-scheduled-tasks" title="Permanent link">&para;</a></h2>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">datetime</span><span class="w"> </span><span class="kn">import</span> <span class="n">datetime</span><span class="p">,</span> <span class="n">timedelta</span><span class="p">,</span> <span class="n">UTC</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="c1"># Countdown (seconds from now)</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">countdown</span><span class="o">=</span><span class="mi">30</span><span class="p">)</span>
+</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>
+</span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a><span class="c1"># ETA (specific time)</span>
+</span><span id="__span-6-7"><a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a><span class="n">eta</span> <span class="o">=</span> <span class="n">datetime</span><span class="o">.</span><span class="n">now</span><span class="p">(</span><span class="n">tz</span><span class="o">=</span><span class="n">UTC</span><span class="p">)</span> <span class="o">+</span> <span class="n">timedelta</span><span class="p">(</span><span class="n">hours</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+</span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">eta</span><span class="o">=</span><span class="n">eta</span><span class="p">)</span>
+</span></code></pre></div>
+<p>An <code>eta</code> or an <code>expires</code> without a time zone is read as UTC, whatever the
+<code>timezone</code> setting is, as in Celery.</p>
+<p>On Valkey and Redis a task that is due in more than 60 seconds waits in the
+database, and any worker of its queue picks it up when it is due. A task that is
+due sooner goes to a worker at once, which holds it until then. The transport
+option <code>requeue_check_interval</code> sets this limit. Producers and workers must use
+the same value.</p>
 <p><code>celery beat</code> sends one task by its name, so an entry of <code>beat_schedule</code> cannot
 be a group, a chain or a chord. Send it from a task and schedule that task:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">celery</span><span class="w"> </span><span class="kn">import</span> <span class="n">group</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="nd">@app</span><span class="o">.</span><span class="n">task</span>
-</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">fetch_all</span><span class="p">():</span>
-</span><span id="__span-6-5"><a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="k">await</span> <span class="n">group</span><span class="p">(</span><span class="n">fetch_url</span><span class="o">.</span><span class="n">s</span><span class="p">(</span><span class="n">url</span><span class="p">)</span> <span class="k">for</span> <span class="n">url</span> <span class="ow">in</span> <span class="n">URLS</span><span class="p">)</span><span class="o">.</span><span class="n">aapply_async</span><span class="p">()</span>
-</span><span id="__span-6-6"><a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>
-</span><span id="__span-6-7"><a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a><span class="n">app</span><span class="o">.</span><span class="n">conf</span><span class="o">.</span><span class="n">beat_schedule</span> <span class="o">=</span> <span class="p">{</span>
-</span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>    <span class="s2">"fetch-all"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"task"</span><span class="p">:</span> <span class="n">fetch_all</span><span class="o">.</span><span class="n">name</span><span class="p">,</span> <span class="s2">"schedule"</span><span class="p">:</span> <span class="mf">30.0</span><span class="p">},</span>
-</span><span id="__span-6-9"><a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a><span class="p">}</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">celery</span><span class="w"> </span><span class="kn">import</span> <span class="n">group</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="nd">@app</span><span class="o">.</span><span class="n">task</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">fetch_all</span><span class="p">():</span>
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>    <span class="k">await</span> <span class="n">group</span><span class="p">(</span><span class="n">fetch_url</span><span class="o">.</span><span class="n">s</span><span class="p">(</span><span class="n">url</span><span class="p">)</span> <span class="k">for</span> <span class="n">url</span> <span class="ow">in</span> <span class="n">URLS</span><span class="p">)</span><span class="o">.</span><span class="n">aapply_async</span><span class="p">()</span>
+</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>
+</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="n">app</span><span class="o">.</span><span class="n">conf</span><span class="o">.</span><span class="n">beat_schedule</span> <span class="o">=</span> <span class="p">{</span>
+</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>    <span class="s2">"fetch-all"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"task"</span><span class="p">:</span> <span class="n">fetch_all</span><span class="o">.</span><span class="n">name</span><span class="p">,</span> <span class="s2">"schedule"</span><span class="p">:</span> <span class="mf">30.0</span><span class="p">},</span>
+</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a><span class="p">}</span>
 </span></code></pre></div>
 <h2 id="priority">Priority<a class="headerlink" href="#priority" title="Permanent link">&para;</a></h2>
-<p>Task priority is supported on both Valkey/Redis and AMQP transports:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="c1"># Higher number = executed sooner (0-255 for Valkey/Redis, 0-9 for AMQP)</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">priority</span><span class="o">=</span><span class="mi">255</span><span class="p">)</span>
+<p>A task with a higher number runs sooner. Valkey, Redis and PostgreSQL take 0 to
+255 without any setup:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">priority</span><span class="o">=</span><span class="mi">9</span><span class="p">)</span>
+</span></code></pre></div>
+<p>RabbitMQ ignores the priority unless the queue was declared with a maximum. Set
+one for all queues, or <code>max_priority</code> of a single <code>Queue</code>:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">app</span><span class="o">.</span><span class="n">conf</span><span class="o">.</span><span class="n">task_queue_max_priority</span> <span class="o">=</span> <span class="mi">10</span>
+</span></code></pre></div>
+<p>RabbitMQ refuses to change this for a queue that exists, so delete the queue
+first. Quorum queues need no maximum. They know the levels 0 to 31 from RabbitMQ
+4.3 on, and before that only two, normal (0 to 4) and high.</p>
+<h2 id="routing">Routing<a class="headerlink" href="#routing" title="Permanent link">&para;</a></h2>
+<p><code>queue</code> is all that most tasks need. <code>exchange</code> names a direct exchange only
+together with a <code>routing_key</code>. Without one it is ignored, as in Celery, and the
+task goes to its queue:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">queue</span><span class="o">=</span><span class="s2">"images"</span><span class="p">)</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="n">async_task</span><span class="o">.</span><span class="n">apply_async</span><span class="p">(</span><span class="n">args</span><span class="o">=</span><span class="p">(</span><span class="mi">42</span><span class="p">,),</span> <span class="n">exchange</span><span class="o">=</span><span class="s2">"media"</span><span class="p">,</span> <span class="n">routing_key</span><span class="o">=</span><span class="s2">"image"</span><span class="p">)</span>
 </span></code></pre></div>
 
 

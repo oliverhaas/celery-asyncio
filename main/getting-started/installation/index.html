@@ -1409,6 +1409,8 @@
 <li>Python 3.14+</li>
 <li>Valkey 8+, Redis 7+, RabbitMQ 4+ or PostgreSQL</li>
 </ul>
+<p>Uninstall <code>celery</code> and <code>kombu</code> first. celery-asyncio brings both packages itself,
+see the <a href="../migration/#installation">migration guide</a>.</p>
 <h2 id="install-with-uv">Install with uv<a class="headerlink" href="#install-with-uv" title="Permanent link">&para;</a></h2>
 <div class="language-console highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="go">uv add celery-asyncio</span>
 </span></code></pre></div>
@@ -1433,6 +1435,21 @@
 </span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="gp"># </span>Serializers
 </span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="go">uv add celery-asyncio[msgpack]</span>
 </span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="go">uv add celery-asyncio[yaml]</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="gp"># </span>Brotli<span class="w"> </span>compression
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="go">uv add celery-asyncio[brotli]</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>
+</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="gp"># </span>solar<span class="o">()</span><span class="w"> </span>schedules
+</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="go">uv add celery-asyncio[solar]</span>
+</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a>
+</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a><span class="gp"># </span>Tracebacks<span class="w"> </span>of<span class="w"> </span>the<span class="w"> </span>worker<span class="w"> </span><span class="k">in</span><span class="w"> </span>the<span class="w"> </span>errors<span class="w"> </span>of<span class="w"> </span>get<span class="o">()</span>
+</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a><span class="go">uv add celery-asyncio[tblib]</span>
+</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>
+</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="gp"># </span>pytest<span class="w"> </span>fixtures
+</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="go">uv add celery-asyncio[pytest]</span>
+</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a>
+</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a><span class="gp"># </span>What<span class="w"> </span>Flower<span class="w"> </span>needs.<span class="w"> </span>Flower<span class="w"> </span>itself:<span class="w"> </span>uv<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>flower<span class="w"> </span>--no-deps
+</span><span id="__span-3-21"><a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a><span class="go">uv add celery-asyncio[flower]</span>
 </span></code></pre></div>
 <h2 id="c-parser-extras">C parser extras<a class="headerlink" href="#c-parser-extras" title="Permanent link">&para;</a></h2>
 <p>The pure-Python protocol parsers are the default. These swap in the C ones:</p>

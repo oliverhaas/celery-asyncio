@@ -1061,6 +1061,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.connection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        connection
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.channel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        channel
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.maybe_declare" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        maybe_declare
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#kombu.messaging.Producer.declare" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1098,6 +1131,17 @@
     <span class="md-ellipsis">
       
         revive
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.release" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        release
       
     </span>
   </a>
@@ -1166,10 +1210,21 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#kombu.messaging.Consumer.queues" class="md-nav__link">
+  <a href="#kombu.messaging.Consumer.connection" class="md-nav__link">
     <span class="md-ellipsis">
       
-        queues
+        connection
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Consumer.channel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        channel
       
     </span>
   </a>
@@ -1203,6 +1258,17 @@
     <span class="md-ellipsis">
       
         consume
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Consumer.receive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        receive
       
     </span>
   </a>
@@ -1656,6 +1722,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.connection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        connection
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.channel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        channel
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.maybe_declare" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        maybe_declare
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#kombu.messaging.Producer.declare" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1693,6 +1792,17 @@
     <span class="md-ellipsis">
       
         revive
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Producer.release" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        release
       
     </span>
   </a>
@@ -1761,10 +1871,21 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#kombu.messaging.Consumer.queues" class="md-nav__link">
+  <a href="#kombu.messaging.Consumer.connection" class="md-nav__link">
     <span class="md-ellipsis">
       
-        queues
+        connection
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Consumer.channel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        channel
       
     </span>
   </a>
@@ -1798,6 +1919,17 @@
     <span class="md-ellipsis">
       
         consume
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#kombu.messaging.Consumer.receive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        receive
       
     </span>
   </a>
@@ -2059,13 +2191,16 @@
 
         <p>Message Producer - Pure asyncio implementation.</p>
 <p>Arguments:
-    connection: The connection to use.
-    channel: Optional channel. If not provided, uses connection's channel.
+    connection: The connection to use, or a channel.
     exchange: Default exchange for publishing.
     routing_key: Default routing key.
-    serializer: Default serializer. Default is 'json'.
+    serializer: Default serializer. Without one text and bytes are sent as
+        they are, and everything else as JSON.
+    auto_declare: Automatically declare the exchange. Default is True.
     compression: Default compression method. Disabled by default.
-    auto_declare: Automatically declare the exchange. Default is True.</p>
+    on_return: Called with (exception, exchange, routing_key, message) for a
+        <code>mandatory</code> message that the broker could not route. For AMQP.
+    channel: Optional channel. If not provided, uses connection's channel.</p>
 <p>Example:
     async with connection.Producer() as producer:
         await producer.publish({'hello': 'world'}, routing_key='my_queue')</p>
@@ -2088,8 +2223,80 @@
 
 
 
+<div class="doc doc-object doc-attribute">
 
 
+
+<h3 id="kombu.messaging.Producer.connection" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">connection</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#kombu.messaging.Producer.connection" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">connection</span><span class="p">:</span> <span class="n">Connection</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>The connection that the producer sends on.</p>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="kombu.messaging.Producer.channel" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">channel</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#kombu.messaging.Producer.channel" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">channel</span><span class="p">:</span> <span class="n">Channel</span> <span class="o">|</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>The channel in use, None before the first message without a channel of its own.</p>
+
+    </div>
+
+</div>
+
+
+
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="kombu.messaging.Producer.maybe_declare" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">maybe_declare</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+<a href="#kombu.messaging.Producer.maybe_declare" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">maybe_declare</span><span class="p">(</span><span class="n">entity</span><span class="p">:</span> <span class="n">Exchange</span> <span class="o">|</span> <span class="n">Queue</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Declare an exchange or a queue on the channel in use, unless that has already.</p>
+
+
+    </div>
+
+</div>
 
 <div class="doc doc-object doc-function">
 
@@ -2130,18 +2337,24 @@
 <div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">publish</span><span class="p">(</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">body</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">routing_key</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">exchange</span><span class="p">:</span> <span class="n">Exchange</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">serializer</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">compression</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">headers</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">priority</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">expiration</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">delivery_mode</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">declare</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">retry</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">retry_policy</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
-</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">delivery_mode</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">mandatory</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">immediate</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">priority</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">content_type</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">content_encoding</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="n">serializer</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">headers</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">compression</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="n">exchange</span><span class="p">:</span> <span class="n">Exchange</span> <span class="o">|</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>    <span class="n">retry</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">retry_policy</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="n">declare</span><span class="p">:</span> <span class="nb">list</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>    <span class="n">expiration</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a>    <span class="n">timeout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">confirm_timeout</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-20"><a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a>    <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
+</span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -2150,18 +2363,28 @@
 <p>Args:
     body: Message body (will be serialized).
     routing_key: Routing key. Uses default if not specified.
-    exchange: Exchange to publish to. Uses default if not specified.
-    serializer: Serializer to use. Uses default if not specified.
-    compression: Compression method. Uses default if not specified.
-    headers: Optional message headers.
+    delivery_mode: 1 or "transient", 2 or "persistent". Default is that
+        of the exchange, or else persistent.
+    mandatory: Have the broker return a message that it cannot route: it
+        goes to <code>on_return</code>, or else raises an UnroutableError. For AMQP.
+    immediate: Not supported by RabbitMQ since version 3, nor by the other brokers.
     priority: Message priority (0-9).
-    expiration: Message TTL in seconds.
-    delivery_mode: 1=transient, 2=persistent.
-    declare: List of Exchange/Queue objects to declare before publishing.
+    content_type: The type of a body that is serialized already, which is
+        then sent as it is.
+    content_encoding: The encoding of such a body. Default is "utf-8" for
+        text and "binary" for bytes.
+    serializer: Serializer to use. Uses default if not specified.
+    headers: Optional message headers.
+    compression: Compression method. Uses default if not specified.
+    exchange: Exchange to publish to. Uses default if not specified.
     retry: Retry the publish if the connection or the channel fails.
     retry_policy: Options for the retry: <code>max_retries</code>,
-        <code>interval_start</code>, <code>interval_step</code>, <code>interval_max</code> and
-        <code>errback</code>, as taken by :meth:<code>ensure</code>.
+        <code>interval_start</code>, <code>interval_step</code>, <code>interval_max</code>,
+        <code>errback</code> and <code>retry_errors</code>, as taken by :meth:<code>ensure</code>.
+    declare: List of Exchange/Queue objects to declare before publishing.
+    expiration: Message TTL in seconds.
+    timeout: Seconds the broker has to take the message.
+    confirm_timeout: Seconds it has on top of that to confirm it.
     **kwargs: Additional properties.</p>
 
 
@@ -2189,7 +2412,8 @@
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">interval_max</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">30.0</span><span class="p">,</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">errback</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="ne">Exception</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span> <span class="kc">None</span><span class="p">]</span>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>    <span class="n">retry_errors</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">type</span><span class="p">[</span><span class="ne">Exception</span><span class="p">]]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -2201,7 +2425,10 @@
     interval_start: Seconds to wait before the first retry.
     interval_step: Seconds added to the wait after each retry.
     interval_max: Longest wait between two retries.
-    errback: Called with (exc, interval) before each wait.</p>
+    errback: Called with (exc, interval) before each wait.
+    retry_errors: More errors to retry on, which do not reconnect.</p>
+<p>Raises:
+    kombu.exceptions.OperationalError: The broker still fails after <code>max_retries</code> retries.</p>
 
 
     </div>
@@ -2228,6 +2455,30 @@
         <p>Reconnect and start over on a new channel.</p>
 <p>The broker state this producer built up is gone with the connection, so
 the exchange is declared again on the next publish.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="kombu.messaging.Producer.release" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">release</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+<a href="#kombu.messaging.Producer.release" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">release</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Release the producer (alias for close).</p>
 
 
     </div>
@@ -2338,17 +2589,19 @@ so that a <code>retry</code> publish also covers them.</p>
 
         <p>Message Consumer - Pure asyncio implementation.</p>
 <p>Arguments:
-    connection: The connection to use.
+    connection: The connection to use, or a channel.
     queues: List of queues to consume from.
-    channel: Optional channel. If not provided, uses connection's channel.
-    callbacks: List of callbacks to call when message is received.
-    no_ack: Don't require message acknowledgment. Default is False.
+    no_ack: Don't require message acknowledgment. Default is what each queue says.
+    auto_declare: Declare the queues when consuming starts. Default is True.
+    callbacks: List of callbacks to call with (body, message) when a message
+        is received, plain or coroutine functions.
+    on_decode_error: Called with (message, exc) when a body will not
+        decode. Without one the error reaches the caller draining events.
+    on_message: Called with the raw message instead of the callbacks.
     accept: List of accepted content types.
     prefetch_count: Number of messages to prefetch, applied when
         consuming starts.
-    on_message: Called with the raw message instead of the callbacks.
-    on_decode_error: Called with (message, exc) when a body will not
-        decode. Without one the error reaches the caller draining events.</p>
+    channel: Optional channel. If not provided, uses connection's channel.</p>
 <p>Example:
     async with connection.Consumer([queue], callbacks=[on_message]):
         await connection.drain_events(timeout=1.0)</p>
@@ -2375,21 +2628,45 @@ so that a <code>retry</code> publish also covers them.</p>
 
 
 
-<h3 id="kombu.messaging.Consumer.queues" class="doc doc-heading">
-            <span class="doc doc-object-name doc-attribute-name">queues</span>
+<h3 id="kombu.messaging.Consumer.connection" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">connection</span>
 
 
   <span class="doc doc-labels">
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
-<a href="#kombu.messaging.Consumer.queues" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">queues</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">Queue</span><span class="p">]</span>
+<a href="#kombu.messaging.Consumer.connection" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">connection</span><span class="p">:</span> <span class="n">Connection</span> <span class="o">|</span> <span class="kc">None</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
 
-        <p>Get the list of queues.</p>
+        <p>The connection that the consumer uses.</p>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-attribute">
+
+
+
+<h3 id="kombu.messaging.Consumer.channel" class="doc doc-heading">
+            <span class="doc doc-object-name doc-attribute-name">channel</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-property"><code>property</code></small>
+  </span>
+
+<a href="#kombu.messaging.Consumer.channel" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">channel</span><span class="p">:</span> <span class="n">Channel</span> <span class="o">|</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>The channel in use, None before :meth:<code>consume</code> without a channel of its own.</p>
 
     </div>
 
@@ -2454,14 +2731,39 @@ so that a <code>retry</code> publish also covers them.</p>
   </span>
 
 <a href="#kombu.messaging.Consumer.consume" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">consume</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">consume</span><span class="p">(</span><span class="n">no_ack</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
 
         <p>Start consuming from every queue that has no broker consumer yet.</p>
 <p>Called again after :meth:<code>add_queue</code>, it declares and consumes the new
-queue and leaves the queues it is already consuming alone.</p>
+queue and leaves the queues it is already consuming alone.
+<code>no_ack</code> replaces that of the consumer.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="kombu.messaging.Consumer.receive" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">receive</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+<a href="#kombu.messaging.Consumer.receive" class="headerlink" title="Permanent link">&para;</a></h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">receive</span><span class="p">(</span><span class="n">body</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">message</span><span class="p">:</span> <span class="n">Message</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Call the callbacks. A subclass can handle the message itself instead.</p>
 
 
     </div>
@@ -2533,7 +2835,7 @@ queue and leaves the queues it is already consuming alone.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Purge all queues.</p>
+        <p>Purge all queues, which are declared first if <code>auto_declare</code> is set.</p>
 <p>Returns the total number of messages purged.</p>
 
 
@@ -2549,7 +2851,7 @@ queue and leaves the queues it is already consuming alone.</p>
 
 
 <a href="#kombu.messaging.Consumer.add_queue" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">add_queue</span><span class="p">(</span><span class="n">queue</span><span class="p">:</span> <span class="n">Queue</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">add_queue</span><span class="p">(</span><span class="n">queue</span><span class="p">:</span> <span class="n">Queue</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Queue</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
@@ -2569,12 +2871,12 @@ queue and leaves the queues it is already consuming alone.</p>
 
 
 <a href="#kombu.messaging.Consumer.consuming_from" class="headerlink" title="Permanent link">&para;</a></h3>
-<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">consuming_from</span><span class="p">(</span><span class="n">queue_name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">Queue</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">consuming_from</span><span class="p">(</span><span class="n">queue</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">Queue</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span>
 </span></code></pre></div>
 
     <div class="doc doc-contents ">
 
-        <p>Check if currently consuming from the given queue.</p>
+        <p>Check if currently consuming from the given queue: after :meth:<code>consume</code>, until it is cancelled.</p>
 
 
     </div>

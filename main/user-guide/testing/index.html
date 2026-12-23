@@ -1473,8 +1473,8 @@ its strategy table, so call <code>reload()</code> before dispatching:</p>
 </span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>    <span class="n">celery_worker</span><span class="o">.</span><span class="n">reload</span><span class="p">()</span>
 </span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>    <span class="k">assert</span> <span class="n">add</span><span class="o">.</span><span class="n">delay</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="mi">10</span><span class="p">)</span> <span class="o">==</span> <span class="mi">5</span>
 </span></code></pre></div>
-<p>Without the <code>reload()</code> the worker answers with
-<code>Received unregistered task of type 'add'</code> and the result never arrives.</p>
+<p>Without the <code>reload()</code> the worker logs
+<code>Received unregistered task of type 'add'</code>, and <code>get()</code> raises <code>NotRegistered</code>.</p>
 <p>A task of another <code>Celery()</code> app is sent to the broker of that app, so the
 fixture worker does not get it. Declare it with <code>@shared_task</code>, or define it on
 <code>celery_app</code>.</p>
@@ -1486,9 +1486,11 @@ The fixture imports it before the worker starts, so no <code>reload()</code> is 
 </span></code></pre></div>
 <h2 id="async-tasks">Async tasks<a class="headerlink" href="#async-tasks" title="Permanent link">&para;</a></h2>
 <p>Calling an <code>async def</code> task directly returns a coroutine, so a test that
-exercises the body without a broker has to await it:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">test_add_body</span><span class="p">(</span><span class="n">add</span><span class="p">):</span>
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    <span class="k">assert</span> <span class="k">await</span> <span class="n">add</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span> <span class="o">==</span> <span class="mi">5</span>
+exercises the body without a broker has to await it. pytest needs a plugin for
+such a test, for example <code>pytest-asyncio</code>:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nd">@pytest</span><span class="o">.</span><span class="n">mark</span><span class="o">.</span><span class="n">asyncio</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">test_add_body</span><span class="p">(</span><span class="n">add</span><span class="p">):</span>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>    <span class="k">assert</span> <span class="k">await</span> <span class="n">add</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span> <span class="o">==</span> <span class="mi">5</span>
 </span></code></pre></div>
 <p>Through a worker there is no difference between an async and a sync task:
 <code>delay()</code> and <code>apply_async()</code> return an <code>AsyncResult</code> for both. <code>adelay()</code> and
