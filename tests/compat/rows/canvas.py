@@ -1,5 +1,6 @@
 """What signatures are made of, how they combine, and which messages they send."""
 
+import json
 from collections import UserList
 
 from celery import chain, chord, chunks, group, signature, xmap, xstarmap
@@ -466,6 +467,10 @@ def related_signatures():
         b.set(link=links).link(d)
         return a
 
+    def chain_from_json(a, b, c, d):
+        made = chain(a, b, app=a.app).clone((7,)).set(immutable=True)
+        return Signature.from_dict(json.loads(json.dumps(made)), app=a.app)
+
     return {
         "clone": original_after(lambda sig: sig.clone()),
         "replace": original_after(lambda sig: sig.replace()),
@@ -475,6 +480,7 @@ def related_signatures():
         "chain of a list": one_list_of_tasks(chain),
         "link, one list": with_signatures(one_list_of_links),
         "clone of a chain with arguments": with_signatures(lambda a, b, c, d: [(made := a | b).clone((7,)), made][1]),
+        "a chain from JSON": with_signatures(chain_from_json),
     }
 
 
@@ -514,6 +520,7 @@ def run_eagerly():
         "map": lambda add, total, fail: add.map([1, 2]),
         "starmap": lambda add, total, fail: add.starmap([(1, 2), (3, 4)]),
         "chunks": lambda add, total, fail: add.chunks([(1, 2), (3, 4), (5, 6)], 2),
+        "chain of chunks and a task": lambda add, total, fail: add.chunks([(1, 2), (3, 4)], 1) | total.map([[1], [2]]),
     }
     return {
         "apply": {name: attempt(eager(lambda *tasks, make=make: make(*tasks).apply())) for name, make in calls.items()},

@@ -4,6 +4,7 @@ import asyncio
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from functools import partial
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -32,6 +33,10 @@ def total(numbers):
     return sum(numbers)
 
 
+def unchanged(value):
+    return value
+
+
 def broken(*args):
     raise KeyError("broken")
 
@@ -55,7 +60,7 @@ def describe(value):
 def canvas_on_a_worker():
     with clean_slate():
         app, notes = make_app(result_extended=True), []
-        plus, fail, summed = (register(app, func) for func in (add, broken, total))
+        plus, fail, summed, same = (register(app, func) for func in (add, broken, total, unchanged))
         note = noted(app, notes)
         twice = chain(plus.s(1, 1), plus.s(1))
         programs = {
@@ -96,11 +101,13 @@ def canvas_on_a_worker():
                 "link_error with its arguments": lambda: fail.apply_async(link_error=note.s()),
                 "link_error of a chain": lambda: chain(plus.s(1, 1), fail.s()).apply_async(link_error=note.si("chain")),
                 "link_error of a chord": lambda: chord([fail.s()])(summed.s().on_error(note.si("chord"))),
+                "link_error, a chain": lambda: fail.apply_async(link_error=chain(same.s(), note.s())),
             }.items():
                 notes.clear()
                 send()
-                wait_until(lambda: notes)
-                found[case] = list(notes[0])
+                with suppress(AssertionError):
+                    wait_until(lambda: notes, seconds=2)
+                found[case] = list(notes[0]) if notes else "nothing runs"
         return found
 
 

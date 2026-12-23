@@ -542,14 +542,25 @@ chord_size in the messages of a chord [three tasks] {a,b,c}: None -> 3
 '''
 
 [[difference]]
+cause = "A chain as link_error"
+kind = "deliberate"
+reason = "Classic Celery sends it with the request, the exception and the traceback, which JSON cannot encode, so nothing runs. Here the first task of the chain decides what it gets, as for a link_error that is a single task."
+docs = "getting-started/migration.md#Behaviour that differs"
+behaviour = '''
+canvas on a worker [link_error, a chain]: nothing runs -> ['str']
+'''
+
+[[difference]]
 cause = "Arguments, options and stamps that classic Celery loses on a canvas"
 kind = "deliberate"
-reason = "clone(args, kwargs) of a chain keeps both, and so does sending a chain that begins with a group. stamp(key=value) of a chord reaches its body, a group takes link_error, a chord without a header waits for its countdown, an option of None does not hide the one that was set, and chunks() keeps the options from set()."
+reason = "clone(args, kwargs) of a chain keeps both, and so does sending a chain that begins with a group. A chain from JSON keeps them too, and stays immutable. stamp(key=value) of a chord reaches its body, a group takes link_error, a chord without a header waits for its countdown, an option of None does not hide the one that was set, and chunks() keeps the options from set()."
 docs = "getting-started/migration.md#Behaviour that differs"
 api = '''
 celery.canvas.chain.clone: no longer takes *args
 '''
 behaviour = '''
+signatures that were made from one another [a chain from JSON] immutable: new, True
+signatures that were made from one another [a chain from JSON] kwargs tasks: [{'args': [0], 'is a': 'Signature', 'task': 'a'}, {'args': [1], 'is a': 'Signature', 'task': 'b'}] -> [{'is a': 'Signature', 'task': 'a', 'args': [7, 0]}, {'is a': 'Signature', 'task': 'b', 'args': [1]}]
 options and links of signatures [apply_async, link_error] group: raises TypeError -> {'result': 'GroupResult', 'message 1': {'headers': {'id': '<id 1>', 'root_id': '<id 1>', 'group': '<id 2>', 'task': 'a', 'group_index': 0, 'argsrepr': '(0,)', 'kwargsrepr': '{}', 'ignore_result': None}, 'args': [0], 'kwargs': {}, 'embedded': {'errbacks': [{'task': 'd', 'args': [3], 'kwargs': {}, 'options': {}, 'subtask_type': None, 'immutable': False}]}, 'properties': {'reply_to': '<id 3>'}}, 'message 2': {'headers': {'id': '<id 4>', 'root_id': '<id 4>', 'group': '<id 2>', 'task': 'b', 'group_index': 1, 'argsrepr': '(1,)', 'kwargsrepr': '{}', 'ignore_result': None}, 'args': [1], 'kwargs': {}, 'embedded': {'errbacks': [{'task': 'd', 'args': [3], 'kwargs': {}, 'options': {}, 'subtask_type': None, 'immutable': False}]}, 'properties': {'reply_to': '<id 3>'}}}
 options and links of signatures [stamp] chord kwargs body options: new, {'own': 'stamp', 'stamped_headers': ['own']}
 options of canvas functions [chain of a group, arguments] message 1 args: [0] -> [7, 0]
