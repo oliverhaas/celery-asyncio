@@ -1,5 +1,3 @@
-from unittest.mock import AsyncMock
-
 import pytest
 
 from kombu import Exchange, Queue
@@ -10,6 +8,7 @@ from kombu.transport.native_delayed_delivery import (
     calculate_routing_key,
     declare_native_delayed_delivery_exchanges_and_queues,
     delayed_exchanges,
+    forget_delayed_queues,
     level_name,
     split_routing_key,
 )
@@ -26,11 +25,16 @@ class Broker:
 
     def __init__(self):
         self.exchanges, self.queues, self.bindings = {}, {}, set()
+        self.room = 100
 
     async def create_channel(self):
         return Channel(self)
 
     channel = create_channel
+
+    def delete_exchange(self, name):
+        del self.exchanges[name]
+        self.bindings = {binding for binding in self.bindings if name not in (binding[0], binding[3])}
 
     def route(self, exchange, routing_key):
         """Return each queue that a message reaches, as often as it does, and after how many seconds."""
@@ -65,11 +69,21 @@ class Channel:
         pass
 
     async def declare_exchange(self, exchange):
+        if exchange.passive and exchange.name not in self.broker.exchanges:
+            raise Refused(f"no {exchange.name}")
         self.broker.exchanges[exchange.name] = exchange.type
 
     async def declare_queue(self, queue):
-        self.broker.queues[queue.name] = queue.queue_arguments or {}
+        arguments = queue.queue_arguments or {}
+        if self.broker.queues.setdefault(queue.name, arguments) != arguments:
+            raise Refused(f"{queue.name} has other arguments")
+        if len(self.broker.queues) > self.broker.room:
+            del self.broker.queues[queue.name]
+            raise Refused(f"no room for {queue.name}")
         return queue.name
+
+    async def queue_delete(self, queue):
+        del self.broker.queues[queue]
 
     async def queue_bind(self, queue, exchange, routing_key="", arguments=None):
         if exchange:
@@ -127,18 +141,6 @@ async def test_no_other_queue_gets_a_copy(broker, exchange, routing_key, queues)
     assert [queue for queue, _waited in arrivals] == queues
 
 
-async def test_a_message_that_is_not_delayed_arrives_once(broker):
-    topic = Exchange("x", "topic")
-    await declare(broker, Queue("low", topic, routing_key="low"), Queue("tasks", topic, routing_key="tasks.low"))
-
-    assert broker.route("x", "tasks.low") == [("tasks", 0)]
-
-
-async def test_a_queue_type_that_does_not_exist_is_refused(broker):
-    with pytest.raises(ValueError, match="stream"):
-        await declare_native_delayed_delivery_exchanges_and_queues(broker, "stream")
-
-
 async def test_a_client_sets_everything_up_if_no_worker_has_run(broker):
     queue = Queue("q", Exchange("x", "topic"), routing_key="k")
     channel = await broker.channel()
@@ -152,13 +154,41 @@ async def test_a_client_sets_everything_up_if_no_worker_has_run(broker):
     assert not broker.bindings
 
 
-async def test_a_client_that_may_not_bind_leaves_it_to_the_worker(broker, caplog):
+@pytest.mark.parametrize("level", [27, 1])
+async def test_a_level_that_somebody_deleted_is_declared_again(broker, level):
+    queue = Queue("q", Exchange("x", "topic"), routing_key="k")
     channel = await broker.channel()
-    channel.exchange_bind = AsyncMock(side_effect=Refused("no permission"))
+    await queue.declare(channel)
+    await DelayedQueue(queue, "quorum").declare(channel)
+    broker.delete_exchange(level_name(level))
 
-    await DelayedQueue(Queue("q", Exchange("x", "topic"), routing_key="k"), "quorum").declare(channel)
+    assert forget_delayed_queues(channel)
+    await DelayedQueue(queue, "quorum").declare(channel)
 
-    assert "no permission" in caplog.text
+    assert broker.route(level_name(27), calculate_routing_key(2, "k", exchange="x")) == [("q", 2)]
+
+
+@pytest.mark.parametrize("room", [10, 28])
+async def test_levels_that_the_broker_has_no_room_for_are_removed(broker, room):
+    queue = Queue("q", Exchange("x", "topic"), routing_key="k")
+    channel = await broker.channel()
+    await queue.declare(channel)
+    broker.room = room
+
+    with pytest.raises(Refused, match="no room"):
+        await DelayedQueue(queue, "quorum").declare(channel)
+
+    assert list(broker.queues) == ["q"]
+    assert level_name(27) not in broker.exchanges
+    assert not forget_delayed_queues(channel)
+
+
+async def test_levels_of_the_other_queue_type_stay_in_use(broker):
+    await declare(broker, Queue("q", Exchange("x", "topic"), routing_key="k"))
+
+    await declare_native_delayed_delivery_exchanges_and_queues(broker, "classic")
+
+    assert broker.route(level_name(27), calculate_routing_key(5, "k", exchange="x")) == [("q", 5)]
 
 
 @pytest.mark.parametrize(

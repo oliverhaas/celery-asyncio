@@ -226,6 +226,17 @@ The tasks wait in 28 queues, `celery_delayed_0` to `celery_delayed_27`, which th
 first worker or client that needs them creates. `celery purge` and
 `inspect scheduled` do not see the tasks in there. A worker remembers a revoked
 task for three hours, so a task that is due later runs although it was revoked.
+After a restart of RabbitMQ, a task can run some minutes late.
+
+The RabbitMQ user needs the configure, write and read permissions for the names
+that start with `celery_delayed`, and a limit on the queues of the virtual host
+needs room for 28 more. Where RabbitMQ refuses the queues, a warning in the log
+says why, and the workers hold the tasks. After a reconnect or 30 minutes, the
+next delayed task tries it again.
+
+With more than one topic exchange, a queue whose key starts with `#` or `*` can
+get a copy of the delayed tasks for another one of them. Such a task runs twice.
+Start the key with a word to prevent it.
 
 | Setting | Default | Description |
 |---------|---------|-------------|

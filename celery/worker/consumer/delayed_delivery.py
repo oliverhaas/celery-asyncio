@@ -25,7 +25,7 @@ class DelayedDelivery(bootsteps.StartStopStep):
     """Bootstep that has RabbitMQ hand delayed tasks to the queues of the app when they are due.
 
     Clients send tasks with a countdown or an ETA that way if the app has a
-    quorum queue. RabbitMQ drops such a task if no worker has bound its queue.
+    quorum queue. Those of Celery 5.x leave it to the worker to bind the queues.
     """
 
     requires = (Tasks,)
@@ -45,8 +45,9 @@ class DelayedDelivery(bootsteps.StartStopStep):
         try:
             await declare_native_delayed_delivery_exchanges_and_queues(c.connection, queue_type)
         except refused as exc:
-            # Declared with the other queue type, for example. That works as well.
-            logger.warning("Cannot declare the queues for delayed tasks, using those that exist: %r", exc)
+            # The clients find out as well, and send the tasks to their own queues.
+            c.app.amqp.warn_delays_refused(exc)
+            return
 
         queues = c.app.amqp.queues
         for queue in list(queues.values()):
@@ -57,4 +58,4 @@ class DelayedDelivery(bootsteps.StartStopStep):
             except refused as exc:
                 # A queue that is only routed to may not exist yet. Its own worker binds it.
                 level = logging.WARNING if queue.name in queues.consume_from else logging.DEBUG
-                logger.log(level, "Queue %r gets no delayed tasks: %r", queue.name, exc)
+                logger.log(level, "RabbitMQ holds no delayed tasks for queue %r: %r", queue.name, exc)

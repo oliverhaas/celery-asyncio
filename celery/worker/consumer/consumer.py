@@ -737,7 +737,10 @@ class Consumer:
                     await q.declare(channel)
                     if detect_quorum_queues(self.app, "amqp")[0]:
                         queue_type = self.app.conf.broker_native_delayed_delivery_queue_type
-                        await DelayedQueue(q, queue_type).declare(channel)
+                        try:
+                            await DelayedQueue(q, queue_type).declare(channel)
+                        except self.connection.refused_errors as exc:
+                            self.app.amqp.warn_delays_refused(exc)
             cset.add_queue(q)
             await cset.consume()
         except Exception:

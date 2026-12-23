@@ -11,9 +11,10 @@ arguments and the keys are those of kombu, so Celery 5.5 and later share the cha
 import asyncio
 import re
 import weakref
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from kombu.common import _declaration_key, _declared_on
+from kombu.common import _declaration_key
 from kombu.entity import Exchange, Queue
 from kombu.log import get_logger
 from kombu.transport.base import topic_match
@@ -28,6 +29,7 @@ __all__ = (
     "calculate_routing_key",
     "declare_native_delayed_delivery_exchanges_and_queues",
     "delayed_exchanges",
+    "forget_delayed_queues",
     "level_name",
     "split_routing_key",
 )
@@ -45,8 +47,21 @@ _delay_prefix_re = re.compile(rf"^(?:[01]\.){{{MAX_NUMBER_OF_BITS_TO_USE}}}")
 #: `low` also gets what is sent to `tasks.low`, and the task runs twice.
 _ANY_DELAY = "*." * MAX_NUMBER_OF_BITS_TO_USE
 
-#: Held while a channel declares, by its publishers that all found nothing.
-_declaring: weakref.WeakKeyDictionary[Any, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+class _Declared:
+    """What a channel has declared for delayed messages."""
+
+    __slots__ = ("incomplete", "lock", "queues")
+
+    def __init__(self) -> None:
+        self.queues: set[tuple] = set()
+        # Whether the broker has refused a message since, so that a level may be missing.
+        self.incomplete = False
+        # Held while the channel declares, by its publishers that all found nothing.
+        self.lock = asyncio.Lock()
+
+
+_declared: weakref.WeakKeyDictionary[Any, _Declared] = weakref.WeakKeyDictionary()
 
 
 def level_name(level: int, prefix: str | None = None) -> str:
@@ -65,7 +80,11 @@ async def declare_native_delayed_delivery_exchanges_and_queues(
     queue_type: str,
     prefix: str | None = None,
 ) -> None:
-    """Declare the exchanges and the queues that hold the messages, `queue_type` is classic or quorum."""
+    """Declare the exchanges and the queues that hold the messages, `queue_type` is classic or quorum.
+
+    Raises what the broker answers if it refuses, unless all of them exist
+    already: with the other queue type, for example, which works as well.
+    """
     if queue_type not in ("classic", "quorum"):
         raise ValueError(f"queue_type must be either classic or quorum, not {queue_type!r}")
     async with await connection.channel() as channel:
@@ -73,6 +92,27 @@ async def declare_native_delayed_delivery_exchanges_and_queues(
 
 
 async def _declare_levels(channel: Channel, queue_type: str, prefix: str | None = None) -> None:
+    transport: Any = channel._transport  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    delivery = _delivery_exchange(prefix)
+    queues: list[str] = []
+    try:
+        await _declare_each_level(channel, queue_type, prefix, queues)
+        # Last, so that whoever finds this one finds the others too.
+        await Exchange(delivery, type="topic").declare(channel)
+        await channel.exchange_bind(delivery, level_name(0, prefix), f"{'*.' * MAX_LEVEL}0.#")
+    except transport.refused_errors as exc:
+        try:
+            await Exchange(delivery, type="topic", passive=True).declare(channel)
+        except transport.refused_errors:
+            # No message is in levels that were never finished, and the queues
+            # may be the last ones that the virtual host has room for.
+            for name in queues:
+                await channel.queue_delete(name)
+            raise exc from None
+        logger.info("Using the queues for delayed messages that exist, they cannot be declared again: %r", exc)
+
+
+async def _declare_each_level(channel: Channel, queue_type: str, prefix: str | None, queues: list[str]) -> None:
     next_name = _delivery_exchange(prefix)
     for level in range(MAX_NUMBER_OF_BITS_TO_USE):
         name = level_name(level, prefix)
@@ -85,15 +125,14 @@ async def _declare_levels(channel: Channel, queue_type: str, prefix: str | None 
         if queue_type == "quorum":
             queue_arguments["x-dead-letter-strategy"] = "at-least-once"
         higher_bits = "*." * (MAX_LEVEL - level)
-        await Exchange(name, type="topic").declare(channel)
+        # The queue first, which may be refused: an exchange without one drops the messages.
         await Queue(name, queue_arguments=queue_arguments).declare(channel)
+        queues.append(name)
+        await Exchange(name, type="topic").declare(channel)
         await channel.queue_bind(name, name, f"{higher_bits}1.#")
         if level:
             await channel.exchange_bind(next_name, name, f"{higher_bits}0.#")
         next_name = name
-    # Last, so that whoever finds this one finds the others too.
-    await Exchange(_delivery_exchange(prefix), type="topic").declare(channel)
-    await channel.exchange_bind(_delivery_exchange(prefix), level_name(0, prefix), f"{'*.' * MAX_LEVEL}0.#")
 
 
 def calculate_routing_key(countdown: int, routing_key: str, exchange: str | None = None) -> str:
@@ -189,24 +228,42 @@ class DelayedQueue:
         return f"<{type(self).__name__}: {self.queue!r}>"
 
     async def declare(self, channel: Channel) -> None:
-        """Bind the queue, once per channel, and declare the levels if they are missing."""
-        declared: Any = _declared_on(channel)
-        key = ("delayed", _declaration_key(self.queue))
-        if key in declared:
+        """Bind the queue, once per channel, and declare the levels if they are missing.
+
+        Raises what the broker answers if it refuses: then no message may be sent.
+        """
+        declared = _declared.setdefault(channel, _Declared())
+        key = _declaration_key(self.queue)
+        if key in declared.queues:
             return
-        async with _declaring.setdefault(channel, asyncio.Lock()):
-            if key in declared:
+        async with declared.lock:
+            if key in declared.queues:
                 return
             transport: Any = channel._transport  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
-            try:
+            complete = False
+            with suppress(transport.refused_errors):
+                # Also when a level is missing: it fails at once on a channel that is closed by now.
+                await Exchange(level_name(MAX_LEVEL), type="topic", passive=True).declare(channel)
                 await _bind_queue(channel, self.queue)
-            except transport.refused_errors:
-                try:
-                    # On its own channel: this one would declare all of it again on each reconnect.
-                    async with await transport.create_channel() as own_channel:
-                        await _declare_levels(own_channel, self.queue_type)
-                    await _bind_queue(channel, self.queue)
-                except transport.refused_errors as exc:
-                    # Celery 5.x leaves this to the worker, which may have done it.
-                    logger.warning("Cannot set up the delayed delivery for queue %r: %r", self.queue.name, exc)
-            declared.add(key)
+                complete = not declared.incomplete
+            if not complete:
+                # On its own channel: this one would declare all of it again on each reconnect.
+                async with await transport.create_channel() as own_channel:
+                    await _declare_levels(own_channel, self.queue_type)
+                await _bind_queue(channel, self.queue)
+                declared.incomplete = False
+            declared.queues.add(key)
+
+
+def forget_delayed_queues(channel: Channel) -> bool:
+    """Have the next delayed message declare the levels again, after the broker refused one.
+
+    Somebody may have deleted them. Returns False if the channel could never
+    declare them, so that another try is of no use.
+    """
+    declared = _declared.get(channel)
+    if declared is None or not (declared.queues or declared.incomplete):
+        return False
+    declared.queues.clear()
+    declared.incomplete = True
+    return True

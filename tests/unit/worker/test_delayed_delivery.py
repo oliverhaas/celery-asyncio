@@ -63,24 +63,24 @@ async def test_a_queue_that_is_new_exists_before_it_is_bound(consumer, broker):
     assert [call[0] for call in steps.mock_calls] == ["declare", "bind", "bind"]
 
 
-async def test_binds_the_queues_of_the_app(consumer, broker):
+async def test_what_the_broker_refuses_does_not_keep_the_other_queues_from_their_tasks(consumer, broker, caplog):
     consumer.app.conf.broker_native_delayed_delivery_queue_type = "classic"
+    broker.bind.side_effect = [Refused("no such queue"), None]
 
     await DelayedDelivery(consumer).start(consumer)
 
     broker.declare.assert_awaited_once_with(consumer.connection, "classic")
     assert bound(broker) == ["first", "second"]
+    assert "no delayed tasks for queue 'first'" in caplog.text
 
 
-async def test_what_the_broker_refuses_does_not_keep_the_other_queues_from_their_tasks(consumer, broker, caplog):
-    broker.declare.side_effect = Refused("another queue type")
-    broker.bind.side_effect = [Refused("no such queue"), None]
+async def test_a_worker_starts_where_the_broker_refuses_to_hold_tasks(consumer, broker, caplog):
+    broker.declare.side_effect = Refused("queue limit is reached")
 
     await DelayedDelivery(consumer).start(consumer)
 
-    assert bound(broker) == ["first", "second"]
-    assert "another queue type" in caplog.text
-    assert "'first' gets no delayed tasks" in caplog.text
+    assert "workers hold them" in caplog.text
+    assert "queue limit is reached" in caplog.text
 
 
 async def test_a_lost_connection_restarts_the_consumer(consumer, broker):

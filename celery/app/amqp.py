@@ -8,6 +8,7 @@ from collections import namedtuple
 from collections.abc import Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from functools import partial
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from kombu import Connection, Consumer, Exchange, Producer, Queue
@@ -18,6 +19,7 @@ from kombu.transport.native_delayed_delivery import (
     DelayedQueue,
     calculate_routing_key,
     delayed_exchanges,
+    forget_delayed_queues,
     level_name,
     split_routing_key,
 )
@@ -46,6 +48,9 @@ _callback_publish_retry: ContextVar[bool] = ContextVar("callback_publish_retry",
 
 #: The retries such a publish gets when its retry policy sets no limit.
 _CALLBACK_PUBLISH_MAX_RETRIES = 3
+
+#: Seconds until a broker that refused to hold delayed tasks is asked again, which it also is after a reconnect.
+_DELAYS_REFUSED_FOR = 1800.0
 
 
 def _eta_timestamp(eta):
@@ -337,6 +342,9 @@ class AMQP:
         }
         self.app._conf.bind_to(self._handle_conf_update)
         self._event_dispatchers = WeakKeyDictionary()
+        # Until when the workers hold the delayed tasks sent on a connection.
+        self._delays_refused = WeakKeyDictionary()
+        self._next_refusal_warning = 0.0
 
     @cached_property
     def create_task_message(self):
@@ -732,23 +740,27 @@ class AMQP:
                         # a retry is not known here, that of a Broadcast is not the one to declare.
                         declarations += [q.exchange for q in (queue, *queues.values()) if _is_bound_to(q, exname)][:1]
 
-                # The signals and the event name the exchange that the task is for.
-                target, target_key, delayed_queues = amqp._delay_natively(
-                    producer, exchange, routing_key, properties.get("eta")
-                )
-                await producer.publish(
+                send = partial(
+                    producer.publish,
                     body,
-                    exchange=target,
-                    routing_key=target_key,
                     serializer=serializer or default_serializer,
                     compression=compression or default_compressor,
                     retry=retry,
                     retry_policy=_rp,
                     delivery_mode=delivery_mode,
                     headers=headers2,
-                    declare=[*declarations, *delayed_queues],
                     **properties,
                 )
+                # The signals and the event name the exchange that the task is for.
+                delayed = amqp._delay_natively(producer, exchange, routing_key, properties.get("eta"))
+                refusal = None
+                if delayed:
+                    refusal = await amqp._publish_delayed(producer, send, declarations, *delayed)
+                if refusal or not delayed:
+                    await send(exchange=exchange, routing_key=routing_key, declare=declarations)
+                if refusal:
+                    # Only now: with a queue of its own that is refused, the task has failed again.
+                    amqp._leave_delays_to_workers(producer, refusal)
                 if sent_event:
                     evd = event_dispatcher or amqp._event_dispatcher
                     exname = exchange
@@ -791,26 +803,69 @@ class AMQP:
         published()
 
     def _delay_natively(self, producer, exchange, routing_key, eta):
-        """Return where to send a task, so that RabbitMQ holds it until the last second before `eta`.
+        """Return the key and the queues for a task that RabbitMQ can hold until the last second before `eta`.
 
-        And what to declare for that. As Celery 5.x only with a quorum queue,
-        and not through a direct exchange: there the worker holds the task.
+        None if the worker has to: as in Celery 5.x without a quorum queue, and
+        for a direct exchange. Also after RabbitMQ has refused to.
         """
         delay = int(eta - time.time()) if eta is not None else 0
         name = getattr(exchange, "name", exchange)
-        driver_type = getattr(producer.connection, "driver_type", None)
-        if delay >= 1 and name and detect_quorum_queues(self.app, driver_type)[0]:
-            queues = [
-                queue
-                for queue in list(self.queues.values())
-                if not isinstance(queue, Broadcast) and name in delayed_exchanges(queue, routing_key)
-            ]
-            key = calculate_routing_key(delay, routing_key, name)
-            if queues and len(key.encode()) <= MAX_ROUTING_KEY_BYTES:
-                queue_type = self.app.conf.broker_native_delayed_delivery_queue_type
-                declare = [entity for queue in queues for entity in (queue, DelayedQueue(queue, queue_type))]
-                return level_name(MAX_LEVEL), key, declare
-        return exchange, routing_key, []
+        if delay < 1 or not name or not routing_key:
+            return None
+        connection = producer.connection
+        if not detect_quorum_queues(self.app, getattr(connection, "driver_type", None))[0]:
+            return None
+        session = connection._session
+        if session is not None and time.monotonic() < self._delays_refused.get(session, 0.0):
+            return None
+        queues = [
+            queue
+            for queue in list(self.queues.values())
+            if not isinstance(queue, Broadcast) and name in delayed_exchanges(queue, routing_key)
+        ]
+        key = calculate_routing_key(delay, routing_key, name)
+        return (key, queues) if queues and len(key.encode()) <= MAX_ROUTING_KEY_BYTES else None
+
+    async def _publish_delayed(self, producer, publish, declarations, key, queues):
+        """Have RabbitMQ hold a task, or return the error with which it refused to."""
+        queue_type = self.app.conf.broker_native_delayed_delivery_queue_type
+        declare = [*declarations, *(entity for queue in queues for entity in (queue, DelayedQueue(queue, queue_type)))]
+        # Mandatory, as RabbitMQ drops a task without a word where one of its queues is missing.
+        publish = partial(publish, exchange=level_name(MAX_LEVEL), routing_key=key, declare=declare, mandatory=True)
+        refused_errors = producer.connection.refused_errors
+        try:
+            await publish()
+        except refused_errors as exc:
+            if not forget_delayed_queues(producer.channel):
+                return exc
+        else:
+            return None
+        # They were there before, so somebody may have deleted them.
+        try:
+            await publish()
+        except refused_errors as exc:
+            return exc
+        return None
+
+    def _leave_delays_to_workers(self, producer, refusal):
+        """Send no delayed tasks through RabbitMQ for a while, which has refused one."""
+        session = producer.connection._session
+        if session is not None:
+            self._delays_refused[session] = time.monotonic() + _DELAYS_REFUSED_FOR
+        self.warn_delays_refused(refusal)
+
+    def warn_delays_refused(self, refusal):
+        """Log that RabbitMQ holds no delayed tasks, once for all connections and queues that find out."""
+        now = time.monotonic()
+        if now >= self._next_refusal_warning:
+            self._next_refusal_warning = now + _DELAYS_REFUSED_FOR
+            logger.warning(
+                "RabbitMQ refuses to hold delayed tasks, so the workers hold them until they are due. "
+                "It needs the permission and the room for the queues %s to %s: %s",
+                level_name(0),
+                level_name(MAX_LEVEL),
+                refusal,
+            )
 
     def sent_to(self, exchange, routing_key):
         """Return the exchange and the key that a task was sent to which RabbitMQ held."""

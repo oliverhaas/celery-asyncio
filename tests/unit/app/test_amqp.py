@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from kombu import Connection, Exchange, Queue
 from kombu.common import Broadcast
+from kombu.exceptions import ChannelError
 from kombu.transport.native_delayed_delivery import DelayedQueue, calculate_routing_key
 
 from celery import signals, uuid
@@ -696,9 +697,10 @@ class test_native_delayed_delivery(test_AMQP_Base):
 
     QUORUM: ClassVar = {"x-queue-type": "quorum"}
 
-    async def _publish(self, driver_type="amqp", countdown=60, **options):
-        prod = self.producer()
+    async def _publish(self, driver_type="amqp", countdown=60, producer=None, **options):
+        prod = producer or self.producer()
         prod.connection.driver_type = driver_type
+        prod.connection.refused_errors = (ChannelError,)
         message = self.app.amqp.as_task_v2(uuid(), "foo", countdown=countdown, create_sent_event=True)
         options.setdefault("event_dispatcher", Mock())
         await self.app.amqp.asend_task_message(prod, "foo", message, retry=False, **options)
@@ -751,6 +753,7 @@ class test_native_delayed_delivery(test_AMQP_Base):
             ({"arguments": None}, {}),
             ({"exchange_type": "direct", "routing_key": "tasks.low"}, {}),
             ({"exchange_type": "headers"}, {}),
+            ({"exchange_type": "fanout"}, {"routing_key": "", "exchange_type": "fanout"}),
         ],
     )
     async def test_any_other_task_goes_to_its_exchange(self, queues, options):
@@ -768,6 +771,28 @@ class test_native_delayed_delivery(test_AMQP_Base):
         published = await self._publish(exchange="everyone", routing_key="x")
 
         assert published["exchange"] == "everyone"
+
+    async def test_the_workers_hold_what_the_broker_refuses_to(self, caplog):
+        self._queues()
+        prod = self.producer()
+        prod.publish.side_effect = [ChannelError("no permission"), None, None]
+
+        for _ in range(2):
+            await self._publish(producer=prod, exchange="tasks", routing_key="tasks.low")
+
+        sent_to = [call.kwargs["exchange"] for call in prod.publish.await_args_list]
+        assert sent_to == ["celery_delayed_27", "tasks", "tasks"]
+        assert [record.args[-1].args for record in caplog.records] == [("no permission",)]
+
+    async def test_a_task_that_may_have_been_sent_is_not_sent_a_second_way(self):
+        self._queues()
+        prod = self.producer()
+        prod.publish.side_effect = ConnectionResetError
+
+        with pytest.raises(ConnectionResetError):
+            await self._publish(producer=prod, exchange="tasks", routing_key="tasks.low")
+
+        assert prod.publish.await_count == 1
 
 
 class test_as_task_v2(test_AMQP_Base):
