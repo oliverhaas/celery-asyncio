@@ -680,6 +680,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#slow-tasks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Slow tasks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#available-fixtures" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1181,6 +1192,95 @@
   
   
   
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compatibility Tests
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
     <li class="md-nav__item">
       <a href="../../reference/changelog/" class="md-nav__link">
         
@@ -1266,6 +1366,17 @@
     <span class="md-ellipsis">
       
         One worker for the whole session
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#slow-tasks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Slow tasks
       
     </span>
   </a>
@@ -1364,6 +1475,9 @@ its strategy table, so call <code>reload()</code> before dispatching:</p>
 </span></code></pre></div>
 <p>Without the <code>reload()</code> the worker answers with
 <code>Received unregistered task of type 'add'</code> and the result never arrives.</p>
+<p>A task of another <code>Celery()</code> app is sent to the broker of that app, so the
+fixture worker does not get it. Declare it with <code>@shared_task</code>, or define it on
+<code>celery_app</code>.</p>
 <p>For tasks that live in a module, name the module in <code>celery_includes</code> instead.
 The fixture imports it before the worker starts, so no <code>reload()</code> is needed:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nd">@pytest</span><span class="o">.</span><span class="n">fixture</span><span class="p">(</span><span class="n">scope</span><span class="o">=</span><span class="s2">"session"</span><span class="p">)</span>
@@ -1387,6 +1501,14 @@ run instead. They read the same <code>celery_config</code>, <code>celery_include
 <code>celery_worker_parameters</code> fixtures, all of which are session-scoped already.
 Tasks have to be registered on <code>celery_session_app</code>, not on <code>celery_app</code>: the
 two are different instances.</p>
+<h2 id="slow-tasks">Slow tasks<a class="headerlink" href="#slow-tasks" title="Permanent link">&para;</a></h2>
+<p>The fixtures raise a <code>RuntimeError</code> when the worker has not stopped after 10
+seconds, for example because a task still runs. Give it more time with
+<code>celery_worker_parameters</code>:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nd">@pytest</span><span class="o">.</span><span class="n">fixture</span><span class="p">(</span><span class="n">scope</span><span class="o">=</span><span class="s2">"session"</span><span class="p">)</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">celery_worker_parameters</span><span class="p">():</span>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="k">return</span> <span class="p">{</span><span class="s2">"shutdown_timeout"</span><span class="p">:</span> <span class="mf">30.0</span><span class="p">}</span>
+</span></code></pre></div>
 <h2 id="available-fixtures">Available fixtures<a class="headerlink" href="#available-fixtures" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -1464,10 +1586,10 @@ two are different instances.</p>
 <h2 id="without-the-fixtures">Without the fixtures<a class="headerlink" href="#without-the-fixtures" title="Permanent link">&para;</a></h2>
 <p><code>celery.contrib.testing.worker.start_worker</code> is the context manager the fixtures
 are built on, for tests that need to control when the worker runs:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">celery.contrib.testing.worker</span><span class="w"> </span><span class="kn">import</span> <span class="n">start_worker</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="k">with</span> <span class="n">start_worker</span><span class="p">(</span><span class="n">app</span><span class="p">,</span> <span class="n">perform_ping_check</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
-</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="k">assert</span> <span class="n">add</span><span class="o">.</span><span class="n">delay</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="mi">10</span><span class="p">)</span> <span class="o">==</span> <span class="mi">5</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">celery.contrib.testing.worker</span><span class="w"> </span><span class="kn">import</span> <span class="n">start_worker</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="k">with</span> <span class="n">start_worker</span><span class="p">(</span><span class="n">app</span><span class="p">,</span> <span class="n">perform_ping_check</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="k">assert</span> <span class="n">add</span><span class="o">.</span><span class="n">delay</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">timeout</span><span class="o">=</span><span class="mi">10</span><span class="p">)</span> <span class="o">==</span> <span class="mi">5</span>
 </span></code></pre></div>
 
 

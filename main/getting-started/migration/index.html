@@ -558,6 +558,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#quorum-queues-and-delayed-tasks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quorum queues and delayed tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#removed-worker-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -592,6 +603,67 @@
       
     </span>
   </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#behaviour-that-differs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Behaviour that differs
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Behaviour that differs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks-and-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks and results
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#signatures-and-canvases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Signatures and canvases
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#settings-and-schedules" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Settings and schedules
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#messages-workers-and-commands" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Messages, workers and commands
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1281,6 +1353,95 @@
   
   
   
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../development/compatibility/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compatibility Tests
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
     <li class="md-nav__item">
       <a href="../../reference/changelog/" class="md-nav__link">
         
@@ -1424,6 +1585,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#quorum-queues-and-delayed-tasks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quorum queues and delayed tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#removed-worker-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1458,6 +1630,67 @@
       
     </span>
   </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#behaviour-that-differs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Behaviour that differs
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Behaviour that differs">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks-and-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks and results
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#signatures-and-canvases" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Signatures and canvases
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#settings-and-schedules" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Settings and schedules
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#messages-workers-and-commands" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Messages, workers and commands
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1551,12 +1784,12 @@ and concurrency model are completely different from upstream Celery.</p>
 <tr>
 <td>Transport</td>
 <td>AMQP, Redis, SQS, ...</td>
-<td>Valkey/Redis, AMQP, Memory, Filesystem</td>
+<td>Valkey/Redis, AMQP, PostgreSQL, Memory, Filesystem</td>
 </tr>
 <tr>
 <td>Result backend</td>
 <td>Redis, DB, memcached, ...</td>
-<td>Valkey/Redis, Filesystem</td>
+<td>Valkey/Redis, PostgreSQL, Filesystem</td>
 </tr>
 <tr>
 <td>Dependencies</td>
@@ -1627,6 +1860,10 @@ AMQP libraries are gone, so <code>pyamqp://</code> and <code>librabbitmq://</cod
 <td>Valkey or Redis</td>
 </tr>
 <tr>
+<td><code>postgresql://</code>, <code>postgres://</code>, <code>postgresql+psycopg://</code></td>
+<td>PostgreSQL</td>
+</tr>
+<tr>
 <td><code>filesystem://</code></td>
 <td>a directory of message files</td>
 </tr>
@@ -1645,9 +1882,11 @@ AMQP libraries are gone, so <code>pyamqp://</code> and <code>librabbitmq://</cod
 <li><code>worker_autoscaler</code>, with the rest of autoscaling. The asyncio pool has no
   <code>grow()</code> or <code>shrink()</code>, so there was nothing for an autoscaler to drive</li>
 <li>The prefork settings <code>worker_timer</code>, <code>worker_timer_precision</code>,
-  <code>worker_pool_putlocks</code>, <code>worker_lost_wait</code>, <code>worker_proc_alive_timeout</code> and
-  <code>worker_eta_task_limit</code>, and <code>worker_agent</code>, which named a class nothing
-  loaded</li>
+  <code>worker_pool_putlocks</code>, <code>worker_lost_wait</code> and <code>worker_proc_alive_timeout</code>,
+  and <code>worker_agent</code>, which named a class nothing loaded</li>
+<li><code>worker_eta_task_limit</code>, which limits how many tasks with a <code>countdown</code> or an
+  <code>eta</code> one worker holds until they are due. The worker here holds them without
+  a limit</li>
 <li><code>worker_detect_quorum_queues</code> and <code>worker_disable_prefetch</code></li>
 <li>The broker settings the URL carries: <code>broker_port</code>, <code>broker_user</code>,
   <code>broker_password</code>, <code>broker_vhost</code>, <code>broker_login_method</code>,
@@ -1682,6 +1921,24 @@ always expand to <code>0</code> and to the empty string.</p>
 <p>While Celery 5.x and celery-asyncio workers run side by side on RabbitMQ, start
 the 5.x ones with <code>--without-gossip</code>. A <code>Signature.election()</code> can otherwise
 crash them with an <code>IndexError</code>; with the option it only logs an error there.</p>
+<h3 id="quorum-queues-and-delayed-tasks">Quorum queues and delayed tasks<a class="headerlink" href="#quorum-queues-and-delayed-tasks" title="Permanent link">&para;</a></h3>
+<div class="admonition warning">
+<p class="admonition-title">Move the clients before the workers</p>
+<p>A Celery 5.5 or later client sends a task with a <code>countdown</code> or an <code>eta</code>
+for a quorum queue through the exchange <code>celery_delayed_27</code>, unless the
+exchange of the queue is <code>direct</code>. The Celery 5.x workers declare that
+exchange and bind their queues to it, and celery-asyncio workers do not.
+When no 5.x worker ever bound the queue, RabbitMQ drops the task: that
+send raises no error, no worker logs anything, and the result stays
+<code>PENDING</code>. When the exchange does not exist either, a later send of the
+client, also of another task, raises <code>NOT_FOUND</code>.</p>
+</div>
+<p>Move the clients to celery-asyncio first, or keep a <code>direct</code> exchange, which is
+the default.</p>
+<p>In the other direction the task arrives, but celery-asyncio sends it to the
+queue at once, and the worker holds it until it is due. A Celery 5.7 worker
+does not raise its prefetch count for such tasks on a quorum queue. A few of
+them fill its prefetch, and the other tasks wait until the first one is due.</p>
 <h3 id="removed-worker-options">Removed worker options<a class="headerlink" href="#removed-worker-options" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>-O</code> / <code>--optimization</code>: the <code>fair</code> profile only ever described the prefork
@@ -1709,6 +1966,65 @@ crash them with an <code>IndexError</code>; with the option it only logs an erro
 </span></code></pre></div>
 <p>The result backend supports native async operations (<code>aget_task_meta()</code>,
 <code>astore_result()</code>, etc.) using the async Redis client.</p>
+<h2 id="behaviour-that-differs">Behaviour that differs<a class="headerlink" href="#behaviour-that-differs" title="Permanent link">&para;</a></h2>
+<h3 id="tasks-and-results">Tasks and results<a class="headerlink" href="#tasks-and-results" title="Permanent link">&para;</a></h3>
+<ul>
+<li>A <code>task_prerun</code> receiver that raises <code>Reject</code>, <code>Ignore</code> or <code>Retry</code> stops the
+  task. Celery only logs the exception and runs the task</li>
+<li><code>on_failure</code> and <code>after_return</code> also run when <code>task_eager_propagates</code> or
+  <code>apply(throw=True)</code> raises the error of the task to the caller</li>
+<li>A task with positional-only arguments refuses them as keywords when it is
+  sent. In Celery it fails in the worker</li>
+<li><code>self.request.children</code> stays empty in a task that ignores its result</li>
+<li><code>EagerResult.get()</code> works inside a task. Celery raises a <code>RuntimeError</code> in a
+  worker. <code>EagerResult.exists()</code> works too</li>
+<li><code>result.get(callback=f, propagate=False)</code> also calls <code>f</code> for a result that is
+  already known</li>
+</ul>
+<h3 id="signatures-and-canvases">Signatures and canvases<a class="headerlink" href="#signatures-and-canvases" title="Permanent link">&para;</a></h3>
+<ul>
+<li>Sending a signature does not change it. A chain that is sent twice gets a new
+  id each time</li>
+<li>Signatures that are made from the same dict or list do not share arguments,
+  options or tasks. <code>clone()</code> of a group also copies the tasks, into a list</li>
+<li><code>clone(args, kwargs)</code> of a chain gives the arguments to the tasks that run
+  first, and so does sending a chain that begins with a group. Celery loses them</li>
+<li>An option of <code>None</code> does not replace the one that is set on the canvas, and
+  the options from <code>chunks(...).set()</code> are used</li>
+<li><code>group.apply_async(link_error=...)</code> works, <code>chord.stamp(key="value")</code> also
+  stamps the body, and a chord with an empty header waits for its <code>countdown</code></li>
+<li>The messages of a chord also hold <code>chord_size</code>. Celery reads this key too, so
+  workers of both versions can share a chord</li>
+<li><code>fallback_chord_unlock()</code> of a result backend takes <code>countdown</code> as one of its
+  <code>**kwargs</code> and passes it on</li>
+</ul>
+<h3 id="settings-and-schedules">Settings and schedules<a class="headerlink" href="#settings-and-schedules" title="Permanent link">&para;</a></h3>
+<ul>
+<li><code>acks_on_failure_or_timeout</code> in <code>task_annotations</code> applies to failures and to
+  timeouts. Celery 5.7 ignores it there</li>
+<li><code>task_default_priority</code> also applies to <code>send_task()</code> with a name that the
+  sending process does not know</li>
+<li><code>strict_typing</code> can be set in the configuration too. In Celery it is only an
+  argument of the app</li>
+<li>The patterns in <code>task_routes</code> can use <code>?</code> and <code>[...]</code>, and
+  <code>app.conf.task_routes = ...</code> also works after the first message</li>
+<li><code>crontab</code> refuses an expression of which it would drop a part, such as
+  <code>"10-20-30"</code>. Celery reads that as <code>"10-20"</code>. <code>crontab(minute=None)</code> and
+  <code>day_of_week="mon, wed"</code> work</li>
+<li>Beat goes on when the clock of the host is set back while it runs. The beat of
+  Celery sends nothing until the clock has caught up</li>
+</ul>
+<h3 id="messages-workers-and-commands">Messages, workers and commands<a class="headerlink" href="#messages-workers-and-commands" title="Permanent link">&para;</a></h3>
+<ul>
+<li>A content type can have a charset, a gzip body can come from any program, and
+  <code>Queue.from_dict()</code> keeps the options of an <code>Exchange</code></li>
+<li><code>Connection.as_uri()</code> shows the virtual host as it was written, so <code>%2F</code> stays
+  <code>%2F</code></li>
+<li>Workers also look for each other at start (mingle) on Valkey and PostgreSQL</li>
+<li><code>celery purge</code> has a space after <code>WARNING:</code>, and
+  <code>beat.cron_starting_deadline=60</code> after <code>--</code> on the command line is read as a
+  number. Celery raises a <code>KeyError</code></li>
+</ul>
 <h2 id="monitoring-with-flower">Monitoring with Flower<a class="headerlink" href="#monitoring-with-flower" title="Permanent link">&para;</a></h2>
 <p>Flower works, but has to be installed with <code>--no-deps</code>: it requires upstream
 <code>celery</code> from PyPI, which would install over the <code>celery</code> package this
@@ -1731,7 +2047,9 @@ so install the two together:</p>
 <li>billiard, no longer needed (no forking)</li>
 <li>vine, promises replaced by asyncio futures</li>
 <li>SQS, Zookeeper, Consul transports, not yet ported</li>
-<li>Database, Memcached, S3 result backends, not yet ported</li>
+<li>The result backends for SQLAlchemy databases (<code>db+...</code>), Memcached, MongoDB,
+  Elasticsearch, Cassandra, Couchbase, CouchDB, DynamoDB, Cosmos DB, ArangoDB,
+  Riak, Consul, Azure Block Blob, Google Cloud Storage and S3, not yet ported</li>
 </ul>
 <h2 id="whats-new">What's new<a class="headerlink" href="#whats-new" title="Permanent link">&para;</a></h2>
 <ul>
