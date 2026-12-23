@@ -544,6 +544,18 @@ tasks and logs a warning, and answers `inspect` and `control` once the queue is
 free. A second worker with the same node name waits in the same way, so give
 each worker its own name with `-n`.
 
+## Beat
+
+`celery beat` marks an entry of the schedule as run when the broker has taken its
+message. While the broker is away the entry stays due, also in the schedule file,
+and beat tries it again within 10 seconds, so a daily task does not wait for the
+next day. However long the outage was, the entry then runs once. One publish may
+take 30 seconds. A broker that does not answer in that time counts as away.
+
+An outage can also hide that a message did arrive, and a beat that is killed right
+after a publish does not know about it at the next start. Such a run is sent a
+second time.
+
 ## Beat remote control
 
 | Setting | CLI flag | Default | Description |

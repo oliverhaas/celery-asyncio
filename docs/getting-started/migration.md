@@ -374,6 +374,10 @@ await result.aget(timeout=10)
   [`crontab`](../reference/schedules.md)
 - Beat goes on when the clock of the host is set back while it runs. The beat of
   Celery sends nothing until the clock has caught up
+- A task that falls due while the broker is away is sent when the broker is back. The
+  beat of Celery waits only for its first connection, and later loses such a run. It
+  also ends after `broker_connection_max_retries` attempts, which ours does not. See
+  [Beat](../user-guide/configuration.md#beat)
 
 ### Messages, workers and commands
 

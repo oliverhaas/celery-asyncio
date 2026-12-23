@@ -4,6 +4,7 @@
 
 import annotationlib
 import asyncio
+import concurrent.futures
 import functools
 import importlib
 import inspect
@@ -119,6 +120,9 @@ logger = get_logger(__name__)
 #: `send_task` needs the difference so that an explicit ``expires=None`` can
 #: clear a default merged in from the task's own options (upstream fbd01579c).
 _OMITTED = object()
+
+#: Seconds that a synchronous publish may take, which beat sets for what it sends. None for no limit.
+publish_timeout: ContextVar[float | None] = ContextVar("publish_timeout", default=None)
 
 
 def _resolve_exec_option(explicit, options, key):
@@ -1337,9 +1341,21 @@ class Celery:
         if loop is not None and loop.is_running():
             # The producer or the connection given to asend_task() only works on its loop.
             asyncio.run_coroutine_threadsafe(coro, loop).result()
-        else:
+        elif (timeout := publish_timeout.get()) is None:
             runner.run(coro)
+        else:
+            self._run_publish(coro, runner.loop, timeout)
         published()
+
+    def _run_publish(self, publish, loop, timeout):
+        """Run `publish` on `loop`, waiting for its end for at most `timeout` seconds."""
+        future = asyncio.run_coroutine_threadsafe(publish, loop)
+        concurrent.futures.wait([future], timeout)
+        if future.done():
+            return future.result()
+        future.cancel()
+        self._abandon_async_connection(loop)
+        raise TimeoutError(f"no answer within {timeout} seconds")
 
     def send_task(
         self,
@@ -1927,6 +1943,17 @@ class Celery:
             await connection.close()
 
         self._async_connection_guards[loop] = close_with_loop(loop, close)
+
+    def _abandon_async_connection(self, loop):
+        """Give up the connection of `loop`, whose broker does not answer.
+
+        It may still deliver what was sent over it, so sending more there would
+        send the same message once per attempt.
+        """
+        connection = self._async_connections.pop(loop, None)
+        if connection is not None:
+            # Not waited for: over AMQP it ends when the broker answers again or the heartbeat fails.
+            asyncio.run_coroutine_threadsafe(connection.close(), loop)
 
     async def ensure_async_connection(self):
         """Return this loop's broker connection, connected."""

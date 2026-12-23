@@ -1,3 +1,5 @@
+import asyncio
+import concurrent.futures
 import dbm
 import errno
 import heapq
@@ -160,6 +162,18 @@ class mScheduler(beat.Scheduler):
 class mSchedulerSchedulingError(mScheduler):
     def send_task(self, *args, **kwargs):
         raise beat.SchedulingError("Could not apply task")
+
+
+class BrokenBrokerScheduler(mScheduler):
+    failure = None
+
+    def send_task(self, name=None, *args, **kwargs):
+        if self.failure is not None:
+            raise self.failure
+        return super().send_task(name, *args, **kwargs)
+
+    def names_sent(self):
+        return [message["name"] for message in self.sent]
 
 
 class mSchedulerRuntimeError(mScheduler):
@@ -411,6 +425,122 @@ class test_Scheduler:
         scheduler.add(name="test_due_tick_SchedulingError", schedule=always_due)
         assert scheduler.tick() == 0
         error.assert_called()
+
+    def overdue(self, scheduler_cls=BrokenBrokerScheduler, **kwargs):
+        scheduler = scheduler_cls(app=self.app, **kwargs)
+        yesterday = datetime.now(UTC) - timedelta(days=1, minutes=1)
+        for name in ("daily", "weekly"):
+            scheduler.add(name=name, task=name, schedule=timedelta(days=1), last_run_at=yesterday)
+        return scheduler
+
+    @pytest.mark.celery(broker_url="redis://")
+    @pytest.mark.parametrize(
+        "failure", [ConnectionRefusedError("refused"), TimeoutError("silent"), concurrent.futures.CancelledError()]
+    )
+    def test_a_run_stays_due_until_the_broker_takes_it(self, failure, monkeypatch):
+        scheduler = self.overdue()
+        scheduler.failure = failure
+        assert [scheduler.tick(), scheduler.tick()] == [0, 0]
+        assert 5 < scheduler.tick() <= 10
+        assert {entry.total_run_count for entry in scheduler.schedule.values()} == {0}
+
+        scheduler.failure = None
+        later = time.time() + 11
+        monkeypatch.setattr(scheduler, "_when", lambda entry, delay: later + delay)
+        assert [scheduler.tick(), scheduler.tick()] == [0, 0]
+        assert scheduler.tick() > 0
+        assert sorted(scheduler.names_sent()) == ["daily", "weekly"]
+        assert {entry.total_run_count for entry in scheduler.schedule.values()} == {1}
+
+    def test_a_run_that_can_never_be_sent_waits_for_its_next_time(self):
+        def missing_file():
+            raise FileNotFoundError("report.csv")
+
+        scheduler = mScheduler(app=self.app)
+        scheduler.add(name="unreadable", task="t", schedule=always_due, args=(BeatLazyFunc(missing_file),))
+        scheduler.tick()
+        assert scheduler.schedule["unreadable"].total_run_count == 1
+
+    @pytest.mark.celery(broker_url="redis://")
+    def test_the_error_of_an_eager_task_is_not_taken_for_the_broker(self):
+        self.app.conf.task_always_eager = True
+        scheduler = self.overdue()
+        scheduler.failure = ConnectionResetError("raised by the task")
+        scheduler.tick()
+        assert sorted(entry.total_run_count for entry in scheduler.schedule.values()) == [0, 1]
+
+    @pytest.mark.parametrize("sync_every", [0, 1])
+    def test_a_run_is_stored_once_it_was_sent(self, sync_every, tmp_path):
+        class Persistent(BrokenBrokerScheduler, beat.PersistentScheduler):
+            stop = False
+
+            def send_task(self, *args, **kwargs):
+                if self.stop:
+                    self.close()
+                    raise SystemExit
+                return super().send_task(*args, **kwargs)
+
+        def open_schedule():
+            return Persistent(
+                app=self.app, schedule_filename=str(tmp_path / "schedule"), sync_every_tasks=sync_every, lazy=True
+            )
+
+        self.app.set_current()
+        self.app.conf.result_expires = None
+        self.app.conf.beat_schedule = {"daily": {"task": "daily", "schedule": timedelta(days=1)}}
+        first = open_schedule()
+        first.setup_schedule()
+        first.schedule["daily"].last_run_at -= timedelta(days=2)
+        first.stop = True
+        with pytest.raises(SystemExit):
+            first.tick()
+
+        second = open_schedule()
+        second.setup_schedule()
+        assert second.schedule["daily"].total_run_count == 0
+        second.sync = Mock(side_effect=second.sync)
+        second.tick()
+        assert second.names_sent() == ["daily"]
+        if sync_every:
+            second.sync.assert_called_once()
+        second.close()
+
+        third = open_schedule()
+        third.setup_schedule()
+        assert third.schedule["daily"].total_run_count == 1
+        third.close()
+
+    def test_a_time_that_passes_during_the_publish_still_runs(self, monkeypatch):
+        now = datetime(2026, 5, 1, 12, 0, 59, tzinfo=UTC)
+        scheduler = mScheduler(app=self.app)
+        entry = scheduler.add(name="minutely", task="t", schedule=crontab(nowfun=lambda: now), last_run_at=now)
+        entry.last_run_at -= timedelta(minutes=5)
+
+        def slow(*args, **kwargs):
+            nonlocal now
+            now += timedelta(seconds=20)
+
+        monkeypatch.setattr(scheduler, "send_task", slow)
+        scheduler.tick()
+        assert scheduler.schedule["minutely"].is_due().is_due
+
+    @pytest.mark.celery(broker_url="memory://")
+    def test_a_broker_that_does_not_answer_holds_up_beat_for_a_limited_time(self, monkeypatch):
+        async def no_answer(*args, **kwargs):
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(self.app.amqp, "prepare_publish", lambda *args, **kwargs: (no_answer, None))
+        scheduler = beat.Scheduler(app=self.app, schedule={})
+        scheduler.publish_timeout = 0.1
+        scheduler.add(name="stuck", task="t", schedule=always_due)
+        connection = self.app.async_connection
+
+        started = time.monotonic()
+        scheduler.tick()
+
+        assert time.monotonic() - started < 10
+        assert scheduler.schedule["stuck"].total_run_count == 0
+        assert self.app.async_connection is not connection
 
     def test_pending_tick(self):
         scheduler = mScheduler(app=self.app)

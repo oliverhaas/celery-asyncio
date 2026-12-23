@@ -15,17 +15,20 @@ import time
 import traceback
 from calendar import timegm
 from collections import namedtuple
+from concurrent.futures import CancelledError
 from functools import total_ordering
 from operator import attrgetter
 from pickle import UnpicklingError
 from threading import Event, Thread
 
 from kombu import pidbox
+from kombu.exceptions import OperationalError
 from kombu.utils.encoding import safe_str
 from kombu.utils.functional import maybe_evaluate, reprcall
 from kombu.utils.objects import cached_property
 
 from . import __version__, platforms, signals
+from .app.base import publish_timeout
 from .exceptions import reraise
 from .schedules import crontab, maybe_schedule
 from .utils.collections import AttributeDict
@@ -55,6 +58,9 @@ DEFAULT_MAX_INTERVAL = 300  # 5 minutes
 # Seconds. After a smaller step back the schedule just waits for the clock, or a
 # crontab would run twice in the same minute.
 CLOCK_SET_BACK = 60
+
+# Seconds until a run is tried again that the broker did not take.
+UNSENT_RETRY = 10
 
 
 class SchedulingError(Exception):
@@ -274,6 +280,14 @@ class Scheduler:
     #: publish finds its own connection.
     producer = None
 
+    #: Seconds that one publish may take before the run is put off.
+    publish_timeout = 30.0
+
+    #: True while :meth:`tick` sends an entry, which it marks as run afterwards.
+    _sending = False
+    #: True if the broker did not take the message that was sent last.
+    _unsent = False
+
     _last_sync = None
     _tasks_since_sync = 0
     _last_tick = 0.0
@@ -308,14 +322,15 @@ class Scheduler:
 
     def apply_entry(self, entry, producer=None):
         # `producer` is accepted for signature compatibility and passed along,
-        # but `tick()` never supplies one: publishing is async here and opens
-        # its own connection, so the scheduler holds no broker connection of
-        # its own the way upstream's does.
+        # but `tick()` never supplies one, see :attr:`producer`.
         info("Scheduler: Sending due task %s (%s)", entry.name, entry.task)
         try:
             result = self.apply_async(entry, producer=producer, advance=False)
         except Exception as exc:
-            error("Message Error: %s\n%s", exc, traceback.format_stack(), exc_info=True)
+            if self._sending and self._unsent:
+                error("beat: %s (it stays due, trying again within %s seconds)", exc, UNSENT_RETRY)
+            else:
+                error("Message Error: %s\n%s", exc, traceback.format_stack(), exc_info=True)
         else:
             if result and hasattr(result, "id"):
                 debug("%s sent. id->%s", entry.task, result.id)
@@ -418,8 +433,11 @@ class Scheduler:
         if is_due:
             verify = heappop(H)
             if verify is event:
-                next_entry = self.reserve(entry)
-                self.apply_entry(entry)
+                next_entry = self._send_due(entry)
+                if next_entry is None:
+                    next_entry = entry
+                    if not is_numeric_value(next_time_to_run) or next_time_to_run > UNSENT_RETRY:
+                        next_time_to_run = UNSENT_RETRY
                 heappush(H, event_t(self._when(next_entry, next_time_to_run), event[1], next_entry))
                 return 0
             else:
@@ -439,6 +457,33 @@ class Scheduler:
         heappush(H, event_t(self._when(entry, reschedule_delay), event[1], entry))
         # Something else is on top now, so go round again without sleeping.
         return 0 if H and H[0][2] is not entry else min(adjust(reschedule_delay), max_interval)
+
+    def _send_due(self, entry):
+        """Send `entry` and return the one for its next run, or None if the broker did not take it.
+
+        It is marked as run only now, so that a run which an outage or a SIGTERM prevents stays
+        due in the stored schedule too. A crash right after the publish sends it a second time.
+        """
+        due_at = entry.default_now()
+        self._unsent, self._sending = False, True
+        try:
+            self.apply_entry(entry)
+        except Exception:
+            # Or it would stop beat again at the next start.
+            self.reserve(entry)
+            raise
+        finally:
+            self._sending = False
+        if self._unsent:
+            return None
+        next_entry = self.reserve(entry)
+        ran_at = next_entry.last_run_at
+        if ran_at is not None and maybe_make_aware(ran_at) > maybe_make_aware(due_at):
+            # A time of the schedule that passed during the publish is still to run.
+            next_entry.last_run_at = due_at
+        if self.should_sync():
+            self._do_sync()
+        return next_entry
 
     def schedules_equal(self, old_schedules, new_schedules):
         if old_schedules is new_schedules is None:
@@ -470,6 +515,7 @@ class Scheduler:
         # forever.)
         entry = self.reserve(entry) if advance else entry
         task = self.app.tasks.get(entry.task)
+        publishing = False
 
         try:
             entry_args = _evaluate_entry_args(entry.args)
@@ -483,20 +529,34 @@ class Scheduler:
             options = entry.options.copy()
             options["headers"] = {**(entry.options.get("headers") or {}), "celery_beat_task": True}
 
-            if task:
-                return task.apply_async(entry_args, entry_kwargs, producer=producer, **options)
-            else:
-                return self.send_task(entry.task, entry_args, entry_kwargs, producer=producer, **options)
+            publishing = True
+            with publish_timeout.set(self.publish_timeout):
+                if task:
+                    return task.apply_async(entry_args, entry_kwargs, producer=producer, **options)
+                else:
+                    return self.send_task(entry.task, entry_args, entry_kwargs, producer=producer, **options)
         except Exception as exc:
+            if publishing and self._is_connection_error(exc):
+                self._unsent = True
             reraise(
                 SchedulingError,
-                SchedulingError(f"Couldn't apply scheduled task {entry.name}: {exc}"),
+                SchedulingError(f"Couldn't apply scheduled task {entry.name}: {str(exc) or repr(exc)}"),
                 sys.exc_info()[2],
             )
         finally:
             self._tasks_since_sync += 1
-            if self.should_sync():
+            # tick() has yet to mark the entry as run, and syncs after that.
+            if not self._sending and self.should_sync():
                 self._do_sync()
+
+    def _is_connection_error(self, exc):
+        if self.app.conf.task_always_eager:
+            return False  # The error of a task that ran right here.
+        if isinstance(exc, OperationalError):
+            exc = exc.__cause__
+        # aiormq cancels a publish that waits for an answer when it gives up the connection.
+        lost = (*self.app.async_connection.connection_errors, ConnectionError, TimeoutError, CancelledError)
+        return isinstance(exc, lost)
 
     def send_task(self, *args, **kwargs):
         return self.app.send_task(*args, **kwargs)
