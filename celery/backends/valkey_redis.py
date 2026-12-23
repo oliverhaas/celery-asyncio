@@ -13,6 +13,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import Iterable
+from contextvars import ContextVar
 from functools import partial
 from importlib import import_module
 from ssl import CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED
@@ -71,7 +72,7 @@ from kombu.utils.url import _parse_url, maybe_sanitize_url
 from kombu.utils.uuid import uuid
 
 from celery import states
-from celery.backends.base import _store_retry
+from celery.backends.base import _LAST_READ_TIMEOUT, _store_retry
 from celery.canvas import maybe_signature
 from celery.exceptions import BackendStoreError, ChordError, ImproperlyConfigured
 from celery.result import GroupResult, result_from_tuple
@@ -135,6 +136,9 @@ E_LOST = "Connection to Valkey/Redis lost: Retry (%s/%s) %s."
 
 logger = get_logger(__name__)
 
+#: The time.monotonic() at which the wait that reads a result in this context ends, if it has a timeout.
+_wait_deadline: ContextVar[float | None] = ContextVar("_wait_deadline", default=None)
+
 #: Ceilings on the result writes sent in one script run: how many, so a burst
 #: of finished tasks cannot make a single run hold the Redis event loop for
 #: long, and how much payload, so large results are not bundled into one
@@ -170,6 +174,26 @@ CHORD_CLAIM_NAP = 0.1
 CHORD_DONE_EXPIRES = 300
 #: Seconds in which adding a task to a chord may be tried again without counting it twice.
 CHORD_ADD_EXPIRES = 3600
+
+
+def _reading_until_deadline(connection_class):
+    """Return a sync ``connection_class`` that gives up a reply when the wait for the result ends."""
+
+    class DeadlineConnection(connection_class):
+        def read_response(self, *args, **kwargs):
+            deadline, sock = _wait_deadline.get(), self._sock
+            if deadline is None or sock is None:
+                return super().read_response(*args, **kwargs)
+            remaining = max(deadline - monotonic(), _LAST_READ_TIMEOUT)
+            sock.settimeout(min(remaining, self.socket_timeout or remaining))
+            try:
+                return super().read_response(*args, **kwargs)
+            finally:
+                # A failed read has closed it.
+                if self._sock is sock:
+                    sock.settimeout(self.socket_timeout)
+
+    return DeadlineConnection
 
 
 def _consume_outcome(future):
@@ -1149,6 +1173,7 @@ end
         # No more than one per thread that uses the backend, but redis-py 8 sets a limit of 100.
         params["max_connections"] = params.get("max_connections") or UNLIMITED_CONNECTIONS
         pool = self._get_pool(**params)
+        pool.connection_class = _reading_until_deadline(pool.connection_class)
         follow_token_rotation(params.get("credential_provider"), pool)
         return self._get_client()(
             connection_pool=pool,
@@ -1169,6 +1194,13 @@ end
     @cached_property
     def client(self):
         return self._create_client(**self.connparams)
+
+    def _read_until(self, deadline, fn):
+        token = _wait_deadline.set(deadline)
+        try:
+            return super()._read_until(deadline, fn)
+        finally:
+            _wait_deadline.reset(token)
 
     # --- Async client and methods ---
 

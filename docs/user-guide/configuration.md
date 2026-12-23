@@ -356,10 +356,12 @@ Set `result_backend_max_retries` where a call must not wait without end.
 
 `get()` and `aget()`, also of a group, wait through a short outage without these
 settings, and so does sending a chord. After 20 seconds they raise the error of
-the connection. With a `timeout` they raise `TimeoutError` when it ends first.
-`aget()` can end up to a second later, and a PostgreSQL server that accepts a
-query and never answers it can add 10 seconds. On PostgreSQL, `get()` does not
-wait through an outage, and its timeout only counts while the server answers.
+the connection. With a `timeout` they raise `TimeoutError` when it ends first,
+or up to a second later. For `aget()`, a PostgreSQL server that accepts a query
+and never answers it can add 10 seconds. `get()` can also take longer when the
+host of Valkey/Redis does not answer a new connection, which
+`redis_socket_connect_timeout` limits. On PostgreSQL, `get()` does not wait
+through an outage, and its timeout only counts while the server answers.
 
 The 20 seconds are the default `retry_policy` of the backend. On Valkey/Redis,
 `result_backend_transport_options` can change it:

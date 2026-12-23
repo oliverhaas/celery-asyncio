@@ -8,6 +8,7 @@ import pytest
 
 from celery import states, uuid
 from celery.backends.valkey_redis import RedisBackend
+from celery.exceptions import TimeoutError
 from celery.result import AsyncResult
 from celery.worker.control import UNSTARTED_STATES
 from kombu.transport._valkey_redis_compat import get_all_channel_errors
@@ -122,3 +123,15 @@ def test_the_dispatch_of_a_chord_waits_for_the_claim_of_a_dead_worker(backend):
         assert not backend._take_chord_claim(lambda: backend._chord_claim_extend_script(keys=keys, args=["late", 5]))
     finally:
         backend.client.delete(*keys)
+
+
+def test_a_wait_with_a_timeout_leaves_the_timeout_of_the_connection(backend):
+    with pytest.raises(TimeoutError):
+        AsyncResult(uuid(), backend=backend).get(timeout=0.05)
+
+    pool = backend.client.connection_pool
+    connection = pool.get_connection()
+    try:
+        assert connection._sock.gettimeout() == backend.app.conf.redis_socket_timeout
+    finally:
+        pool.release(connection)

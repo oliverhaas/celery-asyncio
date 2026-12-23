@@ -4,6 +4,7 @@ import itertools
 import json
 import logging
 import random
+import socket
 import ssl
 import threading
 import time
@@ -278,6 +279,8 @@ class redis:
     StrictRedis = Redis
 
     class ConnectionPool:
+        connection_class = Connection
+
         def __init__(self, **kwargs):
             pass
 
@@ -1125,6 +1128,22 @@ class test_RedisBackend(basetest_RedisBackend):
     def test_set_raises_error_on_large_value(self):
         with pytest.raises(BackendStoreError):
             self.b.set("key", "x" * (self.b._MAX_STR_VALUE_SIZE + 1))
+
+
+@pytest.mark.parametrize("library", ["redis", "valkey"])
+def test_get_times_out_on_a_server_that_never_answers(app, library, monkeypatch):
+    pytest.importorskip(library)
+    monkeypatch.setattr(valkey_redis, "_LAST_READ_TIMEOUT", 0.05)
+    app.conf.redis_socket_timeout = 5
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        url = f"{library}://127.0.0.1:{server.getsockname()[1]}/0"
+        result = AsyncResult("task", backend=valkey_redis.RedisBackend(app=app, url=url))
+        started = time.monotonic()
+
+        with pytest.raises(TimeoutError):
+            result.get(timeout=0.05)
+
+    assert time.monotonic() - started < 3
 
 
 class test_RedisBackend_chords_simple(basetest_RedisBackend):
