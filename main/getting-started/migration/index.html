@@ -1679,6 +1679,9 @@ the slots can leave part of the pool idle. The default multiplier is 4.</p>
 drop it.</p>
 <p>The worker is a single process, so the node name substitutions <code>%i</code> and <code>%I</code>
 always expand to <code>0</code> and to the empty string.</p>
+<p>While Celery 5.x and celery-asyncio workers run side by side on RabbitMQ, start
+the 5.x ones with <code>--without-gossip</code>. A <code>Signature.election()</code> can otherwise
+crash them with an <code>IndexError</code>; with the option it only logs an error there.</p>
 <h3 id="removed-worker-options">Removed worker options<a class="headerlink" href="#removed-worker-options" title="Permanent link">&para;</a></h3>
 <ul>
 <li><code>-O</code> / <code>--optimization</code>: the <code>fair</code> profile only ever described the prefork

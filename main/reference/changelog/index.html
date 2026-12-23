@@ -1127,15 +1127,15 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#unreleased" class="md-nav__link">
+  <a href="#v600a8" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Unreleased
+        v6.0.0a8
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Unreleased">
+    <nav class="md-nav" aria-label="v6.0.0a8">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1143,6 +1143,17 @@
     <span class="md-ellipsis">
       
         Added
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#changed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Changed
       
     </span>
   </a>
@@ -1327,7 +1338,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#changed" class="md-nav__link">
+  <a href="#changed_1" class="md-nav__link">
     <span class="md-ellipsis">
       
         Changed
@@ -1482,7 +1493,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#changed_1" class="md-nav__link">
+  <a href="#changed_2" class="md-nav__link">
     <span class="md-ellipsis">
       
         Changed
@@ -1543,7 +1554,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#changed_2" class="md-nav__link">
+  <a href="#changed_3" class="md-nav__link">
     <span class="md-ellipsis">
       
         Changed
@@ -1704,15 +1715,15 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#unreleased" class="md-nav__link">
+  <a href="#v600a8" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Unreleased
+        v6.0.0a8
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Unreleased">
+    <nav class="md-nav" aria-label="v6.0.0a8">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1720,6 +1731,17 @@
     <span class="md-ellipsis">
       
         Added
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#changed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Changed
       
     </span>
   </a>
@@ -1904,7 +1926,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#changed" class="md-nav__link">
+  <a href="#changed_1" class="md-nav__link">
     <span class="md-ellipsis">
       
         Changed
@@ -2059,7 +2081,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#changed_1" class="md-nav__link">
+  <a href="#changed_2" class="md-nav__link">
     <span class="md-ellipsis">
       
         Changed
@@ -2120,7 +2142,7 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#changed_2" class="md-nav__link">
+  <a href="#changed_3" class="md-nav__link">
     <span class="md-ellipsis">
       
         Changed
@@ -2267,7 +2289,7 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
-<h2 id="unreleased">Unreleased<a class="headerlink" href="#unreleased" title="Permanent link">&para;</a></h2>
+<h2 id="v600a8">v6.0.0a8<a class="headerlink" href="#v600a8" title="Permanent link">&para;</a></h2>
 <h3 id="added">Added<a class="headerlink" href="#added" title="Permanent link">&para;</a></h3>
 <ul>
 <li>A PostgreSQL result backend: <code>result_backend = "postgresql://..."</code> (and
@@ -2288,6 +2310,28 @@
   delivery limit and optional <code>UNLOGGED</code> tables. Install it with the
   <code>postgres</code> extra (#66)</li>
 </ul>
+<h3 id="changed">Changed<a class="headerlink" href="#changed" title="Permanent link">&para;</a></h3>
+<ul>
+<li>With Django, each async task of the worker runs its ORM calls and its
+  thread-sensitive <code>sync_to_async</code> functions in a thread of its own, as an
+  async Django view does. All async tasks shared one thread before. A worker
+  can now open one database connection per running async task, so
+  <code>loop workers x loop concurrency + sync workers</code> has to stay below
+  <code>max_connections</code> of the server. Code that relied on the thread-sensitive
+  functions of different tasks never running at the same time needs an
+  executor of its own. The Django page of the docs explains both, and how to
+  use a connection pool</li>
+<li>With Django's connection pool, <code>max_size</code> has to be at least the number of
+  slots of the worker. A task that has queried once holds its connection until
+  it ends, so tasks that then wait for long can leave others without one:
+  "couldn't get a connection after 30.00 sec". The Django page of the docs
+  shows how to give the connection back before a long wait</li>
+<li>With SQLite, async tasks that write at the same time can fail with "database
+  is locked", because they no longer share one connection. Use
+  <code>--loop-concurrency=1</code>, or <code>"OPTIONS": {"transaction_mode": "IMMEDIATE",
+  "timeout": 20}</code>. An embedded worker with an in-memory test database needs a
+  loop concurrency of 1</li>
+</ul>
 <h3 id="fixed">Fixed<a class="headerlink" href="#fixed" title="Permanent link">&para;</a></h3>
 <ul>
 <li>Tasks that used Django's async ORM no longer log <code>SynchronousOnlyOperation</code>
@@ -2295,6 +2339,149 @@
   connection wrapper with nothing open, and closing it inside the event loop
   raised, which also skipped closing the caches. Wrappers without an open
   connection are now skipped (#83)</li>
+<li>A running async task can finish its cleanup when the worker shuts down. The
+  shutdown cancelled each running async task twice within milliseconds, and
+  the second cancel hit the first <code>await</code> in the task's <code>finally:</code> block, so
+  the cleanup never completed. The worker now cancels such a task once and
+  gives it half a second. The same goes for a task that <code>revoke(terminate=True)</code>
+  cancelled just before the shutdown. A cleanup that takes longer is cancelled
+  as well, and the task is still reported once, as cancelled</li>
+<li>An async task stopped by <code>revoke(terminate=True)</code> stays <code>REVOKED</code>. One that
+  caught the <code>CancelledError</code> and returned was stored as <code>SUCCESS</code> afterwards
+  and ran its callbacks, and one whose cleanup raised was stored as <code>FAILURE</code>
+  and ran its errbacks. The same applies to a task cancelled by a shutdown,
+  which has one outcome and runs its errbacks once</li>
+<li><code>app.control.shutdown()</code> and <code>celery control shutdown</code> shut a worker down the
+  way SIGTERM does. On Redis and Valkey the command ended the worker's event
+  loop instead: the process was gone after 0.1 seconds, running tasks stayed
+  <code>PENDING</code>, prefetched ones waited for the visibility timeout or were stored
+  as failed with "Event loop is closed", and <code>worker_shutdown</code> was not sent.
+  The worker now also answers the command with "shutdown started", where
+  <code>celery control shutdown</code> used to end with "No nodes replied within time
+  constraint" on every broker. A worker told to stop, by the command or by a
+  signal, while it drains for a restart of its own no longer restarts when its
+  last task ends in that moment</li>
+<li>A control command of your own that raises <code>WorkerShutdown</code>, <code>WorkerTerminate</code>
+  or <code>SystemExit</code> shuts the worker down on Redis and Valkey as it does on the
+  other brokers. It ended the event loop there too, with the running tasks left
+  <code>PENDING</code></li>
+<li>A second worker started in the same process no longer stops at once because
+  the first one was told to stop</li>
+<li>One dropped database connection no longer breaks every async task that uses
+  Django's ORM until the worker is restarted. The async tasks shared a
+  connection in a thread that the worker never closed, so after a database
+  restart or an idle timeout each of them failed with "the connection is
+  closed". The worker now closes the connections of an async task when the
+  task ends, also when it fails, is revoked or hits a time limit</li>
+<li>Async tasks that use Django's ORM run their queries in parallel. The queries
+  of all async tasks went through one thread, so twelve queries of 0.3 seconds
+  took 4 seconds with a loop concurrency of 20</li>
+<li>One malformed message no longer stops the worker, and the next worker after
+  it. On Redis an unknown <code>content-encoding</code>, broken base64 or <code>"headers": null</code>
+  ended the worker with "Unrecoverable error". On RabbitMQ a task without an
+  <code>id</code>, with a wrong body or with <code>timelimit=5</code> did, and the message went
+  straight to the next worker. Such a message is now logged, rejected without
+  requeue and announced through <code>task_rejected</code>. A dead letter exchange on a
+  RabbitMQ queue receives it. Null <code>headers</code>, <code>properties</code> and
+  <code>content-encoding</code> count as not set. An error of a task's own <code>Request</code> class
+  or an unknown <code>timezone</code> setting is not the message's fault. It still stops
+  the worker on RabbitMQ, and the message stays in the queue</li>
+<li>A message whose content type the worker does not accept is rejected, and an
+  unknown task whose body cannot be read is stored as failed, as in Celery. Both
+  were acked with nothing but a log line. Any other body that does not decode is
+  still acked</li>
+<li>A time limit that is text or a decimal, such as <code>"20"</code>, works as in Celery. It
+  failed the task</li>
+<li>On Redis a remote control message that could not be read stopped every worker
+  that received it. It is now logged and dropped</li>
+<li>RabbitMQ: a delivery with a <code>body_encoding</code> header but no valid base64 body
+  went back to the queue at once, over and over. The body is now delivered as it
+  is</li>
+<li>Retrying a task sent with <code>serializer="pickle"</code> or <code>compression=...</code> over
+  Valkey or Redis stopped the worker with <code>Incorrect padding</code>, and the retry was
+  lost. The header that marks the first message's base64 envelope went out again
+  with the retry, whose body is not encoded that way. The memory, filesystem and
+  PostgreSQL transports had the same error</li>
+<li>A client that published many tasks at once no longer breaks for good after a
+  short broker outage. Every publish that failed closed and reopened the
+  connection they all share, also when another one had already reconnected.
+  With ten or more publishes in flight this could leave the client on a closed
+  Redis connection, where each later publish raised <code>AttributeError: 'NoneType'
+  object has no attribute 'pipeline'</code> until the process restarted. The first
+  failed publish now reconnects and the others use the new connection. This
+  also fixes failed publishes and connections left open on RabbitMQ, and
+  connections left open on PostgreSQL</li>
+<li>Bursts of more than 100 publishes at once on Redis no longer fail with
+  <code>MaxConnectionsError</code> or send tasks twice. redis-py 8 limits its pool to 100
+  connections, and the client took the error for a lost connection. A publish
+  now waits until a connection is free. <code>max_connections</code> changes the limit,
+  which is now 100 with valkey-py too</li>
+<li>On RabbitMQ, a publish at the moment the connection is lost is now retried.
+  It could raise a plain <code>RuntimeError: &lt;Connection ...&gt; closed</code>, which the
+  retry policy does not cover</li>
+<li>Gossip works, and so does a <code>ConsumerStep</code> of your own. A consumer step opens
+  a channel for its consumers, and the worker only read the default one, so
+  nothing ever arrived: no worker saw another one join, leave or get lost,
+  <code>Signature.election()</code> never ran its task, a custom step never got a message,
+  and on RabbitMQ the unread events piled up in the memory of the worker. The
+  worker now reads the channel of every consumer step while its loop runs. A
+  callback that waits or raises holds up its own step and not the tasks. On
+  Valkey and Redis a worker with gossip keeps one more connection open for it</li>
+<li>On Valkey and Redis the events about workers also go to a second exchange,
+  <code>&lt;event_exchange&gt;.worker</code>, and gossip reads only that one. A fanout has no
+  routing keys, so every worker would otherwise read the task events of all
+  workers under <code>-E</code>. Monitors such as Flower read <code>&lt;event_exchange&gt;</code> as before.
+  A Redis ACL that lists the keys needs the new one</li>
+<li><code>WorkerShutdown</code> or <code>WorkerTerminate</code> raised by the callback of a
+  <code>ConsumerStep</code> stops the worker as a shutdown command does</li>
+<li>A <code>ConsumerStep</code> logs a warning when its callback is not <code>async</code> and leaves a
+  message unacknowledged. <code>message.ack()</code> is a coroutine here, and a callback
+  from classic Celery only created it</li>
+<li><code>Signature.election()</code> runs its task on the worker that wins. Gossip published
+  it with the blocking <code>apply_async()</code>, which raises on the event loop</li>
+<li>Gossip works on Valkey and Redis, where a fanout message carries the name of
+  the queue and not its routing key, so election events ended in an error. Gossip
+  now goes by the type of the event</li>
+<li>A lost Valkey or Redis connection no longer logs "Task exception was never
+  retrieved" for a channel whose read had failed before it was closed</li>
+<li>A Valkey or Redis channel no longer keeps the tag of every fanout message that
+  a <code>no_ack</code> consumer got. The tags piled up in the memory of anything that reads
+  events or remote control commands for a long time</li>
+<li>After a lost Valkey or Redis connection a channel could stay open for good and
+  log "Error in periodic expires refresh" every 5 seconds. The channels of a
+  connection now close all at once, so that one which is slow or fails no
+  longer keeps the others open</li>
+<li>An <code>async def</code> task that fails now runs its errbacks like a sync task does.
+  An errback that takes only the task id was never sent, and neither was one
+  that the worker does not know. The task and its chord were stored with
+  "Cannot block on the background loop from inside a running event loop"
+  instead of their own error. The same happened when an async task reached its
+  hard time limit, raised <code>Reject(requeue=False)</code> or tried to exit the worker.
+  An errback that takes the request, the exception and the traceback did run,
+  but it stopped every other task on the event loop until it returned. The
+  errbacks now run in a thread. For a hard time limit this includes
+  <code>on_failure</code>, <code>after_return</code> and the receivers of <code>task_failure</code></li>
+<li>An async task that is still reporting its outcome when the worker stops may
+  now finish that. The event loop stopped after 0.5 seconds, so the message of
+  an <code>acks_late</code> task was delivered again, or the task was stored as failed
+  with an internal error. The worker therefore exits only after a running
+  errback has returned, as it already did for sync tasks. An errback that runs
+  for more than about 10 seconds longer is still finished, but the message of an
+  <code>acks_late</code> task is no longer acknowledged, so the task and its errback can
+  run again</li>
+<li>A result backend connection that drops no longer fails a chord whose header
+  tasks all succeeded. Storing a result was tried again, but the chord
+  bookkeeping right after it was not. The chord body was stored with "Join
+  error" or never ran, and with PostgreSQL the chord could stay <code>PENDING</code>. With
+  Valkey, Redis and PostgreSQL each bookkeeping step is now tried again as long
+  as storing a result is, and <code>result_backend_always_retry</code> applies to it too.
+  The chord body is still sent only once</li>
+<li>The timeout of <code>GroupResult.get()</code> and of <code>result_chord_join_timeout</code> now also
+  covers a group inside the group. When a nested task had been lost, the wait
+  for it never ended, and in a chord it blocked a worker thread for good</li>
+<li>A chord with Redis or Valkey no longer stays <code>PENDING</code> when an async header
+  task reaches its time limit while the worker sends the chord body, for example
+  because the broker does not answer. The body is now stored as failed</li>
 </ul>
 <h2 id="v600a7">v6.0.0a7<a class="headerlink" href="#v600a7" title="Permanent link">&para;</a></h2>
 <p>Sweeps of the main branches of upstream Celery and Kombu for fixes that still
@@ -3339,7 +3526,7 @@ upstream commit it came from.</p>
   change in the app's timezone fell inside it. It now counts elapsed seconds,
   as <code>apply_async()</code> does</li>
 </ul>
-<h3 id="changed">Changed<a class="headerlink" href="#changed" title="Permanent link">&para;</a></h3>
+<h3 id="changed_1">Changed<a class="headerlink" href="#changed_1" title="Permanent link">&para;</a></h3>
 <ul>
 <li>Left unset, <code>-c</code> (<code>worker_concurrency</code>) is the asyncio pool's slots,
   <code>worker_loop_workers × worker_loop_concurrency + worker_sync_workers</code>, rather
@@ -3989,7 +4176,7 @@ of the code and settings nothing calls any more.</p>
   arguments, so a misspelled field such as <code>minutes=</code> produced a delta that
   moved nothing. Unknown fields are rejected</li>
 </ul>
-<h3 id="changed_1">Changed<a class="headerlink" href="#changed_1" title="Permanent link">&para;</a></h3>
+<h3 id="changed_2">Changed<a class="headerlink" href="#changed_2" title="Permanent link">&para;</a></h3>
 <ul>
 <li>Moved the shared loop runner to <code>kombu.utils.eventloop</code>, so kombu and celery
   drive a connection from the same loop; <code>celery.utils.eventloop</code> re-exports it</li>
@@ -4190,7 +4377,7 @@ of the code and settings nothing calls any more.</p>
 <ul>
 <li>Receiving an AMQP message with a TTL raised <code>AttributeError</code> (kombu-asyncio 6.0.0a5)</li>
 </ul>
-<h3 id="changed_2">Changed<a class="headerlink" href="#changed_2" title="Permanent link">&para;</a></h3>
+<h3 id="changed_3">Changed<a class="headerlink" href="#changed_3" title="Permanent link">&para;</a></h3>
 <ul>
 <li>Every re-raise now names its cause, so a traceback points at the original error
   instead of stopping at the exception celery raised in its place</li>

@@ -685,6 +685,67 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#database-connections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Database connections
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Database connections">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-many-connections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How many connections
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#connection-pool" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Connection pool
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sqlite" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SQLite
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#thread-sensitive-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Thread-sensitive code
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1206,6 +1267,67 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#database-connections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Database connections
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Database connections">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#how-many-connections" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How many connections
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#connection-pool" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Connection pool
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#sqlite" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SQLite
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#thread-sensitive-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Thread-sensitive code
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1245,6 +1367,59 @@
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">.celery</span><span class="w"> </span><span class="kn">import</span> <span class="n">app</span> <span class="k">as</span> <span class="n">celery_app</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">__all__</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"celery_app"</span><span class="p">,)</span>
 </span></code></pre></div>
+<h2 id="database-connections">Database connections<a class="headerlink" href="#database-connections" title="Permanent link">&para;</a></h2>
+<p>Django opens one database connection per thread. Its async ORM (<code>aget</code>, <code>acreate</code>, <code>async for</code>) runs the queries in a thread too.</p>
+<ul>
+<li>A sync task uses the connection of its sync worker thread.</li>
+<li>An async task gets a thread of its own at its first query. All its ORM calls and <code>sync_to_async</code> functions run there one after the other, as in an async Django view. The queries of different tasks run in parallel. A task that makes no such call starts no thread.</li>
+</ul>
+<p>The worker closes the connections of a task when the task ends, also when it fails, is revoked or hits a time limit. So <code>CONN_MAX_AGE</code> and <code>CELERY_DB_REUSE_MAX</code> do not keep a connection from one async task to the next.</p>
+<p>A query that is already running cannot be cancelled. The task is reported at once, but it keeps its slot in the loop worker until the query ends, so as many hung queries as there are slots stop all async tasks of that loop worker. Set a limit on the server, for example <code>"OPTIONS": {"options": "-c statement_timeout=30000"}</code> (milliseconds) for PostgreSQL.</p>
+<h3 id="how-many-connections">How many connections<a class="headerlink" href="#how-many-connections" title="Permanent link">&para;</a></h3>
+<p>A worker can open up to this many connections to each database:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>loop workers x loop concurrency + sync workers
+</span></code></pre></div>
+<p>That is 11 with the defaults (1 x 10 + 1). Add the numbers of all workers and web processes, and keep the sum below <code>max_connections</code> of the server, which is 100 by default in PostgreSQL. With <code>--loop-concurrency=1000</code>, a burst of async tasks that use the ORM needs 1000 connections, and the tasks above the limit of the server fail. Run tasks that need such a high concurrency in a worker of their own, with a separate queue, and keep the ORM out of them.</p>
+<p>An error callback (<code>link_error</code>) with the arguments <code>request, exc, traceback</code> runs inside the worker. For an async task it runs in another thread than the task, so a callback that uses the ORM opens a second connection, which the worker closes when the callback ends. If async tasks have such callbacks, count the loop concurrency twice, also for the <code>max_size</code> of a connection pool.</p>
+<p>A task that has queried once holds its connection until it ends. Before a long wait, it can give the connection back (with <code>CONN_MAX_AGE = 0</code>, the default):</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">asgiref.sync</span><span class="w"> </span><span class="kn">import</span> <span class="n">sync_to_async</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">django.db</span><span class="w"> </span><span class="kn">import</span> <span class="n">close_old_connections</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="nd">@app</span><span class="o">.</span><span class="n">task</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">import_orders</span><span class="p">(</span><span class="n">shop_id</span><span class="p">):</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>    <span class="n">shop</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Shop</span><span class="o">.</span><span class="n">objects</span><span class="o">.</span><span class="n">aget</span><span class="p">(</span><span class="n">pk</span><span class="o">=</span><span class="n">shop_id</span><span class="p">)</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>    <span class="k">await</span> <span class="n">sync_to_async</span><span class="p">(</span><span class="n">close_old_connections</span><span class="p">)()</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>    <span class="n">orders</span> <span class="o">=</span> <span class="k">await</span> <span class="n">fetch_orders</span><span class="p">(</span><span class="n">shop</span><span class="o">.</span><span class="n">url</span><span class="p">)</span>
+</span></code></pre></div>
+<h3 id="connection-pool">Connection pool<a class="headerlink" href="#connection-pool" title="Permanent link">&para;</a></h3>
+<p>A new connection costs a few milliseconds per task. With Django's <a href="https://docs.djangoproject.com/en/stable/ref/databases/#connection-pool">connection pool</a> (PostgreSQL, <code>psycopg[pool]</code>), tasks take an open connection and give it back when they end:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">DATABASES</span> <span class="o">=</span> <span class="p">{</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="s2">"default"</span><span class="p">:</span> <span class="p">{</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>        <span class="s2">"ENGINE"</span><span class="p">:</span> <span class="s2">"django.db.backends.postgresql"</span><span class="p">,</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>        <span class="s2">"CONN_MAX_AGE"</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span>  <span class="c1"># The pool does not work with persistent connections.</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>        <span class="s2">"CONN_HEALTH_CHECKS"</span><span class="p">:</span> <span class="kc">True</span><span class="p">,</span>  <span class="c1"># Replaces connections that the server has closed.</span>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>        <span class="s2">"OPTIONS"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"pool"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"min_size"</span><span class="p">:</span> <span class="mi">2</span><span class="p">,</span> <span class="s2">"max_size"</span><span class="p">:</span> <span class="mi">11</span><span class="p">}},</span>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>    <span class="p">},</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="p">}</span>
+</span></code></pre></div>
+<p>Set <code>max_size</code> to at least the number of slots, 11 with the defaults. All tasks of the worker share the pool, and a task that gets no connection within the <code>timeout</code> of the pool (30 seconds by default) fails. Without <code>max_size</code> the pool has 4 connections.</p>
+<h3 id="sqlite">SQLite<a class="headerlink" href="#sqlite" title="Permanent link">&para;</a></h3>
+<p>SQLite allows one writer at a time. Async tasks write over several connections, so tasks that write at the same time can fail with "database is locked". Use <code>--loop-concurrency=1</code>, or let the writers wait for each other with <code>"OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 20}</code>.</p>
+<p>An embedded worker in a test that uses the in-memory test database fails with "database table is locked" instead. Set <code>CELERY_WORKER_LOOP_CONCURRENCY = 1</code> in the test settings.</p>
+<h3 id="thread-sensitive-code">Thread-sensitive code<a class="headerlink" href="#thread-sensitive-code" title="Permanent link">&para;</a></h3>
+<p><code>sync_to_async</code> functions of different async tasks run in different threads, at the same time. If your code relied on only one of them running at a time, give it a thread of its own:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">concurrent.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">ThreadPoolExecutor</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">asgiref.sync</span><span class="w"> </span><span class="kn">import</span> <span class="n">sync_to_async</span>
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="n">one_at_a_time</span> <span class="o">=</span> <span class="n">ThreadPoolExecutor</span><span class="p">(</span><span class="n">max_workers</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="nd">@app</span><span class="o">.</span><span class="n">task</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">print_label</span><span class="p">(</span><span class="n">order_id</span><span class="p">):</span>
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>    <span class="k">await</span> <span class="n">sync_to_async</span><span class="p">(</span><span class="n">send_to_printer</span><span class="p">,</span> <span class="n">thread_sensitive</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">executor</span><span class="o">=</span><span class="n">one_at_a_time</span><span class="p">)(</span><span class="n">order_id</span><span class="p">)</span>
+</span></code></pre></div>
+<p>Keep the ORM out of such a thread: the worker does not close its connections.</p>
+<p>Await the asyncio tasks that a task starts. Those that are still running after their task ended share one connection that the worker does not close. If it drops once, their queries fail until the worker is restarted.</p>
 
 
 

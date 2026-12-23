@@ -1375,7 +1375,8 @@
 <div class="language-console highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="gp"># </span><span class="m">1</span><span class="w"> </span>loop<span class="w"> </span>worker<span class="w"> </span>with<span class="w"> </span><span class="m">1000</span><span class="w"> </span>concurrent<span class="w"> </span>tasks
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="go">celery -A app worker --loop-workers=1 --loop-concurrency=1000</span>
 </span></code></pre></div>
-<p>This is useful for I/O-bound workloads like HTTP requests, database queries, or message publishing.</p>
+<p>This is useful for I/O-bound workloads like HTTP requests or message publishing.</p>
+<p>Async tasks that query a database need a lower number, because each running query occupies a database connection. With Django's ORM every running task can hold a connection of its own: see <a href="../django/#database-connections">Database connections</a>.</p>
 <h2 id="task-timeouts">Task timeouts<a class="headerlink" href="#task-timeouts" title="Permanent link">&para;</a></h2>
 <p>Timeouts work for both async and sync tasks:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nd">@app</span><span class="o">.</span><span class="n">task</span><span class="p">(</span><span class="n">soft_time_limit</span><span class="o">=</span><span class="mi">30</span><span class="p">,</span> <span class="n">time_limit</span><span class="o">=</span><span class="mi">60</span><span class="p">)</span>
