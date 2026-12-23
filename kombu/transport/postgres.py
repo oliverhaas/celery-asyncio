@@ -967,7 +967,8 @@ class Channel(BaseChannel):
             done = loop.create_future()
             done.add_done_callback(_consume_outcome)
             batch = self._ack_batch = ([], done)
-            flush = loop.create_task(self._flush_acked(batch))
+            # Not loop.create_task: an eager task would send the batch before anybody has joined it.
+            flush = asyncio.Task(self._flush_acked(batch), loop=loop)
             self._ack_flushes.add(flush)
             flush.add_done_callback(partial(self._acked_flushed, batch))
         batch[0].extend(deliveries)

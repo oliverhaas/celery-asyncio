@@ -1919,9 +1919,11 @@ class test_RedisBackend_astore_batched:
     async def _result(self, task_id):
         return (await self.b.aget_task_meta(task_id, cache=False))["result"]
 
-    async def test_results_stored_together_share_one_script_call(self):
+    @pytest.mark.parametrize("task_factory", [None, asyncio.eager_task_factory])
+    async def test_results_stored_together_share_one_script_call(self, task_factory):
         # A script call per result was a round trip per task, the largest
         # single cost of a loop worker.
+        asyncio.get_running_loop().set_task_factory(task_factory)
         script = self._spy_script()
         task_ids = [uuid() for _ in range(3)]
 

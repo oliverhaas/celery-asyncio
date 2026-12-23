@@ -1230,7 +1230,8 @@ return 1
             # retrieved.
             done.add_done_callback(_consume_outcome)
             batch = self._store_batches[loop] = _StoreBatch(done)
-            flush = loop.create_task(self._aflush_stores(loop, batch))
+            # Not loop.create_task: an eager task would send the batch before anybody has joined it.
+            flush = asyncio.Task(self._aflush_stores(loop, batch), loop=loop)
             self._store_flushes.add(flush)
             flush.add_done_callback(partial(self._stores_flushed, loop, batch))
         index = len(batch.writes)

@@ -106,7 +106,9 @@ def direct_queue(name="q"):
 
 
 class TestPublishConsume:
-    async def test_an_acked_message_is_deleted(self, connect, prefix):
+    @pytest.mark.parametrize("task_factory", [None, asyncio.eager_task_factory])
+    async def test_an_acked_message_is_deleted(self, connect, prefix, task_factory):
+        asyncio.get_running_loop().set_task_factory(task_factory)
         conn = await connect()
         queue = direct_queue()
         await publish(conn, queue, {"n": 1}, {"n": 2})
