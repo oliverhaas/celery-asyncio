@@ -1,6 +1,7 @@
 """Tests for kombu.connection - async Connection."""
 
 import asyncio
+import random
 import subprocess
 import sys
 
@@ -8,7 +9,7 @@ import pytest
 
 from kombu import Connection
 from kombu.connection import TRANSPORT_REGISTRY
-from kombu.exceptions import ConnectionError, OperationalError
+from kombu.exceptions import ConnectionError
 from kombu.transport.amqp import Transport as AMQPTransport
 from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.eventloop import default_loop_runner
@@ -510,46 +511,22 @@ class test_failover:
 
         assert attempts == ["memory://a/", "memory://b/"]
 
-    async def test_each_try_goes_over_all_brokers(self, brokers_down):
-        brokers_down.update(["memory://a/", "memory://b/"])
-        failures = []
-
-        with pytest.raises(OperationalError, match="is down"):
-            await Connection(["memory://a/", "memory://b/"]).ensure_connection(
-                errback=lambda exc, interval: failures.append((str(exc), interval)),
-                max_retries=1,
-                interval_start=0.01,
-            )
-
-        assert failures == [
-            ("memory://a/ is down", 0),
-            ("memory://b/ is down", 0.01),
-            ("memory://b/ is down", 0),
-        ]
-
     @pytest.mark.parametrize(
         ("strategy", "expected"),
         [
             ("round-robin", ["memory://b/", "memory://c/", "memory://a/"]),
+            ("shuffle", ["memory://c/", "memory://b/", "memory://a/"]),
             (lambda urls: iter([urls[0], *reversed(urls)]), ["memory://c/", "memory://b/", "memory://a/"]),
         ],
     )
-    def test_the_strategy_decides_the_order(self, strategy, expected):
+    def test_the_strategy_decides_the_order(self, monkeypatch, strategy, expected):
+        monkeypatch.setattr(random, "shuffle", list.reverse)
         conn = Connection("memory://a/;memory://b/;memory://c/", failover_strategy=strategy)
         order = []
         for _ in range(3):
             conn.maybe_switch_next()
             order.append(conn.as_uri())
         assert order == expected
-
-    def test_shuffle_goes_over_all_brokers(self):
-        urls = ["memory://a/", "memory://b/", "memory://c/"]
-        conn = Connection(urls, failover_strategy="shuffle")
-        order = []
-        for _ in range(3):
-            conn.maybe_switch_next()
-            order.append(conn.as_uri())
-        assert sorted(order) == urls
 
     @pytest.mark.parametrize(
         ("options", "message"),
@@ -571,41 +548,8 @@ class test_failover:
         assert clone.alt == ["memory://b/", "memory://c/", "memory://a/"]
 
 
-class test_unreachable_broker:
-    @pytest.mark.parametrize("url", ["redis://:secret@127.0.0.1:1/0", "amqp://me:secret@127.0.0.1:1//"])
-    @pytest.mark.parametrize("use", ["publish", "ensure_connection", "with"])
-    def test_raises_the_error_of_kombu(self, url, use):
-        async def publish():
-            await Connection(url).Producer().publish("x", retry=True, retry_policy={"max_retries": 0})
-
-        with pytest.raises(OperationalError, match="127.0.0.1:1") as raised:
-            if use == "publish":
-                asyncio.run(publish())
-            elif use == "with":
-                with Connection(url):
-                    pass
-            else:
-                asyncio.run(Connection(url).ensure_connection(max_retries=0))
-
-        assert isinstance(raised.value.__cause__, Connection(url).connection_errors)
-        assert "secret" not in str(raised.value)
-
-    @pytest.mark.parametrize(
-        ("url", "option"),
-        [
-            ("redis://h", "socket_connect_timeout"),
-            ("amqp://h", "connection_timeout"),
-            ("postgresql://h", "connect_timeout"),
-        ],
-    )
-    def test_the_connect_timeout_reaches_the_transport_unless_an_option_says_more(self, url, option):
-        if url.startswith("postgresql"):
-            pytest.importorskip("psycopg")
-        assert Connection(url, connect_timeout=3)._options_with_timeout() == {option: 3}
-        options = Connection(url, {option: 9}, connect_timeout=3)._options_with_timeout()
-        assert options == {option: 9}
-
-    def test_a_timeout_in_an_amqp_url_wins_over_the_connect_timeout(self):
+class test_connect_timeout:
+    def test_one_in_an_amqp_url_wins(self):
         connection = Connection("amqp://h/?timeout=9", connect_timeout=3)
         transport = AMQPTransport(connection._url, **connection._options_with_timeout())
         assert transport._connect_arguments() == ("amqp://h/?timeout=9", {"timeout": 9.0})

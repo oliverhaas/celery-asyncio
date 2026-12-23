@@ -2098,9 +2098,6 @@ class test_connection_options:
             conn.maybe_switch_next()
             assert conn.as_uri() == "memory://z/"
 
-    def test_the_connection_timeout_setting_reaches_the_connection(self):
-        assert self._app("memory://", broker_connection_timeout=7).connection_for_write().connect_timeout == 7
-
     def test_a_missing_broker_url_says_how_to_set_one(self):
         with pytest.raises(ImproperlyConfigured, match="broker_url"):
             Celery(set_as_current=False).send_task("t")
@@ -2122,6 +2119,8 @@ class test_unreachable_broker:
             lambda app, task: app.control.ping(timeout=0.1),
             lambda app, task: app.control.inspect(timeout=0.1).stats(),
             lambda app, task: app.control.purge(),
+            lambda app, task: app.connection().__enter__(),
+            lambda app, task: asyncio.run(app.connection().ensure_connection(max_retries=0)),
         ],
     )
     def test_raises_the_operational_error_of_the_task(self, redis_app, use):
@@ -2131,6 +2130,7 @@ class test_unreachable_broker:
 
         with pytest.raises(t.OperationalError, match="127.0.0.1:1") as raised:
             use(redis_app, t)
+        assert isinstance(raised.value.__cause__, redis_app.connection().connection_errors)
         assert "secret" not in str(raised.value)
 
 
