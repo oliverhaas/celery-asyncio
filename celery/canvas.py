@@ -3061,7 +3061,11 @@ class _chord(Signature):
         if options:
             options.pop("task_id", None)
             body = self._add_body_callbacks(body, options)
-            body.options.update(self._body_options(options))
+            body_options = self._body_options(options)
+            if body.options.get("group_id"):
+                # A frozen body returns to the chord of that group, see Signature._merge().
+                body_options.pop("group_id", None)
+            body.options.update(body_options)
 
         # Freezing a nested chain first would embed its whole remaining tail
         # in every inner chord header, before prepare_steps can split it.

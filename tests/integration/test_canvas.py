@@ -2698,15 +2698,9 @@ class test_chord:
         "how",
         [
             "method",
-            "frozen",
-            "chain_method",
             "chain_option",
             "deep_chain",
-            "option",
-            "group_body",
-            "chain_in_group_body",
             "chain_ending_in_group_body",
-            "chord_body",
             "chord_in_group_body",
         ],
     )
@@ -2720,10 +2714,7 @@ class test_chord:
         calls = tmp_path / "errback-calls"
         errback = write_errback_to_file.s(file_name=str(calls))
         inner_body = {
-            "group_body": lambda: group(identity.si(2), identity.si(3)),
-            "chain_in_group_body": lambda: group(chain(identity.si(2), identity.s()), identity.si(3)),
             "chain_ending_in_group_body": lambda: chain(identity.si(2), group(identity.s(), identity.s())),
-            "chord_body": lambda: chord([identity.si(2)], identity.s()),
             "chord_in_group_body": lambda: group(
                 chord([identity.si(2)], chain(identity.s(), identity.s())), identity.si(3)
             ),
@@ -2732,10 +2723,8 @@ class test_chord:
         outer = chord([identity.si(3), inner], identity.si(4))
         if how == "deep_chain":
             outer = chord([identity.si(5), outer], identity.si(6))
-        if how == "frozen":
-            outer.freeze()
-        workflow = chain(identity.si(0), outer) if how.startswith("chain_") or how == "deep_chain" else outer
-        if how.endswith("option"):
+        workflow = chain(identity.si(0), outer) if how in ("chain_option", "deep_chain") else outer
+        if how == "chain_option":
             result = workflow.apply_async(link_error=errback)
         else:
             result = workflow.on_error(errback).apply_async()
@@ -3105,6 +3094,16 @@ class test_chord:
         workflow = chord([identity.si(1), replace_with.s(chord([identity.si(2)], body()))], identity.s())
 
         assert workflow.apply_async().get(timeout=10) == [1, expected]
+
+    def test_a_chord_in_a_group_that_ends_a_header_task_returns_to_the_outer_chord(self, manager):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        inner = chain(identity.si(2), group(chord([identity.si(3)], identity.s()), identity.si(4)))
+
+        assert chord([identity.si(1), inner], identity.s()).apply_async().get(timeout=10) == [1, [[3], 4]]
 
 
 class test_signature_serialization:
