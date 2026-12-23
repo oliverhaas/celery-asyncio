@@ -1256,13 +1256,13 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         group_ttl = max(chord_ttl, float(self.expires or 0)) if chord_ttl else 0.0
         with self._get_sync_pool().connection() as conn, _flushed_after_locks(conn):
             # Locking the chord row serializes concurrent header returns for this group.
-            size, total_diff, done, parts = conn.execute(
+            size, total_diff, done = conn.execute(
                 self._sql.chord_lock_and_touch,
                 {"gid": gid, "expires": chord_ttl},
             ).fetchone()
             if done:
                 return None, None
-            (is_new,) = conn.execute(
+            conn.execute(
                 self._sql.chord_put_part,
                 {
                     "gid": gid,
@@ -1271,12 +1271,13 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     "payload": encoded,
                     "expires": chord_ttl,
                 },
-            ).fetchone()
-            if parts is None or not is_new:
-                (parts,) = conn.execute(self._sql.chord_recount_parts, {"gid": gid}).fetchone()
+            )
             if group_ttl:
                 conn.execute(self._sql.chord_extend_group, {"key": group_key, "expires": group_ttl})
-            if size is None or parts != size + total_diff:
+            if size is None:
+                return None, None
+            (parts,) = conn.execute(self._sql.chord_count_parts, {"gid": gid}).fetchone()
+            if parts != size + total_diff:
                 return None, None
             claimed = conn.execute(
                 self._sql.chord_claim,
@@ -1304,10 +1305,10 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                 self._sql.chord_lock_and_touch,
                 {"gid": gid, "expires": chord_ttl},
             )
-            size, total_diff, done, parts = await cursor.fetchone()
+            size, total_diff, done = await cursor.fetchone()
             if done:
                 return None, None
-            cursor = await conn.execute(
+            await conn.execute(
                 self._sql.chord_put_part,
                 {
                     "gid": gid,
@@ -1317,13 +1318,13 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     "expires": chord_ttl,
                 },
             )
-            (is_new,) = await cursor.fetchone()
-            if parts is None or not is_new:
-                cursor = await conn.execute(self._sql.chord_recount_parts, {"gid": gid})
-                (parts,) = await cursor.fetchone()
             if group_ttl:
                 await conn.execute(self._sql.chord_extend_group, {"key": group_key, "expires": group_ttl})
-            if size is None or parts != size + total_diff:
+            if size is None:
+                return None, None
+            cursor = await conn.execute(self._sql.chord_count_parts, {"gid": gid})
+            (parts,) = await cursor.fetchone()
+            if parts != size + total_diff:
                 return None, None
             cursor = await conn.execute(
                 self._sql.chord_claim,
@@ -1726,14 +1727,9 @@ class _Statements:
         def q(text: LiteralString) -> Any:
             return sql.SQL(text).format(**{key: value for key, value in names.items() if "{" + key + "}" in text})
 
-        # The column came after 6.0.0a9, whose tables get it with the statements below.
-        self.tables_ready = (
-            "SELECT bool_and(to_regclass(name) IS NOT NULL) AND EXISTS ("
-            " SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) AND attname = 'parts')"
-            " FROM unnest(%s::text[]) AS name"
-        )
+        self.tables_ready = "SELECT bool_and(to_regclass(name) IS NOT NULL) FROM unnest(%s::text[]) AS name"
         tables = [names[name].as_string() for name in ("result", "chord", "chord_part")]
-        self.tables_ready_params = (tables[1], tables)
+        self.tables_ready_params = (tables,)
         self.schema = [
             q(
                 "CREATE {persistence}TABLE IF NOT EXISTS {result} ("
@@ -1753,8 +1749,6 @@ class _Statements:
                 " done boolean NOT NULL DEFAULT false,"
                 " expires_at timestamptz)"
             ),
-            # The number of rows the chord has in chord_part, or NULL when nobody counted them.
-            q("ALTER TABLE {chord} ADD COLUMN IF NOT EXISTS parts integer"),
             q("CREATE INDEX IF NOT EXISTS {chord_expires} ON {chord} (expires_at) WHERE expires_at IS NOT NULL"),
             q(
                 "CREATE {persistence}TABLE IF NOT EXISTS {chord_part} ("
@@ -1842,8 +1836,8 @@ class _Statements:
         )
 
         self.set_chord_size_insert = q(
-            "INSERT INTO {chord} (group_id, size, parts, claim_token, claim_expires_at, done, expires_at)"
-            " VALUES (%(gid)s, %(size)s, 0, NULL, NULL, false,"
+            "INSERT INTO {chord} (group_id, size, claim_token, claim_expires_at, done, expires_at)"
+            " VALUES (%(gid)s, %(size)s, NULL, NULL, false,"
             "  CASE WHEN %(expires)s::double precision > 0"
             "   THEN now() + %(expires)s * interval '1 second' END)"
             " ON CONFLICT (group_id) DO NOTHING"
@@ -1857,7 +1851,6 @@ class _Statements:
             "UPDATE {chord}"
             " SET size = %(size)s,"
             "  total_diff = CASE WHEN %(reset)s THEN 0 ELSE total_diff END,"
-            "  parts = CASE WHEN %(reset)s THEN 0 ELSE parts END,"
             "  claim_token = NULL,"
             "  claim_expires_at = NULL,"
             "  done = false,"
@@ -1877,9 +1870,6 @@ class _Statements:
             "  total_diff = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN 1 ELSE {chord}.total_diff + 1 END,"
-            "  parts = CASE"
-            "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
-            "   THEN NULL ELSE {chord}.parts END,"
             "  claim_token = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN NULL ELSE {chord}.claim_token END,"
@@ -1893,7 +1883,6 @@ class _Statements:
             "   WHEN {chord}.done AND ({chord}.expires_at IS NULL OR {chord}.expires_at > now())"
             "   THEN {chord}.expires_at ELSE EXCLUDED.expires_at END"
         )
-        # Counts the part that comes with it as a new one.
         self.chord_lock_and_touch = q(
             "INSERT INTO {chord} (group_id, expires_at)"
             " VALUES (%(gid)s,"
@@ -1906,9 +1895,6 @@ class _Statements:
             "  total_diff = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN 0 ELSE {chord}.total_diff END,"
-            "  parts = CASE"
-            "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
-            "   THEN NULL ELSE {chord}.parts + 1 END,"
             "  claim_token = CASE"
             "   WHEN {chord}.expires_at IS NOT NULL AND {chord}.expires_at <= now()"
             "   THEN NULL ELSE {chord}.claim_token END,"
@@ -1921,7 +1907,7 @@ class _Statements:
             "  expires_at = CASE"
             "   WHEN {chord}.done AND ({chord}.expires_at IS NULL OR {chord}.expires_at > now())"
             "   THEN {chord}.expires_at ELSE EXCLUDED.expires_at END"
-            " RETURNING size, total_diff, done, parts"
+            " RETURNING size, total_diff, done"
         )
         self.chord_put_part = q(
             "INSERT INTO {chord_part} (group_id, part_key, group_index, payload, expires_at)"
@@ -1932,15 +1918,8 @@ class _Statements:
             " SET group_index = EXCLUDED.group_index,"
             "  payload = EXCLUDED.payload,"
             "  expires_at = EXCLUDED.expires_at"
-            # Only a row that was updated carries the transaction that locked it.
-            " RETURNING xmax = 0"
         )
-        self.chord_recount_parts = q(
-            "UPDATE {chord}"
-            " SET parts = (SELECT count(*) FROM {chord_part} WHERE group_id = %(gid)s)"
-            " WHERE group_id = %(gid)s"
-            " RETURNING parts"
-        )
+        self.chord_count_parts = q("SELECT count(*) FROM {chord_part} WHERE group_id = %(gid)s")
         self.chord_expire_parts = q(
             "UPDATE {chord_part} SET expires_at = now() + %(done_ttl)s * interval '1 second' WHERE group_id = %(gid)s"
         )

@@ -507,22 +507,6 @@ async def test_header_returns_wait_for_each_other_under_a_stricter_default_isola
     await app.backend.aclose()
 
 
-def test_a_chord_that_was_open_at_the_upgrade_still_runs_its_body(make_app, prefix, chord_body):
-    app = make_app()
-    group_id = str(uuid.uuid4())
-    app.backend.set_chord_size(group_id, 2)
-    body = chord_body(app)
-    requests = [Context(id=str(uuid.uuid4()), group=group_id, group_index=index, chord=body) for index in range(2)]
-    app.backend.on_chord_part_return(requests[0], states.SUCCESS, "before")
-    with psycopg.connect(POSTGRES_URL) as conn:
-        conn.execute(f'ALTER TABLE "{prefix}chord" DROP COLUMN parts')
-
-    upgraded = make_app()
-    upgraded.backend.on_chord_part_return(requests[1], states.SUCCESS, "after")
-
-    assert chord_body.dispatched == [["before", "after"]]
-
-
 @pytest.mark.asyncio(loop_scope="function")
 async def test_chord_runs_body_once_under_concurrent_async_returns(make_app):
     app = make_app()

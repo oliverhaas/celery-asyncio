@@ -230,9 +230,7 @@ On first use the backend creates three tables under an advisory lock, unless
 groups, and `celery_chord` and `celery_chord_part` hold chord counters and
 partial results. Payloads use the same encoding as the other key/value
 backends, so `result_serializer`, `result_compression` and `result_extended`
-work unchanged. With `create_tables` set to `False`, tables that 6.0.0a9 created
-need `ALTER TABLE celery_chord ADD COLUMN IF NOT EXISTS parts integer` once,
-before the update.
+work unchanged.
 
 Waiting callers (`AsyncResult.get()`, `await AsyncResult.aget()`, native group
 joins) wake through `LISTEN/NOTIFY` when a result is written, with a polling
