@@ -22,7 +22,7 @@ from kombu import Connection as KombuConnection
 from kombu import Consumer as KombuConsumer
 from kombu import Message, Queue
 from kombu.common import Broadcast, QoS
-from kombu.exceptions import ContentDisallowed, DecodeError, OperationalError
+from kombu.exceptions import ContentDisallowed, DecodeError, OperationalError, SerializerNotInstalled
 from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.limits import TokenBucket
 
@@ -2190,6 +2190,7 @@ class test_Consumer_undeliverable_messages(ConsumerTestCase):
         ("task", "error", "state"),
         [
             pytest.param("tests.known", ContentDisallowed("pickle"), "PENDING", id="content-type-not-accepted"),
+            pytest.param("tests.known", SerializerNotInstalled("yaml"), "PENDING", id="serializer-not-installed"),
             pytest.param("tests.nonexistent", DecodeError("not json"), "FAILURE", id="unknown-task"),
         ],
     )

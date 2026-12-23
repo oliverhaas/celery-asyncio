@@ -15,7 +15,7 @@ import time
 import warnings
 from collections import defaultdict
 
-from kombu.exceptions import ContentDisallowed, DecodeError, OperationalError
+from kombu.exceptions import DecodeError, OperationalError, SerializerNotInstalled
 from kombu.transport.native_delayed_delivery import DelayedQueue
 from kombu.utils.encoding import safe_repr
 from kombu.utils.limits import TokenBucket
@@ -543,7 +543,7 @@ class Consumer:
         if isinstance(name, str) and name not in self.strategies:
             # The body is decoded before anything looks at the name.
             return self.on_unknown_task(None, message, KeyError(name))
-        if isinstance(exc, ContentDisallowed):
+        if isinstance(exc, SerializerNotInstalled):  # ContentDisallowed too
             return self.on_invalid_task(None, message, exc)
         crit(
             MESSAGE_DECODE_ERROR,
@@ -910,7 +910,7 @@ class Consumer:
                         _reject,
                         callbacks,
                     )
-                except (InvalidTaskError, ContentDisallowed) as exc:
+                except (InvalidTaskError, SerializerNotInstalled) as exc:
                     return on_invalid_task(payload, message, exc)
                 except DecodeError as exc:
                     return self.on_decode_error(message, exc)
