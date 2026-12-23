@@ -58,7 +58,7 @@ from celery.utils.imports import gen_task_name, instantiate, qualname, symbol_by
 from celery.utils.log import get_logger
 from celery.utils.objects import mro_lookup
 from celery.utils.promises import starpromise
-from celery.utils.threads import call_in_thread
+from celery.utils.threads import call_in_own_thread
 from celery.utils.time import subtract_datetimes, timezone, to_utc
 
 
@@ -396,7 +396,7 @@ async def _asend_task_with_send_task(app, *args, **kwargs):
     """:meth:`Celery.asend_task` of an app class that only overrides :meth:`Celery.send_task`."""
     token = _asend_task_loop.set(asyncio.get_running_loop())
     try:
-        return await call_in_thread(functools.partial(app.send_task, *args, **kwargs))
+        return await call_in_own_thread(functools.partial(app.send_task, *args, **kwargs))
     finally:
         _asend_task_loop.reset(token)
 

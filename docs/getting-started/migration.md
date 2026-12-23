@@ -322,6 +322,10 @@ await result.aget(timeout=10)
   task. Celery only logs the exception and runs the task
 - `on_failure` and `after_return` also run when `task_eager_propagates` or
   `apply(throw=True)` raises the error of the task to the caller
+- An override of `Celery.send_task()` also counts for the tasks that async code
+  sends, unless the class overrides `asend_task()` too. It then runs in a
+  thread. A `send_task` that is patched into an app or a class that exists
+  counts only for the sync calls
 - A task with positional-only arguments refuses them as keywords when it is
   sent. In Celery it fails in the worker
 - `self.request.children` stays empty in a task that ignores its result

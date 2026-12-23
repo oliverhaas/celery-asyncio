@@ -2197,15 +2197,21 @@ class test_overridden_send_task:
         assert message.headers["tenant"] == "acme"
         assert message.headers["seen"] == ["connection", "queue"]
 
-    async def test_an_own_asend_task_is_left_alone(self):
-        class Both(Celery):
+    async def test_it_leaves_the_threads_of_the_loop_to_the_publish(self, monkeypatch):
+        async def look_up_the_host(transport):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(int), 1)
+            except TimeoutError:
+                raise AssertionError("no thread left for the publish") from None
+
+        class TenantApp(Celery):
             def send_task(self, *args, **kwargs):
-                raise AssertionError("not for an async caller")
+                return super().send_task(*args, **kwargs)
 
-            async def asend_task(self, *args, **kwargs):
-                return "sent"
+        monkeypatch.setattr(MemoryTransport, "connect", look_up_the_host)
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
 
-        assert await Both(set_as_current=False).asend_task("t") == "sent"
+        await TenantApp(set_as_current=False, broker="memory://").asend_task("t")
 
 
 class test_first_use_by_several_threads:

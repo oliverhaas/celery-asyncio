@@ -9,6 +9,7 @@ import threading
 import traceback
 import types
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
 from threading import TIMEOUT_MAX as THREAD_TIMEOUT_MAX
 from threading import get_ident
@@ -20,6 +21,7 @@ __all__ = (
     "Local",
     "LocalStack",
     "LocalManager",
+    "call_in_own_thread",
     "call_in_thread",
     "get_ident",
 )
@@ -29,10 +31,11 @@ __all__ = (
 thread_cleanup: ContextVar[Callable[[], None] | None] = ContextVar("thread_cleanup", default=None)
 
 
-async def call_in_thread(fn, /, *args, drop_cancel=False):
+async def call_in_thread(fn, /, *args, drop_cancel=False, executor=None):
     """Run blocking `fn` in a thread, with the caller's context, current app and active exception.
 
     A cancelled caller still waits for the call; with `drop_cancel` it then gets the result all the same.
+    The thread is one of `executor`, or else of the event loop.
     """
     from celery import _state
 
@@ -64,7 +67,7 @@ async def call_in_thread(fn, /, *args, drop_cancel=False):
 
     # Not wrapped in a task: that would pass a SystemExit on to the loop, and the loop cancels
     # its tasks when it closes.
-    future = loop.run_in_executor(None, copy_context().run, call)
+    future = loop.run_in_executor(executor, copy_context().run, call)
     cancelled = None
     while not future.done():
         try:
@@ -74,6 +77,18 @@ async def call_in_thread(fn, /, *args, drop_cancel=False):
     if cancelled is not None and not drop_cancel:
         raise cancelled
     return future.result()
+
+
+async def call_in_own_thread(fn, /, *args):
+    """Do what :func:`call_in_thread` does, in a new thread, for an `fn` that waits for the event loop.
+
+    The loop has few threads, and needs one to look up a host name. It gets none if `fn` waits in each of them.
+    """
+    executor = ThreadPoolExecutor(1)
+    try:
+        return await call_in_thread(fn, *args, executor=executor)
+    finally:
+        executor.shutdown(wait=False)
 
 
 class bgThread(threading.Thread):
