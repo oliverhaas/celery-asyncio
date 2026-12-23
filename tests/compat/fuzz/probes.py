@@ -109,7 +109,9 @@ def sent(message):
 
 
 def declared(queue):
-    """Return a queue as data. Without an exchange the two sides have different names for the default binding."""
+    """Return a queue or an exchange as data. Without an exchange the two sides have different names for the default binding."""
+    if isinstance(queue, Exchange):
+        return [queue.name, queue.type]
     arguments = dict(queue.queue_arguments or {})
     if queue.max_priority is not None:
         arguments["x-max-priority"] = queue.max_priority

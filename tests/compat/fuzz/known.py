@@ -24,6 +24,21 @@ def _(case, path, classic, ours):
     return path[-1:] == ("priority",) and case["how"].startswith("send_task") and classic is None and ours == default
 
 
+@known("messages", "a broker without exchanges is told the type of the one that a task goes to")
+def _(case, path, classic, ours):
+    return path[-1:] == ("declare",) and [item for item in ours if len(item) != 2] == classic
+
+
+@known("messages", "classic loses a task for a queue without an exchange when the exchange type is not direct")
+def _(case, path, classic, ours):
+    def sent_to(data):
+        return (
+            isinstance(data, tuple) and data[:1] == ("Queue",) and "exchange" not in data[2] and ours in ("", data[1])
+        )
+
+    return path[-1:] in {("exchange",), ("routing_key",)} and anywhere(case, sent_to)
+
+
 @known("canvas", "classic turns the tasks of a group inside of a group around")
 def _(case, path, classic, ours):
     def turned(data):
