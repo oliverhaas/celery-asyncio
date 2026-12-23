@@ -1300,6 +1300,19 @@ class test_tasks(TasksCase):
         (last_task,) = send_task.call_args.kwargs["chain"]
         assert last_task.options["link"] == [callback]
 
+    @pytest.mark.parametrize("as_list", [True, False], ids=["list", "single"])
+    def test_replace_does_not_change_the_link_of_the_last_task(self, as_list):
+        own, callback = self.mytask.si("own"), self.mytask.si("callback")
+        links = [own]
+        self.mytask.request.id = "id"
+        self.mytask.request.callbacks = [callback]
+        last_task = self.mytask.si().set(link=links if as_list else own)
+
+        replacement = self.mytask._prepare_replace(chain(self.mytask.si(), last_task))
+
+        assert replacement.tasks[-1].options["link"] == [own, callback]
+        assert links == [own]
+
     @pytest.mark.usefixtures("restore_logging")
     @pytest.mark.parametrize(
         "replacement",

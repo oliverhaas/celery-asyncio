@@ -1310,6 +1310,77 @@ class test_stamping_mechanism(CanvasCase):
             canvas.link_error(s("chain_link_error"))
             canvas.stamp(CustomStampingVisitor())
 
+    def test_a_link_does_not_get_the_stamps_of_the_one_before_it(self):
+        class LinkVisitor(StampingVisitor):
+            def on_signature(self, sig, **headers):
+                return {}
+
+            def on_callback(self, callback, **headers):
+                return {f"stamp_{callback.args[0]}": 1}
+
+            on_errback = on_callback
+
+        sig = self.identity.s(0)
+        links = {"link": ["a", "b"], "link_error": ["c", "d"]}
+        for option, names in links.items():
+            sig.set(**{option: [dict(self.identity.s(name)) for name in names]})
+        sig.stamp(LinkVisitor())
+
+        for option, names in links.items():
+            assert [link.options["stamped_headers"] for link in sig.options[option]] == [[f"stamp_{n}"] for n in names]
+
+    def test_a_canvas_as_callback_is_stamped_for_one_clone_only(self):
+        sig = self.identity.s(1).set(link=[chain(self.identity.s(2), self.identity.s(3))])
+        clones = [sig.clone(), sig.clone()]
+        for number, clone in enumerate(clones):
+            clone.stamp(stamp=number)
+
+        stamps = [[task.options["stamp"] for task in clone.options["link"][0].tasks] for clone in clones]
+        assert stamps == [[0, 0], [1, 1]]
+
+    def test_a_stamp_that_a_visitor_changes_is_not_shared_by_the_tasks_of_a_group(self):
+        class ArgsVisitor(StampingVisitor):
+            def on_signature(self, sig, tags, **headers):
+                tags.append(sig.args[0])
+
+            on_callback = on_signature
+
+        tags = ["given"]
+        x = group(self.identity.s(1), self.identity.s(2).set(link=[self.identity.s(3)]))
+        x.stamp(ArgsVisitor(), tags=tags)
+
+        assert [task.options["tags"] for task in x.tasks] == [["given", 1], ["given", 2]]
+        assert x.tasks[1].options["link"][0].options["tags"] == ["given", 3, 3]
+        assert tags == ["given"]
+
+    @pytest.mark.parametrize(
+        ("given", "added", "expected"),
+        [
+            (["given"], ["group"], ["given", "group"]),
+            ({"given": 1}, {"group": 2}, {"given": 1, "group": 2}),
+        ],
+        ids=["list", "dict"],
+    )
+    def test_a_stamp_that_a_group_visitor_adds_to_does_not_change_the_given_one(self, given, added, expected):
+        class GroupVisitor(StampingVisitor):
+            def on_signature(self, sig, **headers):
+                return {}
+
+            def on_group_start(self, group, **headers):
+                return {"stamp": added}
+
+        x = group(self.identity.s(1), self.identity.s(2))
+        x.stamp(GroupVisitor(), append_stamps=True, stamp=given)
+
+        assert [task.options["stamp"] for task in x.tasks] == [expected, expected]
+        assert len(given) == 1
+
+    def test_chord_stamp_without_a_visitor_reaches_the_body(self):
+        x = chord([self.add.s(1, 1), self.add.s(2, 2)], self.xsum.s())
+        x.stamp(stamp="value")
+
+        assert [sig.options["stamp"] for sig in (*x.tasks, x.body)] == ["value"] * 3
+
     @pytest.mark.parametrize(
         ("append_stamps", "expected"),
         [

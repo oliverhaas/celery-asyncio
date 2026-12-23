@@ -67,6 +67,11 @@ def maybe_unroll_group(group):
         return group.tasks[0] if size == 1 else group
 
 
+def _own_list(it):
+    """Return a copy of a caller's list, and anything else as a lazy ``regen()``."""
+    return list(it) if isinstance(it, list) and not isinstance(it, _regen) else regen(it)
+
+
 def _is_empty_group(task):
     """Return True if ``task`` is a group without members."""
     return isinstance(task, group) and isinstance(task.tasks, (list, tuple)) and not task.tasks
@@ -204,6 +209,8 @@ def _stamp_regen_task(task, visitor, append_stamps, **headers):
 def _merge_dictionaries(d1, d2, aggregate_duplicates=True):
     """Merge two dictionaries recursively into the first one.
 
+    The lists and dicts in it are replaced, not changed: other signatures may hold them too.
+
     Example:
     >>> d1 = {'dict': {'a': 1}, 'list': [1, 2], 'tuple': (1, 2)}
     >>> d2 = {'dict': {'b': 2}, 'list': [3, 4], 'set': {'a', 'b'}}
@@ -229,12 +236,13 @@ def _merge_dictionaries(d1, d2, aggregate_duplicates=True):
     for key, value in d1.items():
         if key in d2:
             if isinstance(value, dict):
-                _merge_dictionaries(value, d2[key], aggregate_duplicates)
+                d1[key] = value.copy()
+                _merge_dictionaries(d1[key], d2[key], aggregate_duplicates)
             else:
                 if isinstance(value, (int, float, str)):
                     d1[key] = [value] if aggregate_duplicates else value
                 if isinstance(d2[key], list) and isinstance(d1[key], list):
-                    d1[key].extend(d2[key])
+                    d1[key] = d1[key] + d2[key]
                 elif aggregate_duplicates:
                     if d1[key] is None:
                         d1[key] = []
@@ -465,6 +473,12 @@ class Signature(dict):
 
         if isinstance(task, dict):
             super().__init__(task)  # works like dict(d)
+            # Not shared with the dict: freezing one of two signatures made
+            # from it would give both the same task id.
+            for key in ("args", "kwargs", "options"):
+                value = self.get(key)
+                if isinstance(value, (list, dict)):
+                    self[key] = value.copy()
         else:
             # Also supports using task class/instance instead of string name.
             try:
@@ -725,11 +739,11 @@ class Signature(dict):
         """
         signature = self.clone()
         if args is not None:
-            signature.args = args
+            signature.args = tuple(args)
         if kwargs is not None:
-            signature.kwargs = kwargs
+            signature.kwargs = dict(kwargs)
         if options is not None:
-            signature.options = options
+            signature.options = dict(options)
         return signature
 
     def set(self, immutable=None, **options):
@@ -785,7 +799,7 @@ class Signature(dict):
 
         # Merge headers with visitor headers
         if visitor_headers is not None:
-            visitor_headers = visitor_headers or {}
+            visitor_headers = dict(visitor_headers)
             if "stamped_headers" not in visitor_headers:
                 visitor_headers["stamped_headers"] = list(visitor_headers.keys())
 
@@ -822,7 +836,8 @@ class Signature(dict):
             headers (Dict): Stamps that should be added to headers.
         """
         self.stamp_links(visitor, append_stamps, **headers)
-        headers = headers.copy()
+        # A group gives the same headers to all its tasks, and a visitor may change a list in them.
+        headers = deepcopy(headers)
         visitor_headers = None
         if visitor is not None:
             visitor_headers = visitor.on_signature(self, **headers) or {}
@@ -841,36 +856,33 @@ class Signature(dict):
                 If False, duplicated stamps will be replaced by the last stamp.
             headers (Dict): Stamps that should be added to headers.
         """
-        non_visitor_headers = headers.copy()
-
         # When we are stamping links, we want to avoid adding stamps from the linked signature itself
         # so we turn off self_headers to stamp the link only with the visitor and the headers.
         # If it's enabled, the link copies the stamps of the linked signature, and we don't want that.
         self_headers = False
 
-        # Stamp all of the callbacks of this signature
-        headers = deepcopy(non_visitor_headers)
-        for link in maybe_list(self.options.get("link")) or []:
-            link = maybe_signature(link, app=self.app)
-            visitor_headers = None
-            if visitor is not None:
-                visitor_headers = visitor.on_callback(link, **headers) or {}
-            headers = self._stamp_headers(
-                visitor_headers=visitor_headers, append_stamps=append_stamps, self_headers=self_headers, **headers
-            )
-            link.stamp(visitor, append_stamps, **headers)
-
-        # Stamp all of the errbacks of this signature
-        headers = deepcopy(non_visitor_headers)
-        for link in maybe_list(self.options.get("link_error")) or []:
-            link = maybe_signature(link, app=self.app)
-            visitor_headers = None
-            if visitor is not None:
-                visitor_headers = visitor.on_errback(link, **headers) or {}
-            headers = self._stamp_headers(
-                visitor_headers=visitor_headers, append_stamps=append_stamps, self_headers=self_headers, **headers
-            )
-            link.stamp(visitor, append_stamps, **headers)
+        for option, method in (("link", "on_callback"), ("link_error", "on_errback")):
+            links = []
+            for given in maybe_list(self.options.get(option)) or []:
+                link = maybe_signature(given, app=self.app)
+                if link is not given:
+                    # A link stored as a dict shares the tasks of a canvas with the other clones of this signature.
+                    link = link.clone()
+                # From the given headers each time: a link must not get the stamps of the one before it.
+                link_headers = deepcopy(headers)
+                visitor_headers = None
+                if visitor is not None:
+                    visitor_headers = getattr(visitor, method)(link, **link_headers) or {}
+                link_headers = self._stamp_headers(
+                    visitor_headers=visitor_headers,
+                    append_stamps=append_stamps,
+                    self_headers=self_headers,
+                    **link_headers,
+                )
+                link.stamp(visitor, append_stamps, **link_headers)
+                links.append(link)
+            if links:
+                self.options[option] = links
 
     def _with_list_option(self, key):
         """Gets the value at the given self.options[key] as a list.
@@ -893,7 +905,8 @@ class Signature(dict):
         """Appends the given value to the list at the given key in self.options."""
         items = self._with_list_option(key)
         if value not in items:
-            items.append(value)
+            # A new list: the caller may have passed the old one to other signatures too.
+            self.options[key] = [*items, value]
         return value
 
     def extend_list_option(self, key, value):
@@ -901,8 +914,7 @@ class Signature(dict):
 
         If the value is not a list, it will be converted to one.
         """
-        items = self._with_list_option(key)
-        items.extend(maybe_list(value))
+        self.options[key] = [*self._with_list_option(key), *maybe_list(value)]
 
     def link(self, callback):
         """Add callback task to be applied if this task succeeds.
@@ -1140,7 +1152,7 @@ class _chain(Signature):
         return cls(tasks, app=app, **d["options"])
 
     def __init__(self, *tasks, **options):
-        tasks = regen(tasks[0]) if len(tasks) == 1 and is_list(tasks[0]) else tasks
+        tasks = _own_list(tasks[0]) if len(tasks) == 1 and is_list(tasks[0]) else tasks
         super().__init__("celery.chain", (), {"tasks": tasks}, **options)
         self._use_link = options.pop("use_link", None)
         self.subtask_type = "chain"
@@ -1204,10 +1216,16 @@ class _chain(Signature):
             return type(self)(seq_concat_item(self.unchain_tasks(), other), app=self._app)
         return NotImplemented
 
-    def clone(self, *args, **kwargs):
-        to_signature = maybe_signature
-        signature = super().clone(*args, **kwargs)
-        signature.kwargs["tasks"] = [to_signature(sig, app=self._app, clone=True) for sig in signature.kwargs["tasks"]]
+    def clone(self, args=None, kwargs=None, **opts):
+        signature = super().clone(**opts)
+        tasks = [maybe_signature(sig, app=self._app, clone=True) for sig in signature.kwargs["tasks"]]
+        if (args or kwargs) and not self.immutable:
+            # A chain keeps no arguments of its own: they belong to the first step that runs.
+            for index, task in enumerate(tasks):
+                if not _is_empty_group(task) and not _is_empty_chain(task):
+                    tasks[index] = task.clone(args, kwargs)
+                    break
+        signature.kwargs["tasks"] = tasks
         return signature
 
     def unchain_tasks(self):
@@ -1264,6 +1282,8 @@ class _chain(Signature):
         args = args or ()
         kwargs = kwargs or {}
         app = self.app
+        # Extra options set to None are dismissed
+        options = {k: v for k, v in options.items() if v is not None}
         merged_options = dict(self.options, **options) if options else self.options
         return args, kwargs, app, merged_options
 
@@ -1452,6 +1472,11 @@ class _chain(Signature):
     # in order for a chain to be frozen, each of the members of the chain individually needs to be frozen
     # TODO figure out why we are always cloning before freeze
     def freeze(self, _id=None, group_id=None, chord=None, root_id=None, parent_id=None, group_index=None):
+        # A step kept as a dict would be frozen as a copy, and the ids lost.
+        self.tasks = [
+            task if isinstance(task, abstract.CallableSignature) else Signature.from_dict(task, app=self.app)
+            for task in self.tasks
+        ]
         _, results = self._frozen = self.prepare_steps(
             self.args,
             self.kwargs,
@@ -1473,7 +1498,7 @@ class _chain(Signature):
         if visitor is not None:
             visitor_headers = visitor.on_chain_start(self, **headers) or {}
         headers = self._stamp_headers(visitor_headers, append_stamps, **headers)
-        self.stamp_links(visitor, **headers)
+        self.stamp_links(visitor, append_stamps, **headers)
 
         for task in self.tasks:
             task.stamp(visitor, append_stamps, **headers)
@@ -1606,9 +1631,10 @@ class _chain(Signature):
 
             # first task gets partial args from chain
             if clone:
-                if is_first_task:
+                if is_first_task and not isinstance(task, _chain):
                     task = task.clone(args, kwargs)
                 else:
+                    # A chain is unrolled below, and its first task then gets the args.
                     task = task.clone()
             elif is_first_task:
                 task.args = tuple(args) + tuple(task.args)
@@ -1729,8 +1755,6 @@ class _chain(Signature):
             clone = task.clone()
             if link and index == last_index:
                 _extend_eager_link(clone, link)
-            # apply() takes the args because clone() folds them into the
-            # kwargs, where a nested chain or chord keeps only its tasks.
             res = clone.apply((last.get(),) if last else fargs, fkwargs, **task_options)
             res.parent, last, (fargs, fkwargs) = last, res, (None, None)
             # Ignore and Reject both mean "this task produced no result". A
@@ -1748,7 +1772,7 @@ class _chain(Signature):
         As in run(), the link fires once, on the last task that runs: the last
         non-empty one. link_error stays on every task, as on a worker.
         """
-        task_options = dict(self.options, **options)
+        task_options = {**self.options, **{k: v for k, v in options.items() if v is not None}}
         link = task_options.pop("link", None)
         last_index = max(
             (index for index, task in enumerate(tasks) if not _is_empty_group(task)),
@@ -1868,7 +1892,7 @@ class _basemap(Signature):
         return cls(*cls._unpack_args(d["kwargs"]), app=app, **d["options"])
 
     def __init__(self, task, it, **options):
-        super().__init__(self._task_name, (), {"task": task, "it": regen(it)}, immutable=True, **options)
+        super().__init__(self._task_name, (), {"task": task, "it": _own_list(it)}, immutable=True, **options)
 
     def _prepare_apply_async(self, args=None, kwargs=None, **opts):
         """Prepare arguments for apply_async without performing I/O."""
@@ -1937,7 +1961,7 @@ class chunks(Signature):
         return cls(*cls._unpack_args(d["kwargs"]), app=app, **d["options"])
 
     def __init__(self, task, it, n, **options):
-        super().__init__("celery.chunks", (), {"task": task, "it": regen(it), "n": n}, immutable=True, **options)
+        super().__init__("celery.chunks", (), {"task": task, "it": _own_list(it), "n": n}, immutable=True, **options)
 
     def __call__(self, **options):
         return self.apply_async(**options)
@@ -1966,7 +1990,10 @@ class chunks(Signature):
     def group(self):
         # need to evaluate generators
         task, it, n = self._unpack_args(self.kwargs)
-        return group((xstarmap(task, part, app=self._app) for part in _chunks(iter(it), n)), app=self._app)
+        # The group takes the options stored here (.set(), freeze()). Not a
+        # link: the group would call it once per chunk.
+        options = {k: v for k, v in self.options.items() if k != "link"}
+        return group((xstarmap(task, part, app=self._app) for part in _chunks(iter(it), n)), app=self._app, **options)
 
     @classmethod
     def apply_chunks(cls, task, it, n, app=None):
@@ -1978,16 +2005,15 @@ _GROUP_ONLY_OPTIONS = frozenset({"task_id", "group_id", "group_index", "chord"})
 
 
 def _maybe_group(tasks, app):
-    if isinstance(tasks, dict):
+    if isinstance(tasks, dict) and not isinstance(tasks, group):
         tasks = signature(tasks, app=app)
 
     if isinstance(tasks, group):
         # The group itself is dropped here, so give its execution options
         # (countdown, queue, ...) to its tasks, as group.apply_async() would.
+        # This clones them, so they are not shared with the group.
         options = {k: v for k, v in tasks.options.items() if k not in _GROUP_ONLY_OPTIONS}
-        tasks = tasks.tasks
-        if options:
-            tasks = _give_options(tasks, options, app)
+        tasks = _give_options(tasks.tasks, options, app)
     elif isinstance(tasks, _chain):
         tasks = tasks.tasks
     elif isinstance(tasks, abstract.CallableSignature):
@@ -2009,9 +2035,10 @@ def _give_options(tasks, options, app):
     def give(task):
         task = maybe_signature(task, app=app)
         if isinstance(task, group):
-            task = task.clone()
-            task.tasks = _give_options(task.tasks, options, app)
-            return task
+            # A shallow clone: the tasks are cloned one by one.
+            clone = Signature.clone(task)
+            clone.tasks = _give_options(task.tasks, options, app)
+            return clone
         return task.clone(**options)
 
     if isinstance(tasks, _regen):
@@ -2098,12 +2125,8 @@ class group(Signature):
 
         The tasks themselves can be dictionaries or signatures (or both).
         """
-        # We need to mutate the `kwargs` element in place to avoid confusing
-        # `freeze()` implementations which end up here and expect to be able to
-        # access elements from that dictionary later and refer to objects
-        # canonicalized here
-        orig_tasks = d["kwargs"]["tasks"]
-        d["kwargs"]["tasks"] = rebuilt_tasks = type(orig_tasks)(maybe_signature(task, app=app) for task in orig_tasks)
+        tasks = d["kwargs"]["tasks"]
+        rebuilt_tasks = type(tasks)(maybe_signature(task, app=app) for task in tasks)
         return cls(rebuilt_tasks, app=app, **d["options"])
 
     def __init__(self, *tasks, **options):
@@ -2113,15 +2136,21 @@ class group(Signature):
                 tasks = tasks.tasks
             if isinstance(tasks, abstract.CallableSignature):
                 tasks = [tasks.clone()]
-            if not isinstance(tasks, _regen):
-                # May potentially cause slow downs when using a
-                # generator of many tasks - Issue #6973
-                tasks = regen(tasks)
+            tasks = _own_list(tasks)
         super().__init__("celery.group", (), {"tasks": tasks}, **options)
         self.subtask_type = "group"
 
     def __call__(self, *partial_args, **options):
         return self.apply_async(partial_args, **options)
+
+    def clone(self, args=None, kwargs=None, **opts):
+        signature = super().clone(**opts)
+        if self.immutable:
+            args = kwargs = None
+        # The group keeps no arguments of its own: they go to each task, as in apply_async().
+        tasks = (maybe_signature(task, app=self._app).clone(args, kwargs) for task in self.tasks)
+        signature.tasks = regen(tasks) if isinstance(self.tasks, _regen) else list(tasks)
+        return signature
 
     def __or__(self, other):
         # An empty group as the body would give a chord nothing to call once
@@ -2159,13 +2188,12 @@ class group(Signature):
         args = args or ()
         if link is not None:
             raise TypeError("Cannot add link to group: use a chord")
-        if link_error is not None:
-            raise TypeError("Cannot add link to group: do that on individual tasks")
         app = self.app
         if not self.tasks:
             return None, app, None, None, None, add_to_parent
 
-        options, group_id, root_id = self._freeze_gid(options)
+        # As for a single task, this replaces the errbacks the tasks have.
+        options, group_id, root_id = self._freeze_gid({**options, "link_error": link_error})
         tasks = self._prepared(self.tasks, [], group_id, root_id, app)
         return args, app, options, group_id, tasks, add_to_parent
 
@@ -2189,7 +2217,7 @@ class group(Signature):
             return self.freeze()
 
         if app.conf.task_always_eager:
-            return self.apply(args, kwargs, **options)
+            return self.apply(args, kwargs, link_error=link_error, **options)
 
         p = barrier()
         results = list(self._apply_tasks(tasks, producer, app, p, args=args, kwargs=kwargs, **prep_options))
@@ -2258,7 +2286,7 @@ class group(Signature):
             return self.freeze()
 
         if app.conf.task_always_eager:
-            return await self.aapply(args, kwargs, **options)
+            return await self.aapply(args, kwargs, link_error=link_error, **options)
 
         p = barrier()
         results = await self._aapply_tasks(tasks, producer, app, p, args=args, kwargs=kwargs, **prep_options)
@@ -2381,13 +2409,13 @@ class group(Signature):
                 The generator yields tuples of the form ``(task, AsyncResult, group_id)``.
         """
         for index, task in enumerate(tasks):
-            if isinstance(task, CallableSignature):
+            if not isinstance(task, CallableSignature):
+                # serialized sigs must be converted to Signature.
+                task = from_dict(task, app=app)
+            elif not isinstance(task, group):
                 # local sigs are always of type Signature, and we
                 # clone them to make sure we don't modify the originals.
                 task = task.clone()
-            else:
-                # serialized sigs must be converted to Signature.
-                task = from_dict(task, app=app)
             if isinstance(task, group):
                 # needs yield_from :(
                 unroll = task._prepared(
@@ -2507,6 +2535,8 @@ class group(Signature):
 
     def _freeze_gid(self, options):
         """Freeze the group id by the existing task_id or a new UUID."""
+        # Extra options set to None are dismissed
+        options = {k: v for k, v in options.items() if v is not None}
         # remove task_id and use that as the group_id,
         # if we don't remove it then every task will have the same id...
         options = {
@@ -2516,7 +2546,9 @@ class group(Signature):
         options["group_id"] = group_id = options.pop("task_id", uuid())
         return options, group_id, options.get("root_id")
 
-    def _freeze_group_tasks(self, _id=None, group_id=None, chord=None, root_id=None, parent_id=None, group_index=None):
+    def _freeze_group_tasks(
+        self, _id=None, group_id=None, chord=None, root_id=None, parent_id=None, group_index=None, clone=True
+    ):
         """Freeze the tasks in the group.
 
         Note:
@@ -2562,6 +2594,7 @@ class group(Signature):
                     chord,
                     root_id,
                     parent_id,
+                    clone,
                 )
             )
             if isinstance(self.tasks, MutableSequence):
@@ -2592,7 +2625,7 @@ class group(Signature):
         # should be refactored to: (maybe_signature(task, app=self._app, clone=True) for task in tasks)
         yield from (maybe_signature(task, app=self._app).clone() for task in tasks)
 
-    def _freeze_unroll(self, new_tasks, group_id, chord, root_id, parent_id):
+    def _freeze_unroll(self, new_tasks, group_id, chord, root_id, parent_id, clone=True):
         """Generator for the frozen flattened group tasks.
 
         Creates a flattened list of the tasks in the group, and freezes
@@ -2607,6 +2640,7 @@ class group(Signature):
             chord (Chord): The chord to use for the tasks.
             root_id (str): The root_id to use for the tasks.
             parent_id (str): The parent_id to use for the tasks.
+            clone (bool): Freeze a clone of each task, not the task itself.
 
         Yields:
             AsyncResult: The frozen task.
@@ -2614,7 +2648,7 @@ class group(Signature):
         stack = deque(self.tasks)
         group_index = 0
         while stack:
-            task = maybe_signature(stack.popleft(), app=self._app).clone()
+            task = maybe_signature(stack.popleft(), app=self._app)
             # if this is a group, flatten it by adding all of the group's tasks to the stack
             if isinstance(task, group):
                 # extendleft() reverses, so reverse first to keep declaration order.
@@ -2622,6 +2656,8 @@ class group(Signature):
             elif _is_empty_chain(task):
                 continue
             else:
+                if clone:
+                    task = task.clone()
                 new_tasks.append(task)
                 yield task.freeze(
                     group_id=group_id, chord=chord, root_id=root_id, parent_id=parent_id, group_index=group_index
@@ -2784,8 +2820,11 @@ class _chord(Signature):
     def freeze(self, _id=None, group_id=None, chord=None, root_id=None, parent_id=None, group_index=None):
         if not isinstance(self.tasks, group):
             self.tasks = group(self.tasks, app=self.app)
-        # first freeze all tasks in the header
-        header_result = self.tasks.freeze(parent_id=parent_id, root_id=root_id, chord=self.body)
+        # first freeze all tasks in the header. They belong to this chord: a clone at
+        # each level would clone the innermost task of nested chords many times.
+        header_result = self.app.GroupResult(
+            *self.tasks._freeze_group_tasks(parent_id=parent_id, root_id=root_id, chord=self.body, clone=False)
+        )
         self.id = self.tasks.id
         # secondly freeze all tasks in the body: those that should be called after the header
 
@@ -2835,9 +2874,10 @@ class _chord(Signature):
         if visitor is not None:
             visitor.on_chord_header_end(self, **headers)
 
-        if visitor is not None and self.body is not None:
-            visitor_headers = visitor.on_chord_body(self, **headers) or {}
-            headers = self._stamp_headers(visitor_headers, append_stamps, **headers)
+        if self.body is not None:
+            if visitor is not None:
+                visitor_headers = visitor.on_chord_body(self, **headers) or {}
+                headers = self._stamp_headers(visitor_headers, append_stamps, **headers)
             self.body.stamp(visitor, append_stamps, **headers)
 
     def _prepare_apply_async(self, args=None, kwargs=None, task_id=None, **options):
@@ -2851,8 +2891,10 @@ class _chord(Signature):
         args = tuple(args) + tuple(self.args) if args and not self.immutable else self.args
         body = kwargs.pop("body", None) or self.kwargs["body"]
         kwargs = dict(self.kwargs["kwargs"], **kwargs)
+        # Extra options set to None are dismissed: a worker sends priority=None, which must not replace the body's.
+        options = {k: v for k, v in options.items() if v is not None}
         # countdown/eta delay the header: as a run() keyword countdown is the chord_unlock retry interval.
-        header_delay = {key: options.pop(key) for key in _HEADER_DELAY_OPTIONS if options.get(key) is not None}
+        header_delay = {key: options.pop(key) for key in _HEADER_DELAY_OPTIONS if key in options}
         # Cloning with link= would replace the body's own callbacks: run() adds them to the body instead.
         callbacks = {key: options.pop(key) for key in ("link", "link_error") if key in options}
         body = body.clone(**self._body_options(options))
@@ -2862,7 +2904,8 @@ class _chord(Signature):
             body = self._add_body_callbacks(body, dict(self.options, **callbacks))
         tasks = self.tasks
         if isinstance(tasks, group):
-            tasks = tasks.clone()
+            # A shallow clone: freezing the header clones its tasks.
+            tasks = Signature.clone(tasks)
         else:
             # Freezing replaces mutable header lists in place. Copy the list
             # without adding another layer of lookahead to lazy generators.
@@ -3022,17 +3065,16 @@ class _chord(Signature):
         with ``task_allow_error_cb_on_chord_header`` enabled, it is not
         added to the header tasks, nor to the header of a chord that is a
         task of a group body. Neither may reach the header: a group refuses
-        them.
+        ``link`` and gives ``link_error`` to each of its tasks.
 
         Returns the body to use: a copy when there are callbacks to link.
         """
         callbacks = maybe_list(options.pop("link", None)) or []
         errbacks = maybe_list(options.pop("link_error", None)) or []
         if callbacks or errbacks:
-            # Linking changes the signatures in a group or chord, which clone() shares with the caller's.
-            body = _clone_with_members(body)
+            body = body.clone()
         for callback in callbacks:
-            callback = _clone_with_members(maybe_signature(callback, app=body._app))
+            callback = maybe_signature(callback, app=body._app, clone=True)
             if isinstance(body, group) and not body.tasks:
                 body.append_to_list_option("link", callback)
             else:
@@ -3084,6 +3126,9 @@ class _chord(Signature):
         header.options["task_id"] = group_id
         # Reattach the callback that _strip_chord_header_links removed before publishing the header.
         header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)
+        if not header.tasks and all(body.options.get(key) is None for key in _HEADER_DELAY_OPTIONS):
+            # run() sends the body at once, so the delay goes to the body.
+            body.options.update(header_delay)
         # With both countdown and eta set, the task layer prefers countdown, as for a single task.
         return body, bodyres, group_id, header_result_args, {**options, **header_delay}
 
@@ -3336,26 +3381,10 @@ def _extend_eager_link(sig, link):
     """Add a chain's link to ``sig``, a clone of the chain's last task, for apply()."""
     if isinstance(sig, _chord):
         # chord.apply() only applies the body and never reads the chord's own
-        # link. chord.link() would append to the first task of a group body,
-        # which the cloned group shares with the caller's canvas.
+        # link. chord.link() would append to the first task of a group body.
         sig.body.extend_list_option("link", link)
     else:
         sig.extend_list_option("link", link)
-
-
-def _clone_with_members(sig):
-    """Clone ``sig`` and the signatures in it that ``link()`` changes.
-
-    ``clone()`` keeps the tasks of a group, so linking a callback to the
-    clone would change the original group as well. ``link()`` goes on to
-    the tasks of a group and to the body of a chord.
-    """
-    sig = maybe_signature(sig, clone=True)
-    if isinstance(sig, group):
-        sig.tasks = [_clone_with_members(task) for task in sig.tasks]
-    elif isinstance(sig, _chord):
-        sig.body = _clone_with_members(sig.body)
-    return sig
 
 
 def _link_error_to_body_tasks(sig, errback, runs_as_group=True):
@@ -3406,3 +3435,13 @@ def maybe_signature(d, app=None, clone=False):
         if app is not None:
             d._app = app
     return d
+
+
+try:
+    import yaml
+except ImportError:
+    pass
+else:
+    # The yaml serializer refuses subclasses of dict and list by default.
+    yaml.SafeDumper.add_multi_representer(Signature, lambda dumper, sig: dumper.represent_dict(dict(sig)))
+    yaml.SafeDumper.add_multi_representer(_regen, lambda dumper, tasks: dumper.represent_list(list(tasks)))

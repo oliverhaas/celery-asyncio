@@ -14,6 +14,7 @@ from celery._state import _task_stack
 from celery.canvas import (
     Signature,
     _chain,
+    _chord,
     _maybe_group,
     _merge_dictionaries,
     chain,
@@ -29,6 +30,7 @@ from celery.canvas import (
 from celery.exceptions import CPendingDeprecationWarning, Ignore, Reject
 from celery.result import AsyncResult, EagerResult, GroupResult, result_from_tuple
 from celery.utils.functional import _regen
+from kombu.serialization import dumps, loads
 
 SIG = Signature(
     {"task": "TASK", "args": ("A1",), "kwargs": {"K1": "V1"}, "options": {"task_id": "TASK_ID"}, "subtask_type": ""},
@@ -257,6 +259,47 @@ class test_Signature(CanvasCase):
         assert x.replace(options={"task_id": "123"}).options == {
             "task_id": "123",
         }
+
+    @pytest.mark.parametrize(
+        "copy",
+        [
+            lambda sig: Signature(dict(sig)),
+            lambda sig: sig.replace(args=sig.args, kwargs=sig.kwargs, options=sig.options),
+        ],
+        ids=["from_dict", "replace"],
+    )
+    def test_a_copy_does_not_share_ids_and_arguments(self, copy):
+        sig = Signature("TASK", kwargs={"a": 1}, options={"queue": "own"})
+        copies = [copy(sig), copy(sig)]
+        for index, copied in enumerate(copies):
+            copied.options["task_id"] = copied.kwargs["a"] = index
+
+        assert [(copied.options["task_id"], copied.kwargs["a"]) for copied in copies] == [(0, 0), (1, 1)]
+        assert sig == Signature("TASK", kwargs={"a": 1}, options={"queue": "own"})
+
+    @pytest.mark.parametrize("option", ["link", "link_error"])
+    def test_linking_does_not_change_the_list_of_the_caller(self, option):
+        callbacks = [Signature("A")]
+        sig = Signature("TASK").set(**{option: callbacks})
+        getattr(sig, option)(Signature("B"))
+
+        assert sig.options[option] == [Signature("A"), Signature("B")]
+        assert callbacks == [Signature("A")]
+
+    @pytest.mark.parametrize("canvas", [group, _chain, lambda tasks: xmap(Signature("TASK"), tasks)])
+    def test_a_canvas_does_not_share_the_list_of_the_caller(self, canvas):
+        tasks = [Signature("A"), Signature("B")]
+        sig = canvas(tasks)
+        tasks.append(Signature("C"))
+
+        assert (sig.kwargs.get("tasks") or sig.kwargs["it"]) == [Signature("A"), Signature("B")]
+
+    def test_yaml(self):
+        pytest.importorskip("yaml")
+        sig = Signature("TASK", link=Signature("B")) | group(Signature("C", (i,)) for i in range(2)) | Signature("D")
+        content_type, encoding, data = dumps(sig, serializer="yaml")
+
+        assert loads(data, content_type, encoding, accept=["yaml"]) == json.loads(json.dumps(sig))
 
     def test_set(self):
         assert Signature("TASK", x=1).set(task_id="2").options == {
@@ -578,8 +621,49 @@ class test_chunks(CanvasCase):
         self.app.conf.task_always_eager = True
         chunks.apply_chunks(app=self.app, **x["kwargs"])
 
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    async def test_every_chunk_is_sent_with_the_options_of_the_signature(self, use_async):
+        x = self.add.chunks([(i, i) for i in range(4)], 2).set(queue="own", priority=3, countdown=10, expires=60)
+        frozen = x.freeze()
+        with patch.object(self.app, "asend_task" if use_async else "send_task") as send:
+            result = await x.aapply_async(priority=5) if use_async else x.apply_async(priority=5)
+
+        expected = {"queue": "own", "priority": 5, "countdown": 10, "expires": 60}
+        assert result.id == frozen.id
+        assert send.call_count == 2
+        for sent in send.call_args_list:
+            assert sent.kwargs.items() >= expected.items()
+
 
 class test_chain(CanvasCase):
+    def test_clone_gives_the_arguments_to_the_first_task(self):
+        x = chain(self.add.s(2), self.add.s(4))
+
+        assert [task.args for task in x.clone((1,)).tasks] == [(1, 2), (4,)]
+        assert [task.args for task in x.tasks] == [(2,), (4,)]
+
+    @pytest.mark.parametrize(
+        ("steps", "sent_first"),
+        [
+            (lambda add: [group([add.s(), add.s()])], 2),
+            (lambda add: [_chain([group([add.s(), add.s()])])], 2),
+            (lambda add: [group([chain(add.s(), add.s(4))]), add.s(6)], 1),
+        ],
+        ids=["group", "chain_of_group", "group_of_chain"],
+    )
+    def test_a_leading_group_gets_the_arguments(self, steps, sent_first):
+        x = _chain(steps(self.add), app=self.app)
+        with patch.object(self.app, "send_task") as send_task:
+            x.apply_async((1,), {"y": 5})
+
+        assert [sent.args[1:3] for sent in send_task.call_args_list] == [((1,), {"y": 5})] * sent_first
+
+    def test_freeze_keeps_the_ids_of_steps_given_as_dicts(self):
+        x = _chain([dict(self.add.s(1, 1)), dict(self.add.s(2))], app=self.app)
+        result = x.freeze()
+
+        assert [task.options["task_id"] for task in x.tasks] == [result.parent.id, result.id]
+
     def test_chain_of_chain_with_a_single_task(self):
         s = self.add.s(1, 1)
         assert chain([chain(s)]).tasks == list(chain(s).tasks)
@@ -1277,6 +1361,14 @@ class test_chain(CanvasCase):
         assert res.get() == 16
         assert fired == [(None, 16)]
 
+    def test_a_link_of_none_keeps_the_link_of_the_chain_in_eager(self):
+        self.app.conf.task_always_eager = True
+        record, fired = self._recorder()
+        x = chain(self.add.s(4, 4), self.add.s(8)).set(link=record.s())
+        x.apply(link=None)
+
+        assert fired == [(None, 16)]
+
     def test_chain_link_fires_once_on_trailing_chord_in_eager(self):
         self.app.conf.task_always_eager = True
         record, fired = self._recorder()
@@ -1713,10 +1805,37 @@ class test_group(CanvasCase):
         with pytest.raises(TypeError):
             x.apply_async(link=self.add.s(2, 2))
 
-    def test_cannot_link_error_on_group(self):
+    @pytest.mark.parametrize("eager", [False, True], ids=["sent", "eager"])
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    async def test_link_error_option_goes_to_every_task(self, use_async, eager):
+        self.app.conf.task_always_eager = eager
+        errback = self.add.s(2, 2)
         x = group([self.add.s(2, 2), self.add.s(4, 4)])
-        with pytest.raises(TypeError):
-            x.apply_async(link_error=self.add.s(2, 2))
+        method = ("a" if use_async else "") + ("apply" if eager else "apply_async")
+        with patch.object(Signature, method, AsyncMock() if use_async else Mock()) as apply:
+            if use_async:
+                await x.aapply_async(link_error=errback)
+            else:
+                x.apply_async(link_error=errback)
+
+        assert [sent.kwargs["link_error"] for sent in apply.call_args_list] == [errback, errback]
+
+    def test_clone_does_not_share_tasks_and_gives_them_the_arguments(self):
+        x = group([self.add.s(2), group([self.add.s(4)])])
+        clone = x.clone((1,))
+        clone.stamp(stamp="value")
+        clone.freeze()
+
+        assert [task.args for task in clone.tasks] == [(1, 2), (1, 4)]
+        assert x.tasks == [self.add.s(2), group([self.add.s(4)])]
+
+    def test_clone_keeps_a_generator_lazy(self):
+        made = []
+        x = group(made.append(i) or self.add.s(i, i) for i in range(3))
+        clone = x.clone()
+
+        assert not made
+        assert [task.args for task in clone.tasks] == [(0, 0), (1, 1), (2, 2)]
 
     def test_group_with_group_argument(self):
         g1 = group(self.add.s(2, 2), self.add.s(4, 4), app=self.app)
@@ -1910,6 +2029,13 @@ class test_group(CanvasCase):
         x["args"] = None
         value = group_type.from_dict(dict(x))
         assert value and isinstance(value, group_type)
+
+    def test_groups_from_one_dict_do_not_share_tasks(self):
+        given = json.loads(json.dumps(group([self.add.s(2, 2)])))
+        stamped, other = group.from_dict(given), group.from_dict(given)
+        stamped.stamp(stamp="value")
+
+        assert "stamp" not in other.tasks[0].options
 
     @pytest.mark.parametrize("group_type", [group, group_subclass])
     def test_from_dict_deep_deserialize(self, group_type):
@@ -2622,6 +2748,14 @@ class test_chord(CanvasCase):
             _state.task_join_will_block = fixture_task_join_will_block
             result.task_join_will_block = fixture_task_join_will_block
 
+    def test_a_frozen_header_is_cloned_once(self):
+        header = group([self.add.s(i, i) for i in range(3)])
+        header.freeze()
+        with patch.object(Signature, "clone", autospec=True, side_effect=Signature.clone) as clone:
+            chord(header, self.xsum.s()).freeze()
+
+        assert [made.args for made in clone.call_args_list] == [(task,) for task in header.tasks]
+
     @pytest.mark.parametrize("chord_type", [chord, chord_subclass])
     def test_from_dict(self, chord_type):
         header = self.add.s(1, 2)
@@ -2737,7 +2871,7 @@ class test_chord(CanvasCase):
 
         with subtests.test(msg="Verify the errback is not linked"):
             # header
-            for child_sig in header_mock:
+            for child_sig in chord_sig.tasks:
                 child_sig.link_error.assert_not_called()
             # body
             body.link_error.assert_not_called()
@@ -2746,7 +2880,7 @@ class test_chord(CanvasCase):
             self.app.conf.task_allow_error_cb_on_chord_header = False
             chord_sig.link_error(errback_sig)
             # header
-            for child_sig in header_mock:
+            for child_sig in chord_sig.tasks:
                 child_sig.link_error.assert_not_called()
             # body
             body.link_error.assert_called_once_with(errback_sig)
@@ -2755,7 +2889,7 @@ class test_chord(CanvasCase):
             self.app.conf.task_allow_error_cb_on_chord_header = True
             chord_sig.link_error(errback_sig)
             # header
-            for child_sig in header_mock:
+            for child_sig in chord_sig.tasks:
                 child_sig.link_error.assert_called_once_with(errback_sig.clone(immutable=True))
             # body
             body.link_error.assert_has_calls([call(errback_sig), call(errback_sig)])
@@ -3067,6 +3201,44 @@ class test_chord(CanvasCase):
         for header_call in aapply_async.call_args_list:
             assert header_call.kwargs["countdown"] == 10
         assert apply_chord.call_args.kwargs["countdown"] == 1
+
+    @pytest.mark.parametrize(
+        ("body_options", "expected"),
+        [({}, {"countdown": 10}), ({"eta": sentinel.eta}, {"eta": sentinel.eta})],
+        ids=["body_without_delay", "body_with_eta"],
+    )
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    async def test_the_delay_reaches_the_body_when_the_header_is_empty(self, use_async, body_options, expected):
+        x = _chord([], self.xsum.s().set(**body_options), app=self.app)
+        with patch.object(self.app, "asend_task" if use_async else "send_task") as send:
+            if use_async:
+                await x.aapply_async(countdown=10)
+            else:
+                x.apply_async(countdown=10)
+
+        sent = send.call_args.kwargs
+        assert {key: sent[key] for key in ("countdown", "eta") if sent.get(key) is not None} == expected
+        assert not x.body.options.keys() - body_options.keys()
+
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    async def test_a_priority_of_none_keeps_that_of_the_body(self, use_async):
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.xsum.s().set(priority=7))
+        method = "aapply_async" if use_async else "apply_async"
+        with patch.object(self.app.backend, "apply_chord") as apply_chord, patch.object(Signature, method):
+            if use_async:
+                await x.aapply_async(priority=None)
+            else:
+                x.apply_async(priority=None)
+
+        assert apply_chord.call_args.args[1].options["priority"] == 7
+
+    @pytest.mark.parametrize("canvas", [group, chain])
+    def test_a_priority_of_none_keeps_that_of_the_canvas(self, canvas):
+        x = canvas([self.add.s(2, 2), self.add.s(4, 4)]).set(priority=7)
+        with patch.object(self.app, "send_task") as send_task:
+            x.apply_async(priority=None)
+
+        assert send_task.call_args_list[0].kwargs["priority"] == 7
 
     @pytest.mark.parametrize("allow_header_errbacks", [False, True])
     @pytest.mark.parametrize("key", ["link", "link_error"])

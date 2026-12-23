@@ -1482,7 +1482,6 @@ class Task:
 
         Arguments:
             sig (Signature): signature to replace with.
-            visitor (StampingVisitor): Visitor API object.
 
         Raises:
             ~@Replaced: This is always raised when called in asynchronous context.
@@ -1522,8 +1521,7 @@ class Task:
         # proceed to link further tasks from the original request below.
         # Leaving them on the chain as well would link them twice.
         if isinstance(sig, _chain) and "link" in sig.options:
-            final_task_links = sig.tasks[-1].options.setdefault("link", [])
-            final_task_links.extend(maybe_list(sig.options.pop("link")))
+            sig.tasks[-1].extend_list_option("link", sig.options.pop("link"))
         # We need to freeze the replacement signature with the current task's
         # ID to ensure that we don't disassociate it from the existing task IDs
         # which would break previously constructed results objects. The chord
