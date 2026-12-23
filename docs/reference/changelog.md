@@ -1,5 +1,488 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `group.apply_async()` and `aapply_async()` raised
+  `TypeError: Cannot add link to group` for `link_error`. The option now goes to
+  each task of the group and replaces the errbacks the task has, as it does for
+  a single task. `link` is still refused (upstream #4281)
+- `task_repr_maxlevels` sets how many levels of nested arguments the logs and
+  the events show. The default stays 3, and 0 or `None` means no limit. The
+  setting was accepted before and did nothing (upstream #10371)
+- `redis_client_name` and `redis_backend_credential_provider` have a default of
+  `None`. Reading them from `app.conf` raised `AttributeError` when they were
+  not set
+- `Scheduler.producer` exists again. It is `None`, because each publish finds
+  its own connection. A scheduler written for Celery that passes it to
+  `apply_entry()` works
+- `from kombu.utils import reprkwargs` works, as in kombu
+- `Queue.as_dict()` also returns `no_declare`, `expires`, `message_ttl`,
+  `max_length`, `max_length_bytes`, `max_priority` and `consumer_arguments`,
+  and `Queue.from_dict()` rebuilds the queue from it (upstream kombu #2580 and
+  #2942)
+- `kombu.transport.valkey_redis` and the Valkey/Redis result backend follow a
+  redis-py `StreamingCredentialProvider`, such as the one of `redis-entraid`.
+  Each new token is sent on the open connections. Before, the server closed
+  them when the old token ran out. This needs redis-py: valkey-py cannot
+  replace the credentials of an open connection
+
+### Changed
+
+- `clone()` of a group and of a chain now clones the tasks too, and gives
+  `args` and `kwargs` to the tasks that run first. A chord among them gets only
+  the `args`. A chord with a group as its header no longer shares the tasks with
+  that group. Code that changed a task through the original group after it had
+  built the chord must change the chord's own tasks
+- An option of `None` given to `apply_async()` of a group, chain or chord no
+  longer replaces the option set on the canvas, as for a single task
+- `self.request.children` stays empty in a task that ignores its result, unless
+  `store_errors_even_if_ignored` is set
+- `app.backend.async_client` of the Redis and Valkey result backends is the client
+  of the running event loop. It raises `RuntimeError` when no loop runs, and
+  it can no longer be assigned. `redis_max_connections` limits the connections
+  of each event loop, not of each thread
+- `on_failure` and `after_return` run for a task that fails with
+  `task_eager_propagates` or `apply(throw=True)`. The error still goes to the
+  caller, and an error of these hooks is only logged
+- A `task_prerun` receiver that raises `Reject`, `Ignore` or `Retry` stops the
+  task: the body does not run, and the task ends as if the body had raised it.
+  A `task.retry()` there with no retries left fails the task. The exception was
+  only logged, and the task ran
+- A path in `task_annotations` to a class that the module does not have raises
+  an error when the task is bound. It was ignored, so for example a rate limit
+  set there did not apply (upstream #10774)
+- `task_default_priority` applies to `send_task()` with a name that the sending
+  process does not know
+- `crontab` refuses an expression of which it dropped a part before:
+  `"10-20-30"` was read as `"10-20"`, and `"1-5 / 2"` as `"1-5"`
+- **Upgrade note:** a `Queue` in `task_queues` without a `routing_key` is bound
+  with `task_default_routing_key`, as in Celery 5. It was bound with its own
+  name, so a task sent with the default key did not arrive. The setting
+  defaults to `task_default_queue`. Queues in the dict form keep their name as
+  the key. The change matters when several `Queue` objects without a key share
+  an exchange, which can also be the default one:
+  - On a shared topic exchange every task sent to one of these queues reaches
+    all of them and runs once for each, also a task sent with `queue="a"`
+  - On a shared direct exchange a task sent with that exchange and the default
+    key reaches all of them. A task sent with `queue="a"` still reaches only
+    `a`
+  - On a new broker a task sent with that exchange and `routing_key="a"` no
+    longer reaches queue `a`. An existing broker keeps the old binding beside
+    the new one
+
+  To keep the old routing, give each queue its key:
+  `Queue("a", exchange, routing_key="a")`
+- `Connection.as_uri()`, `info()` and `repr()` show the path of a URL as it was
+  written: the RabbitMQ virtual host `%2F` stays `%2F`. A URL that cannot be
+  read is shown as `<unparsable url>`, where `as_uri()` raised `ValueError`
+- On Redis and Valkey, a message in a queue with `x-expires` or
+  `queue_expires` has a TTL of twice that time plus seven days. Processes of
+  this release renew it when they declare the queue and regularly while they
+  run. Older releases do not renew it, although they keep the queue. After a
+  rollback, or while old workers run beside new producers, a message that waits
+  longer than the TTL is lost, unless a process of this release declares the
+  queue within that time
+- A process with a shorter `queue_expires` or `x-expires` than another one no
+  longer shortens the time of a queue on Redis and Valkey. A lower value
+  applies when the old time is over
+- `LRUCache` raises `ValueError` for a negative limit
+- Workers now look for each other at start (mingle) with every URL of a RabbitMQ
+  or Redis/Valkey broker and with PostgreSQL, not only with `amqp://` and
+  `redis://`. The start, and each reconnect to the broker, takes about one second
+  longer there. `--without-mingle` turns it off. With `amqps://`, `rediss://`,
+  `valkey://` and `valkeys://` they also follow each other's events (gossip),
+  which `--without-gossip` turns off
+- The PostgreSQL result backend checks a connection when it takes it from its
+  pool, which costs one short round trip per operation. While the server is
+  down, a call now waits up to 30 seconds for a connection and then raises
+  `psycopg_pool.PoolTimeout`. Before, some calls failed at once with the error
+  of the broken connection. A sync call inside a running event loop blocks the
+  loop for that time, from the first call of the outage on
+- `add_consumer()` and `cancel_consumer()` in `celery.worker.control` are
+  coroutines. A program that calls them directly has to await them. Remote
+  control through `app.control` stays the same
+- `result_backend_always_retry` now also covers `await result.aget()`,
+  `forget()`, checking whether a result exists, and saving, restoring and
+  deleting a group, both sync and async. Before, it covered only storing a
+  result and the sync read. With the setting on and the default
+  `result_backend_max_retries`, such a call waits as long as the backend is
+  down. `get()` and `aget()` of a group still raise the connection error
+- `result_chord_join_timeout` no longer limits the join of a chord with a group
+  in its header on Valkey/Redis and PostgreSQL, as no task waits for other
+  results there. It still limits the join on the other backends and sets the
+  lease on the start of a chord's body
+- When a task of a group inside a chord header fails, the chord on Valkey/Redis
+  and PostgreSQL now fails with the error of that task, as it does for every
+  other header task. Before, it was `ChordError("Join error: ...")`
+
+### Fixed
+
+- A chain that is sent twice gets a new id each time. The first send left its id
+  in the chain, so `workflow.delay()` a second time returned the result of the
+  first run, and both runs wrote to the same key. A chain that you froze
+  yourself keeps its ids (upstream #11239)
+- A chain that ends in a group no longer waits for ever when an earlier step
+  fails. The failure was stored under the id of the group and not for its
+  members, so `get()` on the result blocked, and as a chord header the chain kept
+  the body from running without an error (upstream #11223)
+- A chord inside the header of another chord fails the outer chord when its own
+  header fails. The outer chord stayed `PENDING`, in most forms without an
+  errback. An errback that is linked to the outer chord now runs once, with the
+  id of the outer body, unless `task_allow_error_cb_on_chord_header` also links
+  it to the header tasks. It ran for the inner chord only, more than once or not
+  at all. Upgrade the workers before the processes that send such chords, as an
+  older worker runs no errback for them (upstream #10784)
+- A chord whose header task ends in a group with another chord in it, such as
+  `chain(a, group(chord([b], c), d))`, no longer stays `PENDING` after every
+  task has succeeded
+- A chord header task that replaces itself with a chord returns its result to
+  the outer chord when the body of the new chord is a chain, a group or a chord.
+  The outer chord stayed `PENDING`, although every task had succeeded
+- `chord.set_immutable()` works on a chord that was frozen, where it raised
+  `AttributeError`
+- `chunks` ignored its own options: `add.chunks(...).set(queue="q")` went to the
+  default queue, and `countdown`, `priority`, `expires` and a frozen id were
+  lost as well. They are now used if the `chunks` is sent on its own or through
+  `.group()`, but a `link` is still dropped. Inside a group, chain or chord, or
+  after JSON, only the task that sends the chunks gets the options, and the
+  chunks still go to the default queue
+- Changing one signature could change another. Signatures made with
+  `sig.replace(...)` or from one dict shared their ids, arguments and tasks, a
+  group or chain used the list of the caller, and `link()` added to a list given
+  to several signatures. Each signature now has its own (upstream #5193, #11190)
+- `self.replace()` with a chain added the callbacks of the running task to the
+  `link` list of the last task in that chain. If the code kept that list, the
+  next run called the old callbacks again. A single signature as the `link`
+  raised `AttributeError`
+- `clone(args, kwargs)` of a chain lost both, and so did
+  `chain(group(...)).apply_async(args, kwargs)`. The first tasks now get them. A
+  chain that begins with a chord passes on only the `args`
+- Stamps leaked: a second `link` or `link_error` also got the stamps of the
+  first one, the tasks of a group added to one shared list, and clones of a task
+  with a chain or group as its callback stamped the same callback
+- `chord.stamp(key="value")` did not stamp the body, only a visitor did
+  (upstream #10698)
+- The priority set on a chord body, group or chain was lost when a worker sent
+  the canvas as the next step of a chain (upstream #7517)
+- `countdown` and `eta` were ignored by a chord with an empty header, so the body
+  ran at once. The body now waits, unless it has a delay of its own. If the body
+  is a chain or group, a delay set on its first tasks is replaced
+- `result.get(callback=f, propagate=False)` and `aget()` did not call `f` when the
+  result was cached already
+- A signature with a callback, and any chain, group or chord, could not be sent
+  with the yaml serializer: "cannot represent an object" (upstream #6901)
+- A task that ignores its result kept the result objects of all tasks it sent in
+  memory until it ended (upstream #11197)
+- A chain built from dicts that contained a group returned another id for that
+  group than the one it was frozen with
+- The example for `collect()` in the API docs returned an empty list
+- The question of `celery purge` and the help of `celery beat --schedule` missed a
+  space between two sentences
+- `asyncio.run(result.aget())` no longer fails with `RuntimeError: Event loop
+  is closed` on every second call in the same thread. The same error made
+  `asyncio.run(chord(...).aapply_async())` send the header tasks of a chord
+  whose body then never ran. The Redis and Valkey result backends kept one async
+  client per thread, but its connections only work on the event loop that
+  opened them. Each event loop now has a client of its own, which is closed when
+  the loop shuts down
+- `result_backend_thread_safe = True` no longer loses results and chord parts in
+  a worker with more than one loop worker. The loop workers shared the
+  connections of one async client, and tasks failed with errors such as
+  `attached to a different loop`
+- A worker no longer logs `asynchronous generator is already running`, `Task was
+  destroyed but it is pending!` or `Event loop is closed` errors when it shuts
+  down with the PostgreSQL result backend, and the loop workers close their
+  result connections. A loop worker now cancels what still runs on its event loop
+  before it closes the loop, as `asyncio.run()` does
+- A process that sends tasks from many short event loops no longer keeps data of
+  the closed ones. With `task_send_sent_event` each `asyncio.run` left one event
+  loop in memory, and loops closed without `shutdown_asyncgens()` also left
+  their broker connections open
+- A worker that is PID 1 of a container no longer ignores a `SIGTERM` that
+  arrives while it starts. The container ran on until it was killed
+- With `acks_late`, `acks_on_failure_or_timeout: False` in `task_annotations`
+  rejects the message of a failed task again. The message was acknowledged and
+  so did not reach a dead letter queue
+- `self.retry(kwargs=...)` and `@app.task(pydantic=True)` no longer fail with
+  `NameError` when the task has a type hint that is imported only under
+  `TYPE_CHECKING`. An argument whose model is imported only there is not
+  validated
+- `task_routes` patterns with `?` or `[...]` match. Only patterns with `*` did
+- `app.conf.task_routes = ...` after the first task was sent takes effect. Only
+  `app.conf.update()` did
+- `celery control revoke_by_stamped_headers` with several values for one header
+  revokes the tasks of all of them, not only of the last one. A value can
+  contain `=`
+- Workers no longer look offline in `celery.events.State` when the clocks of
+  the hosts differ. A task event swapped the time of the sender and of the
+  receiver
+- `EagerResult.get()` works inside a task, so `task.apply().get()` no longer
+  raises "Never call result.get() within a task!"
+- `exists()` and `aexists()` of an eager result return `True` instead of raising
+  `AttributeError`
+- `celery status`, `inspect` and `control` say "Could not connect to the message
+  broker" when Valkey, Redis or RabbitMQ is down
+- Beat goes on when the clock of the host is set back by more than a minute
+  while it runs. It sent nothing until the clock had caught up. A `crontab` time
+  that comes again runs again
+- A tick of beat with 1,000 entries takes 0.1 to 0.4 ms instead of 0.7 to
+  1.4 ms, and sending 1,000 due tasks takes less than half the time. After beat
+  wrote its schedule file, a tick takes nearly as long as before (upstream
+  #10167)
+- A retry no longer copies the `x-death`, `x-first-death-*` and
+  `x-last-death-*` headers of the message. RabbitMQ before 4.0.1 could take the
+  retry for a dead letter cycle and drop it (upstream #10095)
+- `override_backends` works. The setting was ignored
+- `beat.cron_starting_deadline=60` on the command line is read as a number
+- `strict_typing` in the configuration applies to the tasks
+- `crontab(minute=None)` means every minute, and `None` works for the other
+  fields too. It raised a `TypeError`
+- `crontab(day_of_week="mon, wed")` works. The space before a name raised a
+  `ValueError`
+- A setting with a namespace, such as `CELERY_TASK_ALWAYS_EAGER`, is no longer
+  reported as deprecated
+- A task with positional-only arguments refuses them as keywords when it is
+  sent. The worker failed the task later
+- `LimitedSet(minlen=5)` without a `maxlen` no longer raises an error
+- An argument that just fits the length limit no longer gets an ellipsis in logs
+  and events
+- `app._backend = None` drops the backend, so that the next use builds a new one
+- A `Consumer` or `SimpleQueue` goes on receiving after a producer on the same
+  connection had to reconnect. The reconnect opened a new channel without the
+  consumers, and `drain_events()` waited for ever without an error. A consumer
+  whose own callback publishes and reconnects goes on as well; on Redis that
+  publish waited for the callback it ran in. Messages that were not acked
+  before the reconnect are delivered again (upstream kombu b1fa8baa3)
+- Messages of an expired queue no longer stay in Redis for ever. `x-expires`
+  removed the queue and its index, but not the messages
+- Waiting messages of a queue with `x-expires` or `queue_expires` on Redis and
+  Valkey were lost around a restart of the workers. A new process first
+  prolonged the queue after half of that time, which was too late when less was
+  left, and a process with a shorter time cut the queue of the others down to
+  its own
+- A broker URL with `ssl_cert_reqs=CERT_REQUIRED`, `CERT_OPTIONAL` or
+  `CERT_NONE` works for `rediss://` and `valkeys://`, as in Celery and in the
+  result backend. Only `required`, `optional` and `none` did. The option of the
+  same name in `broker_transport_options` also takes the constants of `ssl`
+  with valkey-py
+- `Queue.from_dict()` keeps the type and the options of an `Exchange` object.
+  It made each exchange durable and direct
+- A message with the content type `application/json; charset=utf-8` is read as
+  JSON. It was refused as untrusted content
+- Passwords are masked in the second and later failover URLs, in the query
+  (`password`, `sslpassword`, `token`, `secret`, `api_key`), in PostgreSQL
+  connection strings, and in each server of a Sentinel backend URL. The worker
+  banner, `celery report`, `as_uri()`, `info()`, `repr()` and the logs showed
+  them
+- A broker or result URL with a raw `/`, `#` or `?` in the password no longer
+  shows the start of the password in `Port could not be cast to integer value`.
+  The error now says to quote these characters
+- Masked URLs with an IPv6 host keep the brackets around it
+- `zoneinfo` finds its zones on Windows and in very small images: `tzdata` is a
+  dependency now, as in Celery
+- The first wait of a connection or publish retry is no longer than
+  `interval_max`. A larger `interval_start` was used as it was
+- The YAML serializer reads `memoryview` and `bytearray` bodies
+- `retry_over_time(timeout=...)` ends when the time is up. It could wait one
+  more interval
+- Bodies compressed with real gzip can be read. Only the zlib format was, under
+  the same content type
+- `register_type()` for a subclass wins over the one for its base class,
+  whatever the order they were registered in
+- `Producer.publish(reply_to=Queue(...))` sends the name of the queue. It
+  raised `TypeError`
+- `exchange_delete()` on Redis and Valkey also forgets the bindings in this
+  process. The next publish brought them back
+- `delivery_info["redelivered"]` is set on the memory and filesystem transports
+- On the filesystem transport, a problem with the control folder raises
+  `ChannelError`, and two connections with different control folders no longer
+  share the types of their exchanges
+- `LRUCache` keeps its limit and gets a lock of its own when it is copied or
+  merged with `|`, counts an overwritten key as recently used, and `incr()`
+  keeps the entry when its value is not a number
+- `LamportClock.sort_heap()` returns the event with the lowest process id when
+  all events have the same clock value. It left the last one out
+- `version_string_as_tuple()` reads versions with build metadata, such as
+  `4.0.0+beta.2.6.g65c3daf`
+- On RabbitMQ, a task is no longer lost after the broker closes the worker's
+  channel. The transport opened a new channel without a word, and the ack of a
+  task from the old one then acknowledged another message, which never ran if
+  the worker stopped before it got to it. The worker now restarts its consumer,
+  as after a lost connection, and the broker sends the open messages again. The
+  new channel gets the prefetch count too, where the broker used to send the
+  whole queue at once
+- `app.control.add_consumer()` and `celery control add_consumer` answer with the
+  error when the broker refuses the queue, for example because it exists with
+  other arguments. They answered "ok", and the refusal closed the channel under
+  the running tasks. `cancel_consumer` also answers only after it is done
+- On RabbitMQ, a worker consumes again after a queue of its own is deleted and
+  created again, and after the broker stops a consumer whose message stayed
+  unacknowledged for too long, which quorum queues do after 30 minutes. It
+  took no more tasks until a restart, but still answered `inspect ping`
+- On RabbitMQ, a worker with `eta`, `countdown` or retry tasks no longer takes
+  far more messages than its prefetch count allows. Each change of the count
+  gave it a full new window, so one worker could take a whole classic queue
+  while the others had nothing to do. For one queue the management UI can now
+  show up to four consumers of a worker, whose prefetch counts add up, and a
+  quorum queue also counts cancelled ones until their messages are acked
+- A RabbitMQ queue with `x-single-active-consumer` stays with its worker when
+  that worker gets tasks with an `eta` or `countdown` or finishes tasks after a
+  reconnect. Each of them could pass the queue to a waiting worker while the
+  first one still ran tasks. A worker that uses the queue with `no_declare`
+  passes it on less often than before, but still does
+- On RabbitMQ, a waiting `drain_events()` returns when its channel is closed, and
+  the next call on that channel raises a channel error. Both waited forever
+- On RabbitMQ, a loop that calls `ensure_connection()` after an error from
+  `drain_events()` no longer blocks the event loop forever when the connection is
+  cut while another task publishes on it. Both calls took the dead connection for
+  a live one, and never let the event loop report the loss
+- On RabbitMQ, a worker with a `Broadcast` or another auto-delete queue no
+  longer stops with "NOT_FOUND - no queue" at the first task with an `eta` or
+  `countdown`, and again after each restart
+- On RabbitMQ, a worker no longer exits with "RESOURCE_LOCKED - cannot obtain
+  exclusive access to locked queue" after it loses its connection or restarts
+  under the same node name. The broker can keep the control queue locked for a
+  few minutes. The worker logs a warning, runs tasks and answers control
+  commands once the queue is free. If the queue is still locked after five
+  minutes, it logs an error that names the likely cause, a second worker with
+  the same node name
+- Two `inspect` or `control` calls in a row on RabbitMQ no longer fail at random
+  with `ChannelLockedResource`. Each connection gets a reply queue with a new
+  name
+- A worker on RabbitMQ could stop with `ChannelLockedResource` after a lost
+  connection, because it declared the reply queue of its startup sync again. The
+  reply queue of an `inspect` or `control` call is now dropped, on every broker,
+  when the call ends
+- A task that its hard time limit put back into the queue (`task_acks_late` with
+  `task_acks_on_timeout` off) was reported as failed first: `get()` raised
+  `TimeLimitExceeded`, a chord ran its errback, and errbacks and `task_failure`
+  ran, for a task that then ran again and could succeed. Nothing is reported
+  for such a run now (upstream a651e086b)
+- An async task that ended with an exception that is not an `Exception`, such
+  as one that derives from `BaseException` directly or a `BaseExceptionGroup`,
+  never ended for its caller: nothing was stored, `get()` and a chord waited
+  for ever, and the worker listed the task as active until it stopped. It now
+  fails with `WorkerLostError`, as a sync task does (upstream 13d88ca82)
+- A sync task whose `on_success` handler, or other code that runs after the
+  result is stored, raised such an exception was stored as `FAILURE` over its
+  result. It is reported as succeeded, as for `SystemExit`
+- A revoked task ran anyway when the worker had already handed it to its pool,
+  where it waited for a free slot. The same went for one revoked by a stamped
+  header and one that passed its `expires` there. Its state went from
+  `REVOKED` to `SUCCESS`, and a chord that had failed over the revoke still had
+  its member run. The worker now checks again when the task gets its slot, and
+  acknowledges it without running it (upstream d3548df3b)
+- `revoke(terminate=True)` of an async task that waited for a slot in the pool
+  left its message unacknowledged: it held a prefetch slot, stayed listed as
+  reserved, and ran after the next restart of the worker
+- A worker whose RabbitMQ connection had gone silent, for example after a failed
+  node or a dropped NAT entry, did not stop on `SIGTERM`, and not on `SIGQUIT`
+  either: it waited up to six minutes for an answer, longer than an orchestrator
+  does. It now waits 5 seconds for an answer and ends about 2 seconds later. A
+  running task can still be acknowledged when the broker is only slow. Redis and
+  PostgreSQL have no such limit: an idle worker takes about a minute to stop on
+  a silent Redis, and more than two on a silent PostgreSQL (upstream e48dc8e6d)
+- During a short outage of the result backend, the time limits of a task ran on
+  while it stored its state. A task that had finished in time, or had returned a
+  partial result after its soft time limit, could be stored as failed. Both
+  limits now leave a finished task the 20 seconds its result store may take. An
+  `acks_late` task with a hard limit shorter than its soft one failed with
+  `TimeLimitExceeded` without having run, where it now goes back to the queue
+  (upstream 8fde6a01c)
+- A sync task could stay `STARTED` for ever when its hard time limit fired during
+  an outage of the result backend: the late `STARTED` replaced the stored
+  failure, and `get()` never returned. The worker now stops trying to store
+  `STARTED` a second before the time limit, with `result_backend_always_retry`
+  as well
+- A repeating timer of a custom worker bootstep stopped for good at the first
+  reconnect to the broker: the worker emptied its whole timer. It now cancels
+  only the entries of the lost connection (upstream 5138433e0)
+- A worker that restarted itself, after `worker_max_tasks_per_child`,
+  `worker_max_memory_per_child` or a stuck thread, forgot what had been revoked
+  and ran a revoked task with an ETA. It now hands the revoked ids and stamps to
+  the new process, without `--statedb` as well
+- With a `valkey://`, `valkeys://`, `rediss://`, `amqps://` or `postgresql://`
+  broker, a new worker did not learn from the others what had been revoked. With
+  `valkey://`, `valkeys://` and `rediss://` the `task-sent` events of a client
+  never reached a monitor either (upstream 263584bab)
+- A task that ran while the worker reconnected to the broker sent no
+  `task-succeeded`, `task-failed` or `task-retried` event, so Flower showed it as
+  started for ever (upstream 730ab395c)
+- `worker_concurrency = "auto"` ended the worker with a `TypeError`, and `-c auto`
+  was refused. Both now mean the default: the pool takes its size from
+  `--loop-workers`, `--loop-concurrency` and `--sync-workers` (upstream
+  c174222e8)
+- With `worker_deduplicate_successful_tasks`, a chord body never ran when the
+  worker of a header task died between storing the result and counting it for the
+  chord: the redelivered task was skipped as already done. It is still skipped,
+  but counted
+- With `worker_deduplicate_successful_tasks`, a redelivered task with
+  `trail=False` that had already succeeded sent its callbacks and the next step
+  of its chain a second time
+- While Redis was read-only, as it is during a failover, the worker reconnected
+  several times a second and logged more `Event worker.offline buffered` warnings
+  with each try. It now waits a second before it replaces a connection that was
+  lost at once
+- Handlers of the `worker_shutdown` signal did not run on a cold shutdown, for
+  example after `SIGQUIT` or a second `Ctrl+C`. They now run once for every
+  shutdown (upstream e9239d3de)
+- With `task_retry_on_worker_lost`, a task whose result is ignored stayed `RETRY`
+  in the result backend after its worker was lost, although the next run
+  succeeded (upstream 5d83c46eb)
+- Workers in different time zones warned about each other with `Substantial drift
+  ... may mean clocks are out of sync`, although their clocks were right (upstream
+  6e435fc9c)
+- The first calls to the PostgreSQL result backend after its server closed the
+  idle connections, for example in a restart, no longer raise `AdminShutdown` or
+  `OperationalError`. A waiting `get()` or `aget()` also goes on when its
+  connection is cut
+- A frozen chord that is sent again after one of its header tasks failed runs
+  its body. On Valkey/Redis it failed at once with the old error, and on
+  PostgreSQL it could fail or stay `PENDING` when it was sent again within five
+  minutes (upstream #11238). This also holds when it is sent again as soon as
+  its failure can be read
+- The filesystem backend runs the body of a frozen chord each time the chord is
+  sent, not only the first time
+- Chords finish with a filesystem backend on a file system without hard links.
+  The body never ran there. When a chord cannot be claimed, its body is now sent
+  without the claim (upstream #11135)
+- A chord with a header chain that ends in a group no longer stays `PENDING` on
+  `cache+memory://` and the other key/value backends (upstream #11186)
+- On the same backends only the last header task of a chord loads the saved
+  header. Before, every header task loaded all of it (upstream #11176)
+- A chord with a group in its header no longer fails with a `TimeoutError` on
+  Valkey/Redis and PostgreSQL when the result of a header task expires before the
+  last one finishes. `result_chord_expires` had no effect there
+- A chord inside another chord that is sent again and fails again calls its
+  errbacks again, and the outer chord fails with the new error. It kept the
+  error of the first run
+- `await result.aget(timeout=2)` ends at its timeout while the PostgreSQL server
+  is down. It took up to 30 seconds
+- Large chords finish faster on PostgreSQL. Each header task that finished
+  renewed the rows of all others, which are now renewed only when they near
+  their expiry
+- `get()` and `aget()` of a group whose task ids are `uuid.UUID` objects no
+  longer raise `KeyError` on PostgreSQL (upstream #10406)
+- `group_result.then(callback)` calls back after `await group_result.aget()` on
+  Valkey/Redis
+- `forget()`, `aforget()` and `delete()` of the filesystem backend no longer
+  raise `FileNotFoundError` for a result that does not exist, and `cleanup()`
+  goes on when another process removes a file first
+- A pickled filesystem backend keeps its `expires`
+- With `max_retries` set to `None` in `task_publish_retry_policy` and the broker
+  down, `celery.chord_unlock` no longer tries for ever to send the chord body,
+  which held its worker slot (upstream #10975)
+- `valkeys://` result backend URLs accept `ssl_cert_reqs=CERT_REQUIRED`,
+  `CERT_OPTIONAL` and `CERT_NONE` with valkey-py, and log a warning when the
+  certificate is not verified. Every connection failed with `Invalid SSL
+  Certificate Requirements Flag`. The constants of the `ssl` module in
+  `redis_backend_use_ssl` now also work for async calls with valkey-py, and
+  `None` as `ssl_cert_reqs` there turns the check off with both client libraries
+- Options in the URL of a Valkey result backend, such as `socket_timeout=5`, are
+  converted to numbers when redis-py is not installed
+
 ## v6.0.0a8
 
 ### Added
@@ -1089,8 +1572,8 @@ upstream commit it came from.
   drained, because the time it spent full was counted as refill time. A
   rate-limited task type therefore ran tasks back to back after an idle spell.
   The bucket's timestamp now moves on while it is full (upstream 6170fb81)
-- `retry_over_time`, which the connection and publish retries use, could wait
-  longer than `interval_max` between two attempts: the intervals ran up to
+- `retry_over_time`, which the Redis result backend uses for its retries, could
+  wait longer than `interval_max` between two attempts: the intervals ran up to
   `interval_max` plus `interval_start`, and a time an errback returned was not
   capped. No wait is longer than `interval_max` now (upstream a16dd843)
 - On the filesystem transport an exchange name went into the path of its control
