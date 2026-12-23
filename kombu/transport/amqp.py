@@ -893,7 +893,7 @@ class Channel:
                 float(properties["timestamp"]),
                 tz=UTC,
             )
-        for name in ("correlation_id", "reply_to", "message_id", "app_id", "type"):
+        for name in ("correlation_id", "reply_to", "message_id", "app_id", "user_id", "type"):
             if name in properties:
                 msg_kwargs[name] = properties[name]
 
@@ -1411,6 +1411,8 @@ class Channel:
             properties["timestamp"] = incoming.timestamp.timestamp()
         if incoming.app_id:
             properties["app_id"] = incoming.app_id
+        if incoming.user_id:
+            properties["user_id"] = incoming.user_id
         if incoming.type:
             properties["type"] = incoming.type
 

@@ -132,6 +132,7 @@ def _make_incoming_message(
     message_id: str | None = None,
     timestamp: datetime | None = None,
     app_id: str | None = None,
+    user_id: str | None = None,
     type: str | None = None,
     redelivered: bool = False,
 ) -> MagicMock:
@@ -153,6 +154,7 @@ def _make_incoming_message(
     msg.message_id = message_id
     msg.timestamp = timestamp
     msg.app_id = app_id
+    msg.user_id = user_id
     msg.type = type
     msg.redelivered = redelivered
     msg.ack = AsyncMock()
@@ -696,11 +698,11 @@ class TestChannelPublish:
         expected_ts = datetime.fromtimestamp(1700000000.0, tz=UTC)
         assert aio_msg.timestamp == expected_ts
 
-    async def test_publish_with_app_id_and_type(self, channel, aio_channel):
+    async def test_publish_with_app_id_user_id_and_type(self, channel, aio_channel):
         envelope = (
             b'{"body": "x", "content-type": "application/json",'
             b' "content-encoding": "utf-8",'
-            b' "properties": {"app_id": "celery", "type": "myapp.add"},'
+            b' "properties": {"app_id": "celery", "user_id": "guest", "type": "myapp.add"},'
             b' "headers": {}}'
         )
 
@@ -708,6 +710,7 @@ class TestChannelPublish:
 
         aio_msg = aio_channel.default_exchange.publish.call_args[0][0]
         assert aio_msg.app_id == "celery"
+        assert aio_msg.user_id == "guest"
         assert aio_msg.type == "myapp.add"
 
     async def test_publish_transient_delivery_mode(self, channel, aio_channel):
@@ -1459,12 +1462,13 @@ class TestChannelConvertMessage:
         assert msg.delivery_info["exchange"] == ""
         assert msg.delivery_info["routing_key"] == ""
 
-    def test_timestamp_app_id_type_mapped(self, channel):
+    def test_timestamp_app_id_user_id_type_mapped(self, channel):
         ts = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
         incoming = _make_incoming_message(
             delivery_tag=1,
             timestamp=ts,
             app_id="celery",
+            user_id="guest",
             type="myapp.add",
         )
 
@@ -1472,13 +1476,15 @@ class TestChannelConvertMessage:
 
         assert msg.properties["timestamp"] == ts.timestamp()
         assert msg.properties["app_id"] == "celery"
+        assert msg.properties["user_id"] == "guest"
         assert msg.properties["type"] == "myapp.add"
 
-    def test_none_timestamp_app_id_type_omitted(self, channel):
+    def test_none_timestamp_app_id_user_id_type_omitted(self, channel):
         incoming = _make_incoming_message(
             delivery_tag=1,
             timestamp=None,
             app_id=None,
+            user_id=None,
             type=None,
         )
 
@@ -1486,6 +1492,7 @@ class TestChannelConvertMessage:
 
         assert "timestamp" not in msg.properties
         assert "app_id" not in msg.properties
+        assert "user_id" not in msg.properties
         assert "type" not in msg.properties
 
     def test_none_headers_from_incoming(self, channel):
