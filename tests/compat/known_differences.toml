@@ -33,9 +33,11 @@ kombu.simple.SimpleQueue.{clear,close,get,get_nowait,put,qsize}: became async
 kombu.transport.{base,filesystem,memory}.Transport.create_channel: became async
 kombu.transport.{filesystem,memory}.Channel.after_reply_message_received: became async
 kombu.transport.filesystem.Channel.{basic_ack,basic_cancel,basic_consume,basic_qos,basic_recover,basic_reject,close,
-    drain_events,exchange_delete,queue_bind,queue_delete,queue_purge,queue_unbind}: became async
+    drain_events,exchange_bind,exchange_delete,queue_bind,queue_delete,queue_purge,queue_unbind}: became async
 kombu.transport.memory.Channel.{basic_ack,basic_cancel,basic_consume,basic_qos,basic_recover,basic_reject,close,
-    drain_events,exchange_delete,queue_bind,queue_delete,queue_purge,queue_unbind}: became async
+    drain_events,exchange_bind,exchange_delete,queue_bind,queue_delete,queue_purge,queue_unbind}: became async
+kombu.transport.native_delayed_delivery.{bind_queue_to_native_delayed_delivery_exchange,
+    declare_native_delayed_delivery_exchanges_and_queues}: became async
 '''
 
 [[difference]]
@@ -56,6 +58,7 @@ celery.worker.consumer.connection.Connection.{shutdown,start}: became async
 celery.worker.consumer.consumer.Consumer.{add_task_queue,cancel_task_queue,connect,connection_for_read,
     connection_for_write,ensure_connected,on_connection_error_after_connected,shutdown,start,stop}: became async
 celery.worker.consumer.consumer.Evloop.start: became async
+celery.worker.consumer.delayed_delivery.DelayedDelivery.start: became async
 celery.worker.consumer.events.Events.{shutdown,start}: became async
 celery.worker.consumer.gossip.Gossip.start: became async
 celery.worker.consumer.heart.Heart.{shutdown,start,stop}: became async
@@ -208,9 +211,8 @@ kind = "deliberate"
 reason = "They described child processes, which do not exist here."
 docs = "getting-started/migration.md#Removed settings"
 api = '''
-celery.utils.quorum_queues: module gone
 celery.worker.consumer.Agent: gone
-celery.worker.consumer.{agent,delayed_delivery}: module gone
+celery.worker.consumer.agent: module gone
 celery.worker.worker.WorkController.setup_defaults: parameters timer_cls, timer_precision, autoscaler_cls, pool_putlocks, pool_restarts, worker_lost_wait, pool_start_method gone, swallowed by **kwargs
 celery.worker.worker.WorkController.{pool_putlocks,pool_restarts,timer_cls,timer_precision,worker_lost_wait}: gone
 '''
@@ -236,7 +238,7 @@ kombu.connection.Connection.__init__: parameters userid, password, virtual_host,
 kombu.connection.Connection.__init__: positional order: self, hostname, userid, password, virtual_host, port, insist, ssl, transport, connect_timeout, transport_options, login_method, uri_prefix, heartbeat, failover_strategy, alternates, credential_provider -> self, hostname, transport_options, connect_timeout, failover_strategy
 '''
 settings = '''
-{broker_native_delayed_delivery_queue_type,broker_pool_limit}: gone
+broker_pool_limit: gone
 '''
 
 [[difference]]
@@ -324,7 +326,7 @@ reason = "The schemes that work are listed in the migration guide."
 docs = "getting-started/migration.md#Broker URL schemes"
 api = '''
 kombu.transport.{SLMQ,SQS,azureservicebus,azurestoragequeues,confluentkafka,consul,etcd,gcpubsub,librabbitmq,
-    mongodb,native_delayed_delivery,pgmq,pyamqp,pyro,qpid,sqlalchemy,virtual,zookeeper}: module gone
+    mongodb,pgmq,pyamqp,pyro,qpid,sqlalchemy,virtual,zookeeper}: module gone
 kombu.transport.{TRANSPORT_ALIASES,get_transport_cls,resolve_transport,supports_librabbitmq,symbol_by_name}: gone
 '''
 
@@ -347,10 +349,11 @@ kombu.transport.filesystem.Channel.__init__: parameter connection gone
 kombu.transport.filesystem.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack, arguments
 kombu.transport.filesystem.Channel.basic_qos: parameters prefetch_size, apply_global gone
 kombu.transport.filesystem.Channel.drain_events: parameter callback gone
+kombu.transport.filesystem.Channel.exchange_bind: parameter nowait gone
 kombu.transport.filesystem.Channel.exchange_delete: parameters if_unused, nowait gone
 kombu.transport.filesystem.Channel.{Consumer,Message,Producer,QoS,basic_get,
     basic_publish,body_encoding,channel_id,closed,codecs,connection,control_folder,cycle,data_folder_in,
-    data_folder_out,deadletter_queue,decode_body,default_priority,do_restore,encode_body,exchange_bind,
+    data_folder_out,deadletter_queue,decode_body,default_priority,do_restore,encode_body,
     exchange_declare,exchange_types,exchange_unbind,flow,from_transport_options,get_bindings,get_exchanges,
     get_table,list_bindings,max_priority,message_to_python,min_priority,prepare_message,prepare_queue_arguments,
     processed_folder,qos,queue_declare,state,store_processed,supports_fanout,transport_options,typeof}: gone
@@ -371,10 +374,11 @@ kombu.transport.memory.Channel.__init__: parameter connection gone
 kombu.transport.memory.Channel.basic_consume: positional order: self, queue, no_ack, callback, consumer_tag -> self, queue, callback, consumer_tag, no_ack, arguments
 kombu.transport.memory.Channel.basic_qos: parameters prefetch_size, apply_global gone
 kombu.transport.memory.Channel.drain_events: parameter callback gone
+kombu.transport.memory.Channel.exchange_bind: parameter nowait gone
 kombu.transport.memory.Channel.exchange_delete: parameters if_unused, nowait gone
 kombu.transport.memory.Channel.{Consumer,Message,Producer,QoS,basic_get,basic_publish,
     body_encoding,channel_id,closed,codecs,connection,cycle,deadletter_queue,decode_body,default_priority,
-    do_restore,encode_body,events,exchange_bind,exchange_declare,exchange_types,exchange_unbind,flow,
+    do_restore,encode_body,events,exchange_declare,exchange_types,exchange_unbind,flow,
     from_transport_options,get_bindings,get_exchanges,get_table,list_bindings,max_priority,message_to_python,
     min_priority,prepare_message,prepare_queue_arguments,qos,queue_declare,queues,state,supports_fanout,
     typeof}: gone
@@ -386,6 +390,16 @@ kombu.transport.memory.Channel: base class kombu.transport.base.StdChannel gone
 kombu.transport.memory.Channel: base class kombu.transport.virtual.base.AbstractChannel gone
 kombu.transport.memory.Transport.{Cycle,channel_max,channels,cycle,global_state,on_message_ready,polling_interval,
     state}: gone
+'''
+
+[[difference]]
+cause = "Names inside the modules for delayed tasks on RabbitMQ"
+kind = "deliberate"
+reason = "They are written anew for asyncio, and the worker connects again like everywhere else."
+docs = "getting-started/migration.md#Quorum queues and delayed tasks"
+api = '''
+celery.worker.consumer.delayed_delivery.{MAX_RETRIES,RETRIED_EXCEPTIONS,RETRY_INTERVAL,VALID_QUEUE_TYPES}: gone
+kombu.transport.native_delayed_delivery.{Connection,binding}: gone
 '''
 
 [[difference]]

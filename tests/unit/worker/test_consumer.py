@@ -2025,6 +2025,25 @@ class test_Consumer_TaskQueues(ConsumerTestCase):
             assert self.extra not in c.app.amqp.queues
             assert self.extra not in c.app.amqp.queues.consume_from
 
+    async def test_a_quorum_queue_added_later_gets_delayed_tasks_too(self):
+        async with KombuConnection("memory://") as conn:
+            c = await self.consumer_on(conn, [])
+            c.connection.transport.driver_type = "amqp"
+            c.connection.channel = AsyncMock()
+            channel = c.connection.channel.return_value.__aenter__.return_value
+            channel._transport.refused_errors = (ChannelError,)
+
+            await c.add_task_queue(
+                self.extra,
+                exchange_type="topic",
+                routing_key=self.extra,
+                queue_arguments={"x-queue-type": "quorum"},
+            )
+
+        assert {call.args[:2] for call in channel.exchange_bind.await_args_list} == {
+            (self.extra, "celery_delayed_delivery")
+        }
+
     async def test_cancel_task_queue_stops_consuming_from_it(self):
         async with KombuConnection("memory://") as conn:
             c = await self.consumer_on(conn, [])

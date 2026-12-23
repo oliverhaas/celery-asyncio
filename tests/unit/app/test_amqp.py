@@ -1,12 +1,15 @@
 from datetime import UTC, datetime, timedelta
+from typing import ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from kombu import Connection, Exchange, Queue
 from kombu.common import Broadcast
+from kombu.transport.native_delayed_delivery import DelayedQueue, calculate_routing_key
 
 from celery import signals, uuid
 from celery.app.amqp import _CALLBACK_PUBLISH_MAX_RETRIES, Queues, _callback_publish_retry, utf8dict
+from celery.signals import after_task_publish
 from celery.utils.time import to_utc
 from celery.worker.request import Request
 
@@ -686,6 +689,85 @@ class test_eta_property(test_AMQP_Base):
             await self.app.amqp.asend_task_message(prod, "foo", message, retry=False)
 
         prod.publish.assert_not_awaited()
+
+
+class test_native_delayed_delivery(test_AMQP_Base):
+    """RabbitMQ holds a delayed task for a quorum queue, so that no worker has to."""
+
+    QUORUM: ClassVar = {"x-queue-type": "quorum"}
+
+    async def _publish(self, driver_type="amqp", countdown=60, **options):
+        prod = self.producer()
+        prod.connection.driver_type = driver_type
+        message = self.app.amqp.as_task_v2(uuid(), "foo", countdown=countdown, create_sent_event=True)
+        options.setdefault("event_dispatcher", Mock())
+        await self.app.amqp.asend_task_message(prod, "foo", message, retry=False, **options)
+        return prod.publish.await_args.kwargs
+
+    def _queues(self, exchange_type="topic", arguments=QUORUM, routing_key="tasks.*"):
+        exchange = Exchange("tasks", exchange_type)
+        self.app.conf.task_queues = [
+            Queue("other", exchange, routing_key="other"),
+            Queue("q", exchange, routing_key=routing_key, queue_arguments=arguments),
+        ]
+
+    @pytest.mark.parametrize(
+        "options",
+        [{"queue": "q", "routing_key": "tasks.low"}, {"exchange": "tasks", "routing_key": "tasks.low"}],
+    )
+    @pytest.mark.parametrize("exchange_type", ["topic", "fanout"])
+    async def test_a_delayed_task_goes_to_the_queues_that_hold_it(self, options, exchange_type):
+        self._queues(exchange_type, routing_key="tasks.low")
+
+        published = await self._publish(**options)
+
+        assert published["exchange"] == "celery_delayed_27"
+        assert published["routing_key"] == calculate_routing_key(59, "tasks.low", exchange="tasks")
+        held_for = [entity.queue.name for entity in published["declare"] if isinstance(entity, DelayedQueue)]
+        assert held_for == (["other", "q"] if exchange_type == "fanout" else ["q"])
+
+    async def test_the_signals_and_the_event_name_the_queue_of_the_task(self):
+        self._queues()
+        on_sent, dispatcher = Mock(), Mock()
+        after_task_publish.connect(on_sent)
+        try:
+            await self._publish(queue="q", routing_key="tasks.low", event_dispatcher=dispatcher)
+        finally:
+            after_task_publish.disconnect(on_sent)
+
+        assert on_sent.call_args.kwargs["exchange"] == "tasks"
+        event = dispatcher.publish.call_args.args[1]
+        assert (event["exchange"], event["routing_key"], event["queue"]) == ("tasks", "tasks.low", "q")
+
+    @pytest.mark.parametrize(
+        "queues, options",
+        [
+            ({}, {"countdown": None}),
+            ({}, {"countdown": 0.5}),
+            ({}, {"countdown": -5}),
+            ({}, {"driver_type": "redis"}),
+            ({}, {"routing_key": "matches.nothing"}),
+            ({}, {"routing_key": "tasks." + "x" * 190}),
+            ({"arguments": None}, {}),
+            ({"exchange_type": "direct", "routing_key": "tasks.low"}, {}),
+            ({"exchange_type": "headers"}, {}),
+        ],
+    )
+    async def test_any_other_task_goes_to_its_exchange(self, queues, options):
+        self._queues(**queues)
+
+        published = await self._publish(**{"exchange": "tasks", "routing_key": "tasks.low", **options})
+
+        assert published["exchange"] == "tasks"
+        assert published["routing_key"] == options.get("routing_key", "tasks.low")
+
+    async def test_a_delayed_broadcast_goes_to_its_exchange(self):
+        self._queues()
+        self.app.amqp.queues.add(Broadcast("everyone"))
+
+        published = await self._publish(exchange="everyone", routing_key="x")
+
+        assert published["exchange"] == "everyone"
 
 
 class test_as_task_v2(test_AMQP_Base):

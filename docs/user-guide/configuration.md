@@ -198,6 +198,39 @@ notifications of `LISTEN` do not arrive, the settings that the transport makes
 on its connections (`default_transaction_isolation`, `synchronous_commit`) reach
 the wrong ones, and prepared statements can fail.
 
+### RabbitMQ: delayed tasks and quorum queues
+
+If one of the queues in `task_queues` is a quorum queue, RabbitMQ holds the tasks
+with a `countdown` or an `eta` and hands them to their queue when they are due. No
+worker has them in memory, and none has to run meanwhile. This needs a topic or a
+fanout exchange:
+
+```python
+from kombu import Exchange, Queue
+
+app.conf.task_queues = [
+    Queue(
+        "reports",
+        Exchange("tasks", type="topic"),
+        routing_key="reports",
+        queue_arguments={"x-queue-type": "quorum"},
+    ),
+]
+```
+
+A direct exchange, which is the default, cannot deliver such a task. There the
+task goes to its queue at once, and a worker holds it until it is due, as it does
+without quorum queues. So does a task for a `Broadcast` queue.
+
+The tasks wait in 28 queues, `celery_delayed_0` to `celery_delayed_27`, which the
+first worker or client that needs them creates. `celery purge` and
+`inspect scheduled` do not see the tasks in there. A worker remembers a revoked
+task for three hours, so a task that is due later runs although it was revoked.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `broker_native_delayed_delivery_queue_type` | `"quorum"` | Type of these 28 queues, `"quorum"` or `"classic"`. RabbitMQ cannot change it for queues that exist |
+
 ## Result backend
 
 ```python

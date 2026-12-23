@@ -16,6 +16,7 @@ import warnings
 from collections import defaultdict
 
 from kombu.exceptions import ContentDisallowed, DecodeError, OperationalError
+from kombu.transport.native_delayed_delivery import DelayedQueue
 from kombu.utils.encoding import safe_repr
 from kombu.utils.limits import TokenBucket
 
@@ -34,6 +35,7 @@ from celery.utils.functional import noop
 from celery.utils.log import get_logger
 from celery.utils.nodenames import gethostname
 from celery.utils.objects import Bunch
+from celery.utils.quorum_queues import detect_quorum_queues
 from celery.utils.scheduling import entry_owner
 from celery.utils.text import truncate
 from celery.utils.time import humanize_seconds, rate
@@ -237,6 +239,7 @@ class Consumer:
             "celery.worker.consumer.heart:Heart",
             "celery.worker.consumer.control:Control",
             "celery.worker.consumer.tasks:Tasks",
+            "celery.worker.consumer.delayed_delivery:DelayedDelivery",
             "celery.worker.consumer.consumer:Evloop",
         ]
 
@@ -732,6 +735,9 @@ class Consumer:
                 # tasks in hand could not be acknowledged on the next one.
                 async with await self.connection.channel() as channel:
                     await q.declare(channel)
+                    if detect_quorum_queues(self.app, "amqp")[0]:
+                        queue_type = self.app.conf.broker_native_delayed_delivery_queue_type
+                        await DelayedQueue(q, queue_type).declare(channel)
             cset.add_queue(q)
             await cset.consume()
         except Exception:

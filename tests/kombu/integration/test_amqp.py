@@ -7,6 +7,7 @@ import os
 import pickle
 import shutil
 import subprocess
+import time
 import uuid
 from typing import Any
 
@@ -16,6 +17,12 @@ from kombu import Connection, Exchange, Queue
 from kombu.compression import compress
 from kombu.exceptions import UnroutableError
 from kombu.serialization import disable_insecure_serializers, enable_insecure_serializers
+from kombu.transport.native_delayed_delivery import (
+    bind_queue_to_native_delayed_delivery_exchange,
+    calculate_routing_key,
+    declare_native_delayed_delivery_exchanges_and_queues,
+    level_name,
+)
 
 pytestmark = pytest.mark.asyncio(loop_scope="function")
 
@@ -778,6 +785,44 @@ def _rabbitmqctl():
     )
     if probe.returncode != 0:
         unavailable(f"rabbitmqctl is not reachable in container {RABBITMQ_CONTAINER}")
+
+
+class TestDelayedDelivery:
+    @pytest.fixture
+    async def prefix(self, connection, channel):
+        prefix = f"kombu-it-{uuid.uuid4().hex}"
+        await declare_native_delayed_delivery_exchanges_and_queues(connection, "quorum", prefix=prefix)
+        yield prefix
+        for level in range(28):
+            await channel.queue_delete(level_name(level, prefix))
+            await channel.exchange_delete(level_name(level, prefix))
+        await channel.exchange_delete(f"{prefix}_celery_delayed_delivery")
+
+    async def test_a_message_reaches_the_queue_it_was_sent_to_when_it_is_due(self, connection, channel, prefix):
+        exchanges = [Exchange(f"{prefix}-{i}", "topic", auto_delete=True) for i in range(2)]
+        queues = [Queue(exchange.name, exchange, routing_key="a.*", auto_delete=True) for exchange in exchanges]
+        received = []
+        for queue in queues:
+            await queue.declare(channel)
+            await bind_queue_to_native_delayed_delivery_exchange(connection, queue, prefix=prefix)
+            await channel.basic_consume(
+                queue.name, lambda body, message, name=queue.name: received.append((name, body)), no_ack=True
+            )
+        sent = time.monotonic()
+        for name, body in [(exchanges[0].name, "named"), (None, "as Celery 5 sends it")]:
+            key = calculate_routing_key(3, "a.b", exchange=name)
+            await channel.publish(envelope(body), exchange=level_name(27, prefix), routing_key=key)
+
+        for _ in range(3):
+            assert await channel.drain_events(timeout=20)
+
+        assert time.monotonic() - sent >= 3
+        assert not await channel.drain_events(timeout=0.5)
+        assert sorted(received) == [
+            (queues[0].name, "as Celery 5 sends it"),
+            (queues[0].name, "named"),
+            (queues[1].name, "as Celery 5 sends it"),
+        ]
 
 
 class TestTransportOptions:

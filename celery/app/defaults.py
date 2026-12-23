@@ -106,6 +106,7 @@ NAMESPACES = Namespace(
         use_ssl=Option(False, type="bool"),
         login_method=Option(None, type="string"),
         host=Option(type="string"),
+        native_delayed_delivery_queue_type=Option("quorum", type="string"),
         port=Option(type="int"),
         user=Option(type="string"),
         password=Option(type="string"),
@@ -387,10 +388,6 @@ _REMOVED_NAMESPACES = Namespace(
     ),
     broker={
         **_removed("each event loop has one connection to publish on; remove it", "pool_limit", "pool_acquire_timeout"),
-        **_removed(
-            "the worker holds a task with an ETA itself; remove it",
-            "native_delayed_delivery_queue_type",
-        ),
     },
     worker={
         **_removed("nothing can be put in its place; remove it", "agent", __old__=OLD_NS_WORKER),

@@ -143,7 +143,6 @@ do instead. They have no effect:
 - `worker_detect_quorum_queues` and `worker_disable_prefetch`
 - `broker_pool_limit` and `broker_pool_acquire_timeout`. There is no producer
   pool; a connection belongs to the loop that opened it
-- `broker_native_delayed_delivery_queue_type`
 - `result_exchange`, `result_exchange_type` and `result_persistent`, which were
   for the `rpc` result backend
 - `security_key`, `security_key_password`, `security_certificate`,
@@ -249,24 +248,18 @@ do instead:
 
 ### Quorum queues and delayed tasks
 
-!!! warning "Move the clients before the workers"
+If the app has a quorum queue, RabbitMQ holds the tasks with a `countdown` or an
+`eta` until they are due, as it does with Celery 5.5 and later. The exchanges,
+the queues and the setting are the same, so the clients and the workers of both
+can run side by side, and you can move them in any order. Which tasks this covers
+is described under
+[Configuration](../user-guide/configuration.md#rabbitmq-delayed-tasks-and-quorum-queues).
 
-    A Celery 5.5 or later client sends a task with a `countdown` or an `eta`
-    for a quorum queue through the exchange `celery_delayed_27`, unless the
-    exchange of the queue is `direct`. The Celery 5.x workers declare that
-    exchange and bind their queues to it, and celery-asyncio workers do not.
-    When no 5.x worker ever bound the queue, RabbitMQ drops the task: that
-    send raises no error, no worker logs anything, and the result stays
-    `PENDING`. When the exchange does not exist either, a later send of the
-    client, also of another task, raises `NOT_FOUND`.
-
-Move the clients to celery-asyncio first, or keep a `direct` exchange, which is
-the default.
-
-In the other direction the task arrives, but celery-asyncio sends it to the
-queue at once, and the worker holds it until it is due. A Celery 5.7 worker
-does not raise its prefetch count for such tasks on a quorum queue. A few of
-them fill its prefetch, and the other tasks wait until the first one is due.
+Celery 5.x workers bind a queue for the key `low` so that it also gets the
+delayed tasks for `tasks.low`, and a queue for the same key on another exchange
+gets a copy too. The workers here bind the key alone, but the bindings of the 5.x
+ones stay in RabbitMQ. If you have such queues, remove the bindings that start
+with `#.` once the last 5.x worker is gone.
 
 ### Removed worker options
 

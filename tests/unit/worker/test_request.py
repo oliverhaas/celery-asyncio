@@ -10,6 +10,8 @@ from unittest.mock import ANY, Mock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from kombu import Exchange, Queue
+from kombu.transport.native_delayed_delivery import calculate_routing_key
 from kombu.utils.encoding import safe_repr, safe_str
 from kombu.utils.uuid import uuid
 
@@ -236,6 +238,20 @@ class test_Request(RequestCase):
             headers=headers,
             **kwargs,
         )
+
+    @pytest.mark.parametrize("named_by_the_client", [True, False])
+    def test_a_task_that_rabbitmq_held_knows_where_it_was_sent(self, named_by_the_client):
+        self.app.amqp.queues.add(Queue("q", Exchange("tasks", "topic"), routing_key="tasks.*"))
+        message = self.task_message_from_sig(self.app, self.add.s(2, 2))
+        message.delivery_info = {
+            "exchange": "celery_delayed_delivery",
+            "routing_key": calculate_routing_key(5, "tasks.low", exchange="tasks" if named_by_the_client else None),
+        }
+
+        request = Request(message, app=self.app, task=self.add)
+
+        assert request.delivery_info["exchange"] == "tasks"
+        assert request.delivery_info["routing_key"] == "tasks.low"
 
     def test_shadow(self):
         assert self.get_request(self.add.s(2, 2).set(shadow="fooxyz")).name == "fooxyz"

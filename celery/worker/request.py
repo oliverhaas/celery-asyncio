@@ -213,9 +213,13 @@ class Request:
 
         delivery_info = message.delivery_info or {}
         properties = message.properties or {}
+        exchange, routing_key = delivery_info.get("exchange"), delivery_info.get("routing_key")
+        if isinstance(exchange, str) and exchange.startswith("celery_delayed_"):
+            # RabbitMQ held it. A retry has to go where the task was sent.
+            exchange, routing_key = self._app.amqp.sent_to(exchange, routing_key)
         self._delivery_info = {
-            "exchange": delivery_info.get("exchange"),
-            "routing_key": delivery_info.get("routing_key"),
+            "exchange": exchange,
+            "routing_key": routing_key,
             "priority": properties.get("priority"),
             "redelivered": delivery_info.get("redelivered", False),
         }

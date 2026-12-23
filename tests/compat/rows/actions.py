@@ -5,15 +5,16 @@ import tempfile
 import threading
 import time
 from functools import partial
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from celery import chain, chord, current_app, group, signals
+from celery.worker.consumer import delayed_delivery
 from kombu.transport import memory
 
-from . import OURS, clean_slate, effect, make_app, once, outcome_of, row, with_app
+from . import OURS, clean_slate, effect, make_app, once, outcome_of, row, settle, with_app
 from .messages import sent_messages
-from .settings import add, register
+from .settings import add, nothing, register
 from .signals import Listener, running_worker
 from .worker_settings import create_consumer
 
@@ -268,3 +269,25 @@ def receiver_of_worker_ready():
         return {"a task that it sends": errors or "runs"}
 
     return with_app(program)
+
+
+@effect("queues that hold delayed tasks", broker_native_delayed_delivery_queue_type=["classic"])
+def queues_for_delayed_tasks(app):
+    types = []
+
+    def declare(connection, queue_type):
+        types.append(queue_type)
+        return nothing() if OURS else None
+
+    consumer = Mock(app=app, task_consumer=AsyncMock())
+    consumer.connection.refused_errors = ()
+    with (
+        patch.object(delayed_delivery, "declare_native_delayed_delivery_exchanges_and_queues", declare),
+        patch.object(
+            delayed_delivery,
+            "bind_queue_to_native_delayed_delivery_exchange",
+            lambda connection, queue: nothing() if OURS else None,
+        ),
+    ):
+        settle(delayed_delivery.DelayedDelivery(consumer).start(consumer))
+    return types

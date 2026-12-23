@@ -223,6 +223,16 @@ class Channel(ABC):
         """Unbind a queue from an exchange."""
         ...
 
+    async def exchange_bind(
+        self,
+        destination: str,
+        source: str = "",
+        routing_key: str = "",
+        arguments: dict | None = None,
+    ) -> None:
+        """Bind an exchange to another one, which only RabbitMQ can."""
+        raise NotImplementedError(f"{type(self).__module__} cannot bind an exchange to an exchange")
+
     @abstractmethod
     async def queue_purge(self, queue: str) -> int:
         """Purge all messages from a queue.

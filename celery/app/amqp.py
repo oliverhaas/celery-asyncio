@@ -3,6 +3,7 @@
 """Sending/Receiving Messages (Kombu integration)."""
 
 import numbers
+import time
 from collections import namedtuple
 from collections.abc import Mapping
 from contextvars import ContextVar
@@ -11,6 +12,15 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 
 from kombu import Connection, Consumer, Exchange, Producer, Queue
 from kombu.common import Broadcast
+from kombu.transport.native_delayed_delivery import (
+    MAX_LEVEL,
+    MAX_ROUTING_KEY_BYTES,
+    DelayedQueue,
+    calculate_routing_key,
+    delayed_exchanges,
+    level_name,
+    split_routing_key,
+)
 from kombu.utils.eventloop import current_loop, default_loop_runner, drop_closed_loops
 from kombu.utils.functional import maybe_list
 from kombu.utils.objects import cached_property
@@ -18,6 +28,7 @@ from kombu.utils.objects import cached_property
 from celery import signals
 from celery.utils.log import get_logger
 from celery.utils.nodenames import anon_nodename
+from celery.utils.quorum_queues import detect_quorum_queues
 from celery.utils.saferepr import saferepr
 from celery.utils.text import indent as textindent
 from celery.utils.time import add_seconds_to_datetime, maybe_make_aware
@@ -721,17 +732,21 @@ class AMQP:
                         # a retry is not known here, that of a Broadcast is not the one to declare.
                         declarations += [q.exchange for q in (queue, *queues.values()) if _is_bound_to(q, exname)][:1]
 
+                # The signals and the event name the exchange that the task is for.
+                target, target_key, delayed_queues = amqp._delay_natively(
+                    producer, exchange, routing_key, properties.get("eta")
+                )
                 await producer.publish(
                     body,
-                    exchange=exchange,
-                    routing_key=routing_key,
+                    exchange=target,
+                    routing_key=target_key,
                     serializer=serializer or default_serializer,
                     compression=compression or default_compressor,
                     retry=retry,
                     retry_policy=_rp,
                     delivery_mode=delivery_mode,
                     headers=headers2,
-                    declare=declarations,
+                    declare=[*declarations, *delayed_queues],
                     **properties,
                 )
                 if sent_event:
@@ -774,6 +789,37 @@ class AMQP:
         publish, published = self.prepare_publish(name, message, **options)
         await publish(producer)
         published()
+
+    def _delay_natively(self, producer, exchange, routing_key, eta):
+        """Return where to send a task, so that RabbitMQ holds it until the last second before `eta`.
+
+        And what to declare for that. As Celery 5.x only with a quorum queue,
+        and not through a direct exchange: there the worker holds the task.
+        """
+        delay = int(eta - time.time()) if eta is not None else 0
+        name = getattr(exchange, "name", exchange)
+        driver_type = getattr(producer.connection, "driver_type", None)
+        if delay >= 1 and name and detect_quorum_queues(self.app, driver_type)[0]:
+            queues = [
+                queue
+                for queue in list(self.queues.values())
+                if not isinstance(queue, Broadcast) and name in delayed_exchanges(queue, routing_key)
+            ]
+            key = calculate_routing_key(delay, routing_key, name)
+            if queues and len(key.encode()) <= MAX_ROUTING_KEY_BYTES:
+                queue_type = self.app.conf.broker_native_delayed_delivery_queue_type
+                declare = [entity for queue in queues for entity in (queue, DelayedQueue(queue, queue_type))]
+                return level_name(MAX_LEVEL), key, declare
+        return exchange, routing_key, []
+
+    def sent_to(self, exchange, routing_key):
+        """Return the exchange and the key that a task was sent to which RabbitMQ held."""
+        name, key = split_routing_key(routing_key)
+        if name is None:
+            # From a client of Celery 5.x, whose key does not say it.
+            names = (name for queue in list(self.queues.values()) for name in delayed_exchanges(queue, key))
+            name = next(names, None)
+        return (exchange, routing_key) if name is None else (name, key)
 
     @cached_property
     def default_queue(self):

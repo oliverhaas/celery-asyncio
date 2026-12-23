@@ -698,6 +698,16 @@ class Channel:
             b for b in self._bindings if b["exchange"] != exchange and (b["is_queue"] or b["name"] != exchange)
         ]
 
+    async def exchange_bind(
+        self,
+        destination: str,
+        source: str = "",
+        routing_key: str = "",
+        arguments: dict | None = None,
+    ) -> None:
+        """Have the exchange ``destination`` get what the exchange ``source`` routes by the key."""
+        await self._add_binding(destination, source, routing_key, arguments, is_queue=False)
+
     async def _find_exchange(self, exchange: str) -> None:
         """Make sure that an exchange exists, or fail with the 404 of the broker.
 
