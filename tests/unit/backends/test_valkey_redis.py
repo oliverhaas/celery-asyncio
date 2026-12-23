@@ -430,6 +430,17 @@ class test_RedisBackend(basetest_RedisBackend):
         with pytest.raises(ValueError):
             self.Backend(app=self.app)
 
+    @pytest.mark.parametrize("library", ["redis", "valkey"])
+    def test_valkey_py_takes_a_credential_provider_of_either_library(self, library):
+        pytest.importorskip("valkey")
+        provider = pytest.importorskip(library).UsernamePasswordCredentialProvider("user", "secret")
+        self.app.conf.redis_backend_credential_provider = provider
+        self.app.conf.result_backend = "valkey://localhost/1"
+
+        connection = self.app._get_backend().client.connection_pool.make_connection()
+
+        assert connection.credential_provider is provider
+
     def test_url(self):
         self.app.conf.redis_socket_timeout = 30.0
         self.app.conf.redis_socket_connect_timeout = 100.0
@@ -1516,6 +1527,54 @@ class test_RedisBackend_async_client:
         b.connparams["connection_class"] = NotInTheAsyncLibrary
         with pytest.raises(ImproperlyConfigured, match="NotInTheAsyncLibrary"):
             b._async_connparams()
+
+    @pytest.mark.parametrize(
+        ("scheme", "library"),
+        [("redis", "redis"), ("valkey", "valkey"), ("sentinel", "redis"), ("sentinel", "valkey")],
+    )
+    async def test_a_command_waits_a_limited_time_for_a_connection_of_a_full_pool(self, scheme, library):
+        pytest.importorskip(library)
+        self.app.conf.redis_max_connections = 1
+        self.app.conf.redis_socket_timeout = 0.05
+        self.app.conf.result_backend_transport_options = {"master_name": "mymaster"}
+        self.app.conf.result_backend = f"{scheme}://localhost:6379/1"
+        with patch("kombu.transport._valkey_redis_compat._VALKEY_AVAILABLE", library == "valkey"):
+            b = self.app._get_backend()
+        pool = b.async_client.connection_pool
+        assert type(pool.make_connection()).__module__.startswith(library)
+
+        with patch.object(pool, "ensure_connection", AsyncMock()):
+            used = await pool.get_connection("_")
+            waiting = asyncio.create_task(pool.get_connection("_"))
+            await asyncio.sleep(0.01)
+            await pool.release(used)
+            assert await waiting is used
+
+            with pytest.raises(b.connection_errors, match="No connection available"):
+                await pool.get_connection("_")
+
+    @pytest.mark.parametrize("scheme", ["redis", "valkey"])
+    async def test_the_number_of_connections_without_a_setting(self, scheme):
+        pytest.importorskip(scheme)
+        b = self.get_backend(f"{scheme}://localhost:6379/1")
+        assert b.client.connection_pool.max_connections == 2**31
+        assert b.async_client.connection_pool.max_connections == 100
+
+    @pytest.mark.parametrize("library", ["redis", "valkey"])
+    async def test_sentinel_connects_with_the_ssl_class_of_the_library_in_use(self, library):
+        lib = pytest.importorskip(library)
+        from celery.backends.valkey_redis import SentinelBackend
+
+        self.app.conf.redis_backend_use_ssl = {"ssl_cert_reqs": "required"}
+        self.app.conf.result_backend_transport_options = {"master_name": "mymaster"}
+        with patch("kombu.transport._valkey_redis_compat._VALKEY_AVAILABLE", library == "valkey"):
+            b = SentinelBackend(app=self.app, url="sentinel://localhost:26379/1")
+
+        for client, module in [(b.client, lib), (b.async_client, lib.asyncio)]:
+            connection = client.connection_pool.make_connection()
+            assert connection.cert_reqs == ssl.CERT_REQUIRED
+            assert isinstance(connection, module.SSLConnection)
+            assert isinstance(connection, module.sentinel.SentinelManagedConnection)
 
     async def test_sentinel_async_client_talks_to_the_master(self):
         pytest.importorskip("redis")
@@ -2625,11 +2684,7 @@ class test_SentinelBackend:
 
         x._get_pool(**x.connparams)
 
-        assert x._get_sentinel_instance.return_value.master_for.call_args.kwargs == {
-            "service_name": None,
-            "redis_class": x._get_client(),
-            **expected,
-        }
+        assert x._get_sentinel_instance.return_value.master_for.call_args.kwargs == expected
 
     def test_backend_ssl(self):
         pytest.importorskip("redis")
@@ -2656,11 +2711,6 @@ class test_SentinelBackend:
         assert x.connparams["hosts"][0]["password"] == "bosco"
         assert x.connparams["socket_timeout"] == 30.0
         assert x.connparams["socket_connect_timeout"] == 100.0
-        assert x.connparams["ssl_cert_reqs"] == ssl.CERT_REQUIRED
         assert x.connparams["ssl_ca_certs"] == "/path/to/ca.crt"
         assert x.connparams["ssl_certfile"] == "/path/to/client.crt"
         assert x.connparams["ssl_keyfile"] == "/path/to/client.key"
-
-        from celery.backends.valkey_redis import SentinelManagedSSLConnection
-
-        assert x.connparams["connection_class"] is SentinelManagedSSLConnection

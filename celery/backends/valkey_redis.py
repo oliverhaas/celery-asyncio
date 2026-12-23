@@ -146,6 +146,15 @@ MAX_STORE_BATCH_SIZE = 1 << 20
 #: The loop workers of a worker stop one after another, so the waits add up.
 ASYNC_CLOSE_TIMEOUT = 1.0
 
+#: Connections of an async pool without ``redis_max_connections``, as in the transport.
+DEFAULT_MAX_CONNECTIONS = 100
+#: What redis-py and valkey-py take for no limit.
+UNLIMITED_CONNECTIONS = 2**31
+
+#: Seconds to wait for a connection of a full pool when there is no
+#: ``redis_socket_timeout``, the default of that setting.
+DEFAULT_POOL_TIMEOUT = 120
+
 #: Shortest lease, in seconds, on the dispatch of a chord's body. The lease is
 #: twice result_chord_join_timeout.
 CHORD_CLAIM_MIN_EXPIRES = 5
@@ -337,6 +346,9 @@ return 1
             self.connection_class_ssl = getattr(self.redis, "SSLConnection", None)
             if self.connection_class_ssl is None and _SSL_CONNECTION_CLASSES:
                 self.connection_class_ssl = _SSL_CONNECTION_CLASSES[0]
+        elif self.connection_class_ssl is SentinelManagedSSLConnection and self.redis.__name__ == "valkey":
+            # With both libraries installed that is the class of redis-py.
+            self.connection_class_ssl = import_module("valkey.sentinel").SentinelManagedSSLConnection
         try:
             self._aiolib = resolve_async_lib(_resolve_url)
         except ImportError:
@@ -384,9 +396,7 @@ return 1
                 credential_provider_cls = symbol_by_name(credential_provider)
                 credential_provider = credential_provider_cls()
 
-            if CredentialProvider is not None and not isinstance(credential_provider, CredentialProvider):
-                raise ValueError("Credential provider is not an instance of a CredentialProvider or a subclass")
-
+            self._check_credential_provider(credential_provider)
             self.connparams["credential_provider"] = credential_provider
 
             # drop username and password if credential provider is configured
@@ -579,9 +589,7 @@ return 1
                 credential_provider_cls = symbol_by_name(credential_provider)
                 credential_provider = credential_provider_cls()
 
-            if CredentialProvider is not None and not isinstance(credential_provider, CredentialProvider):
-                raise ValueError("Credential provider is not an instance of a CredentialProvider or a subclass")
-
+            self._check_credential_provider(credential_provider)
             connparams["credential_provider"] = credential_provider
             # drop username and password if credential provider is configured
             connparams.pop("username", None)
@@ -594,6 +602,13 @@ return 1
         # Query parameters override other parameters
         connparams.update(query)
         return connparams
+
+    def _check_credential_provider(self, credential_provider):
+        # valkey-py takes a provider of redis-py too. The async client of
+        # redis-py needs a method that only its own class has.
+        classes = {CredentialProvider, getattr(self.redis, "CredentialProvider", None)} - {None}
+        if classes and not isinstance(credential_provider, tuple(classes)):
+            raise ValueError("Credential provider is not an instance of a CredentialProvider or a subclass")
 
     def exception_safe_to_retry(self, exc):
         if isinstance(exc, self.connection_errors):
@@ -1054,6 +1069,8 @@ return 1
         await self._awith_store_retry(store)
 
     def _create_client(self, **params):
+        # No more than one per thread that uses the backend, but redis-py 8 sets a limit of 100.
+        params["max_connections"] = params.get("max_connections") or UNLIMITED_CONNECTIONS
         pool = self._get_pool(**params)
         follow_token_rotation(params.get("credential_provider"), pool)
         return self._get_client()(
@@ -1082,10 +1099,23 @@ return 1
         return self._aiolib.Redis
 
     def _get_async_connection_pool_class(self):
-        return self._aiolib.ConnectionPool
+        return self._aiolib.BlockingConnectionPool
 
     def _get_async_pool(self, **params):
+        params.update(self._async_pool_limits(params))
         return self._get_async_connection_pool_class()(**params)
+
+    @staticmethod
+    def _async_pool_limits(params):
+        """The size of an async pool, and how long a command waits for one of its connections.
+
+        Any number of tasks can report at once. A connection is back once its
+        command is answered or timed out, so the socket timeout bounds the wait.
+        """
+        return {
+            "max_connections": params.get("max_connections") or DEFAULT_MAX_CONNECTIONS,
+            "timeout": params.get("socket_timeout") or DEFAULT_POOL_TIMEOUT,
+        }
 
     def _create_async_client(self, **params):
         pool = self._get_async_pool(**params)
@@ -1596,7 +1626,16 @@ class SentinelBackend(RedisBackend):
         )
 
     def _get_async_pool(self, **params):
-        return self._master_for(self._get_async_sentinel_instance(**params), self._get_async_client_class(), params)
+        class Pool(self._aiolib.SentinelConnectionPool, self._get_async_connection_pool_class()):
+            """A pool that follows the master and makes a command wait while it is full."""
+
+        return self._master_for(
+            self._get_async_sentinel_instance(**params),
+            self._get_async_client_class(),
+            params,
+            connection_pool_class=Pool,
+            **self._async_pool_limits(params),
+        )
 
     @classmethod
     async def _aclose_client(cls, client):
@@ -1604,12 +1643,14 @@ class SentinelBackend(RedisBackend):
         aclose = super()._aclose_client
         await asyncio.gather(*map(aclose, [client, *client.connection_pool.sentinel_manager.sentinels]))
 
-    def _master_for(self, sentinel_instance, redis_class, params):
+    def _master_for(self, sentinel_instance, client_class, params, **pool_params):
         # The sentinel's own credentials do not carry over to the master, so
         # they have to be handed to master_for() as well (upstream 9f0a61c61).
         credentials = {k: params[k] for k in ("username", "password") if k in params}
+        # Positional, because each library names the class after itself.
         return sentinel_instance.master_for(
-            service_name=self._transport_options.get("master_name", None),
-            redis_class=redis_class,
+            self._transport_options.get("master_name", None),
+            client_class,
             **credentials,
+            **pool_params,
         ).connection_pool

@@ -276,6 +276,21 @@ connection attempt nor a query, so with a server that vanished it can take 30
 seconds longer. `aget()` keeps to its timeout. As with the broker, a query of
 async code that gets no answer for 60 seconds fails and ends its connection.
 
+### Connections to Valkey/Redis
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `redis_max_connections` | see below | Most connections that one process opens for results |
+
+Without the setting, async tasks and `await aget()` share up to 100 connections
+for each event loop. When all are in use, the next call waits for one, for up to
+`redis_socket_timeout` seconds, 120 by default. So `--loop-concurrency=1000`
+does not need 1000 connections.
+
+Sync tasks and `get()` use one connection for each thread, without a limit. With
+the setting, a sync call fails when all connections are in use, so set it above
+the number of threads.
+
 ### Expiry
 
 | Setting | Default | Description |
