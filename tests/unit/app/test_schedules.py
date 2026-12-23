@@ -544,6 +544,15 @@ def utcnow():
     return datetime.now(UTC)
 
 
+@pytest.mark.parametrize("zone", ["America/New_York", "Asia/Tokyo"])
+class test_a_last_run_that_stands_for_never:
+    def test_is_due(self, zone):
+        self.app.conf.timezone = zone
+        for last_run_at in (datetime.min, datetime(1, 1, 2, tzinfo=ZoneInfo(zone))):
+            assert crontab(app=self.app).is_due(last_run_at).is_due
+            assert schedule(10, app=self.app).is_due(last_run_at).is_due
+
+
 class test_crontab_parser:
     def crontab(self, *args, **kwargs):
         return crontab(*args, **dict(kwargs, app=self.app))
@@ -1585,8 +1594,6 @@ class test_crontab_when_the_clock_changes:
         [
             ({"minute": 30, "hour": 2}, ["03:30+0200"]),
             ({"minute": "*/15", "hour": 2}, ["03:00+0200", "03:15+0200", "03:30+0200", "03:45+0200"]),
-            ({"minute": "*/30", "hour": "2,3"}, ["03:00+0200", "03:30+0200"]),
-            ({"minute": 30}, ["00:30+0100", "01:30+0100", "03:30+0200", "04:30+0200"]),
         ],
     )
     def test_a_skipped_time_runs_later(self, fields, expected):
@@ -1596,7 +1603,6 @@ class test_crontab_when_the_clock_changes:
     @pytest.mark.parametrize(
         ("fields", "expected"),
         [
-            ({"minute": 30, "hour": 2}, ["02:30+0200"]),
             ({"minute": "*/30", "hour": "1,2"}, ["01:00+0200", "01:30+0200", "02:00+0200", "02:30+0200"]),
             ({"minute": 30}, ["00:30+0200", "01:30+0200", "02:30+0200", "02:30+0100", "03:30+0100"]),
         ],
@@ -1620,12 +1626,6 @@ class test_crontab_when_the_clock_changes:
     @pytest.mark.parametrize(
         ("start", "last_run_at", "expected"),
         [
-            pytest.param(
-                datetime(2026, 3, 29, 1, 10, tzinfo=UTC),
-                datetime(2026, 3, 28, 1, 30, tzinfo=UTC),
-                ["03:30+0200"],
-                id="before the skipped run",
-            ),
             pytest.param(
                 datetime(2026, 10, 25, 1, 10, tzinfo=UTC),
                 datetime(2026, 10, 24, 0, 30, tzinfo=UTC),

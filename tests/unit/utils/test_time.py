@@ -56,7 +56,7 @@ class test_LocalTimezone:
 
         assert y.tzname(datetime.now())
 
-    @pytest.mark.parametrize("name", ["Europe/Berlin", "America/New_York", "Australia/Lord_Howe"])
+    @pytest.mark.parametrize("name", ["Europe/Berlin", "Africa/Casablanca", "Australia/Lord_Howe"])
     def test_agrees_with_the_zone_of_the_system(self, name, monkeypatch):
         zone = ZoneInfo(name)
         monkeypatch.setenv("TZ", name)

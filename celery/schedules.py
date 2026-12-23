@@ -6,7 +6,7 @@ import re
 from bisect import bisect, bisect_left
 from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import MINYEAR, UTC, datetime, timedelta, tzinfo
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Union
 
@@ -116,6 +116,9 @@ class BaseSchedule:
         raise NotImplementedError()
 
     def maybe_make_aware(self, dt: datetime, naive_as_utc: bool = True) -> datetime:
+        if dt.year == MINYEAR:
+            # It stands for "never", and its first days have no UTC time in every zone.
+            dt = dt.replace(year=1970)
         return maybe_make_aware(dt, self.tz, naive_as_utc=naive_as_utc)
 
     @property

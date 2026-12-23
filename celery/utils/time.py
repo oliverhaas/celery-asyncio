@@ -96,7 +96,9 @@ class LocalTimezone(tzinfo):
         return f"<LocalTimezone: UTC{int(self.DSTOFFSET.total_seconds() / 3600):+03d}>"
 
     def utcoffset(self, dt: datetime | None) -> timedelta:
-        return self.DSTOFFSET if self._isdst(dt) else self.STDOFFSET
+        # Not one of the two offsets above: a zone can change its standard time too.
+        wall = (dt or datetime.now()).replace(tzinfo=None)
+        return wall.replace(tzinfo=UTC, fold=0) - wall.astimezone(UTC)
 
     def dst(self, dt: datetime | None) -> timedelta:
         return self.DSTDIFF if self._isdst(dt) else ZERO
