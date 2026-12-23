@@ -8,23 +8,31 @@
 --
 -- KEYS: [queue:q1, queue:q2, ...] queue sorted set keys (with global_keyprefix applied)
 -- ARGV: [1] = global_keyprefix, [2] = message_key_prefix,
---       [3] = new_queue_at (the visibility deadline, as string number),
+--       [3] = seconds until the visibility deadline, by the clock of the server,
 --       [4] = messages_index_prefix, [5] = max messages to return,
---       [6..5+N] = queue_name_1, queue_name_2, ... (raw names, in KEYS order)
---       [6+N..5+2N] = no_ack flag ('1'/'0') per queue, same order as KEYS
+--       [6] = '1' to delete what is returned, for a caller that will not ack it,
+--       [7..6+N] = queue_name_1, queue_name_2, ... (raw names, in KEYS order)
+--       [7+N..9+N] = optional: key, score and tag of a message that BZMPOP took off
+--             its queue. It goes back first, so that it is claimed like any other.
 -- Returns: a flat {queue_name, delivery_tag, payload, delivery_count, score, ...}
 -- of up to `max messages` groups, or nil when nothing was available at all. The
 -- score is the one the tag was popped at, so a restore puts it back in place.
 
 local global_keyprefix = ARGV[1]
 local message_key_prefix = ARGV[2]
-local new_queue_at = tonumber(ARGV[3])
+local time_result = redis.call('TIME')
+local new_queue_at = tonumber(time_result[1]) + tonumber(time_result[2]) / 1000000 + tonumber(ARGV[3])
 local messages_index_prefix = ARGV[4]
 local wanted = tonumber(ARGV[5])
+local delete = ARGV[6] == '1'
 local num_queues = #KEYS
 local max_attempts = 100 + wanted
 local out = {}
 local found = 0
+
+if ARGV[7 + num_queues] then
+    redis.call('ZADD', ARGV[7 + num_queues], 'NX', ARGV[8 + num_queues], ARGV[9 + num_queues])
+end
 
 for _attempt = 1, max_attempts do
     -- Find the queue with the lowest minimum score (highest priority message)
@@ -52,19 +60,15 @@ for _attempt = 1, max_attempts do
     end
 
     local tag = result[1]
-    local queue_name = ARGV[5 + best_idx]
+    local queue_name = ARGV[6 + best_idx]
 
     -- Fetch message data
     local message_key = global_keyprefix .. message_key_prefix .. tag
     local fields = redis.call('HMGET', message_key, 'payload', 'delivery_count')
+    local index_key = global_keyprefix .. messages_index_prefix .. queue_name
 
     if fields[1] then
-        local index_key = global_keyprefix .. messages_index_prefix .. queue_name
-        if ARGV[5 + num_queues + best_idx] == '1' then
-            -- no_ack consumer: the message is finished the moment it is
-            -- delivered. Dequeue it here instead of giving it a visibility
-            -- deadline nobody will ever ack away, which would leak the index
-            -- entry and redeliver the message on the next requeue sweep.
+        if delete then
             redis.call('ZREM', index_key, tag)
             redis.call('DEL', message_key)
         else
@@ -86,7 +90,6 @@ for _attempt = 1, max_attempts do
         end
     else
         -- Message hash expired (x-message-ttl): clean up index and try next
-        local index_key = global_keyprefix .. messages_index_prefix .. queue_name
         redis.call('ZREM', index_key, tag)
     end
 end

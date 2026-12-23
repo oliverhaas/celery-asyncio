@@ -5,8 +5,10 @@ import os
 from contextlib import suppress
 from time import time
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from kombu import Connection, Consumer, Exchange, Queue
 from kombu.exceptions import InconsistencyError
@@ -464,6 +466,10 @@ class TestExchangeTypes:
             await channel.client.delete(channel._fanout_stream_key("test_fanout_gap"))
 
 
+async def load_bindings(channel, exchange):
+    return [(queue, routing_key) for queue, routing_key, _ in await channel._load_bindings(exchange)]
+
+
 class TestBindingLifetime:
     """PORT-PLAN feature 8c: bindings carry a staleness deadline."""
 
@@ -479,7 +485,7 @@ class TestBindingLifetime:
         abandoned = channel._binding_member("rk", "q-abandoned")
         await channel.client.zadd(binding_key, {abandoned: time() - 1})
 
-        assert await channel._load_bindings(exchange_name) == [("q-live", "rk")]
+        assert await load_bindings(channel, exchange_name) == [("q-live", "rk")]
         assert await channel.client.zscore(binding_key, abandoned) is None
 
     async def test_a_queue_without_expires_keeps_its_binding(self, channel):
@@ -493,7 +499,7 @@ class TestBindingLifetime:
 
         member = channel._binding_member("rk", "q1")
         assert await channel.client.zscore(binding_key, member) == float("inf")
-        assert await channel._load_bindings(exchange_name) == [("q1", "rk")]
+        assert await load_bindings(channel, exchange_name) == [("q1", "rk")]
 
     async def test_a_legacy_set_table_is_converted_on_bind(self, channel):
         """Kombu's own Redis transport, and older versions of this one, wrote a plain set."""
@@ -510,7 +516,7 @@ class TestBindingLifetime:
         # Inherited members score +inf: this transport did not write them, so it
         # cannot know when they go stale and must never prune them.
         assert await channel.client.zscore(binding_key, inherited) == float("inf")
-        assert sorted(await channel._load_bindings(exchange_name)) == [
+        assert sorted(await load_bindings(channel, exchange_name)) == [
             ("q-new", "new"),
             ("q-old", "old"),
         ]
@@ -568,7 +574,7 @@ class TestBindingLifetime:
         await channel.publish(JSON_MESSAGE, exchange=exchange_name, routing_key="restore.me")
 
         message = await channel.get("q-restored", no_ack=True)
-        bindings = await channel._load_bindings(exchange_name)
+        bindings = await load_bindings(channel, exchange_name)
         await channel.queue_delete("q-restored")
         await channel.client.delete(binding_key)
         assert message is not None
@@ -596,25 +602,25 @@ class TestMessageLifetime:
             channel = await conn.default_channel()
             await channel.queue_purge(name)
             await channel.declare_queue(Queue(name, expires=0.6))
+            index_key = channel._messages_index_key(name)
+            await channel.publish(envelope("x", eta=time() + 3600), exchange="", routing_key=name)
+            [delayed] = [tag.decode() for tag in await channel.client.zrange(index_key, 0, -1)]
             await channel.publish(JSON_MESSAGE, exchange="", routing_key=name)
             unacked = await channel.get(name, no_ack=False)
-            delayed = json_dumps({"body": "x", "properties": {"delivery_tag": "delayed", "eta": time() + 3600}})
-            await channel.publish(delayed.encode(), exchange="", routing_key=name)
             for _ in range(backlog):
                 await channel.publish(JSON_MESSAGE, exchange="", routing_key=name)
-            index_key = channel._messages_index_key(name)
             keys = [channel._message_key(tag.decode()) for tag in await channel.client.zrange(index_key, 0, -1)]
-            lifetime = await channel.client.pttl(channel._message_key("delayed")) / 1000
+            lifetime = await channel.client.pttl(channel._message_key(delayed)) / 1000
 
             await asyncio.sleep(lifetime * 2)
 
             assert await channel.client.exists(*keys) == len(keys) == backlog + 2
-            for tag in (unacked.delivery_tag, "delayed"):
+            for tag in (unacked.delivery_tag, delayed):
                 await expire_visibility(channel, name, tag)
             await run_sweep(channel, name)
             received = [await channel.get(name, no_ack=False) for _ in keys]
             assert None not in received
-            assert {unacked.delivery_tag, "delayed"} < {message.delivery_tag for message in received}
+            assert {unacked.delivery_tag, delayed} < {message.delivery_tag for message in received}
 
         async with Connection(REDIS_URL) as conn:
             client = (await conn.default_channel()).client
@@ -661,6 +667,10 @@ class TestMessageLifetime:
             await short.queue_delete(name)
 
         assert ttls == [[30, 30], [60, 60], [60, 60], [60, 60]]
+
+
+def envelope(body, **properties):
+    return json_dumps({"body": json_dumps(body), "content-type": "application/json", "properties": properties}).encode()
 
 
 async def run_sweep(channel, queue):
@@ -994,7 +1004,7 @@ class TestDeliveryTracking:
         ],
     )
     async def test_payloads_that_cannot_be_read_do_not_block_the_queue(self, channel, payload):
-        queue_name = "test_unreadable_payloads"
+        queue_name = f"test_unreadable_payloads_{payload!r}"
         good = []
 
         async def on_message(body, message):
@@ -1076,6 +1086,147 @@ class TestDeliveryTracking:
             await channel.queue_purge(queue_name)
 
 
+class TestPublishedOrder:
+    async def test_messages_come_out_by_priority_and_then_as_published(self, channel):
+        name = "test_order"
+        await channel.queue_purge(name)
+        priorities = [0, 3, 300, -5, 3, 255]
+        for number in range(300):
+            message = envelope(number, priority=priorities[number % len(priorities)])
+            await channel.publish(message, exchange="", routing_key=name)
+
+        received = [(await channel.get(name, no_ack=True)).payload for _ in range(300)]
+
+        clamped = [max(0, min(255, priority)) for priority in priorities]
+        assert received == sorted(range(300), key=lambda number: (-clamped[number % len(clamped)], number))
+
+    async def test_a_requeued_message_is_the_next_of_its_priority(self, channel):
+        name = "test_requeue_order"
+        await channel.queue_purge(name)
+        for body, priority in (("first", 0), ("second", 0), ("urgent", 9)):
+            await channel.publish(envelope(body, priority=priority), exchange="", routing_key=name)
+        urgent, first = [await channel.get(name, no_ack=False) for _ in range(2)]
+
+        await first.reject(requeue=True)
+        await urgent.reject(requeue=True)
+
+        assert [(await channel.get(name, no_ack=True)).payload for _ in range(3)] == ["urgent", "first", "second"]
+
+
+class TestDelayedDelivery:
+    async def test_messages_that_are_due_together_all_come_out_in_order(self, channel):
+        name, count = "test_many_due", 3 * valkey_redis.REQUEUE_BATCH_LIMIT + 1
+        await channel.queue_purge(name)
+        for number in range(count):
+            await channel.publish(envelope(number, eta=time() + 3600), exchange="", routing_key=name)
+        index_key = channel._messages_index_key(name)
+        due = dict.fromkeys(await channel.client.zrange(index_key, 0, -1), 0)
+        await channel.client.zadd(index_key, due)
+        eta = time()
+        for tag in due:
+            await channel.client.hset(channel._message_key(tag.decode()), "eta", eta)
+
+        stats = await run_sweep(channel, name)
+
+        assert (stats.enqueued, stats.redelivered) == (count, 0)
+        assert [(await channel.get(name, no_ack=True)).payload for _ in range(count)] == list(range(count))
+
+    async def test_a_consumer_gets_a_delayed_message_when_it_is_due(self):
+        name, received = "test_eta_on_time", []
+        async with Connection(REDIS_URL, transport_options={"requeue_check_interval": 1}) as conn:
+            channel = await conn.channel()
+            await channel.queue_purge(name)
+            await channel.basic_consume(name, callback=lambda body, message: received.append(time() - body))
+            for delay in (1.2, 1.7, 2.3):
+                await channel.publish(envelope(time() + delay, eta=time() + delay), exchange="", routing_key=name)
+
+            while len(received) < 3:
+                await channel.drain_events(timeout=5)
+            await channel.queue_purge(name)
+
+        assert all(0 <= late < 0.9 for late in received), received
+
+    async def test_the_ttl_of_a_delayed_message_starts_at_its_eta(self, channel):
+        name = "test_ttl_eta"
+        await channel.queue_purge(name)
+        await channel.declare_queue(Queue(name, message_ttl=0.5))
+        ttls = []
+        for eta in (None, time() + 100):
+            await channel.publish(envelope("x", eta=eta), exchange="", routing_key=name)
+            [tag] = await channel.client.zrange(channel._messages_index_key(name), 0, -1)
+            ttls.append(await channel.client.pttl(channel._message_key(tag.decode())))
+            await channel.queue_purge(name)
+
+        assert 0 < ttls[0] <= 500
+        assert 90_000 < ttls[1] <= 100_500
+
+
+class TestRepeatedPublish:
+    @pytest.mark.parametrize("taken", [False, True])
+    async def test_a_publish_that_is_sent_again_counts_once(self, connection, channel, taken):
+        name = f"test_publish_twice_{taken}"
+        exchange = Exchange(name, type="direct")
+        await channel.declare_exchange(exchange)
+        await channel.declare_queue(Queue(name, exchange, routing_key="rk"))
+        await channel.queue_purge(name)
+
+        publish_id = str(uuid4())
+        await channel.publish(JSON_MESSAGE, exchange=name, routing_key="rk", publish_id=publish_id)
+        if taken:
+            await (await channel.get(name, no_ack=False)).ack()
+        again = await connection.channel()
+        await again.publish(JSON_MESSAGE, exchange=name, routing_key="rk", publish_id=publish_id)
+
+        assert await channel.client.zcard(channel._queue_key(name)) == (0 if taken else 1)
+        await channel.queue_purge(name)
+
+    async def test_a_lost_reply_does_not_put_the_message_twice(self, connection):
+        name = "test_lost_reply"
+        channel = await connection.default_channel()
+        await channel.queue_purge(name)
+        script = await channel._get_publish_script()
+
+        async def lose_the_reply(**kwargs):
+            await script(**kwargs)
+            channel._publish_script = script
+            raise RedisConnectionError
+
+        channel._publish_script = lose_the_reply
+        policy = {"interval_start": 0, "max_retries": 1}
+        await connection.Producer().publish("x", routing_key=name, retry=True, retry_policy=policy)
+
+        channel = await connection.default_channel()
+        assert await channel.client.zcard(channel._queue_key(name)) == 1
+        await channel.queue_purge(name)
+
+    async def test_the_ids_of_finished_publishes_do_not_pile_up(self):
+        name = "test_publish_ids"
+        async with Connection(REDIS_URL, transport_options={"global_keyprefix": f"{name}:"}) as conn:
+            producer = conn.Producer()
+            for _ in range(20):
+                await producer.publish("x", routing_key=name, retry=True)
+            channel = await conn.default_channel()
+
+            assert await channel.client.zcard(f"{name}:published") == 1
+
+            await channel.queue_purge(name)
+            await channel.client.delete(f"{name}:published")
+
+    async def test_a_forwarded_message_survives_the_ack_of_the_original(self, connection):
+        name = "test_forward"
+        channel = await connection.default_channel()
+        await channel.queue_purge(name)
+        await connection.Producer().publish("x", routing_key=name)
+        original = await channel.get(name, no_ack=False)
+
+        await connection.Producer().publish("x", routing_key=name, **original.properties)
+        await original.ack()
+
+        forwarded = await channel.get(name, no_ack=True)
+        assert forwarded is not None
+        assert forwarded.payload == "x"
+
+
 class TestConsumerCancellation:
     """Regressions for the upstream kombu fixes ported into this transport."""
 
@@ -1115,10 +1266,6 @@ class TestConsumerCancellation:
                 del channel._consumers[f"probe-{i}"]
 
         assert visited == queues
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
 
 
 class TestPrefetchWindow:
@@ -1184,8 +1331,9 @@ class TestPrefetchWindow:
         assert not channel._prefetch_buffer
         assert await channel.client.zcard(channel._queue_key(queue_name)) == 3
 
-    async def test_the_heartbeat_keeps_the_sweep_off_buffered_messages(self, channel):
+    async def test_the_heartbeat_keeps_the_sweep_off_buffered_messages(self, channel, monkeypatch):
         queue_name = "test_prefetch_heartbeat"
+        monkeypatch.setattr(channel, "_start_periodic_tasks", lambda: None)
         await self._publish(channel, queue_name, 3)
         await channel.basic_consume(queue_name, no_ack=False, callback=lambda body, message: None)
         await channel.basic_qos(prefetch_count=3)
@@ -1217,3 +1365,7 @@ class TestPrefetchWindow:
 
         assert len(delivered) == 2
         assert await channel.queue_purge(queue_name) == 3
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

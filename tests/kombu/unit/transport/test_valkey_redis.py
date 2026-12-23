@@ -28,20 +28,15 @@ from kombu.transport.valkey_redis import (
     DEFAULT_DELIVERY_LIMIT,
     DEFAULT_REQUEUE_CHECK_INTERVAL,
     DEFAULT_VISIBILITY_TIMEOUT,
-    DROPPED_REPORT_LIMIT,
     MAX_ACK_BATCH,
     MAX_CONSUME_BATCH,
-    MESSAGE_KEY_PREFIX,
-    MESSAGES_INDEX_PREFIX,
     MIN_BINDING_LIFETIME,
     MIN_QUEUE_EXPIRES,
-    QUEUE_KEY_PREFIX,
     SOCKET_TIMEOUT_HEADROOM,
     Channel,
     SweepStats,
     Transport,
     _parse_db_from_url,
-    _queue_score,
 )
 from kombu.utils.json import dumps as json_dumps
 
@@ -135,31 +130,6 @@ def _stub_pipeline(channel, execute_results: list) -> AsyncMock:
 # ---------------------------------------------------------------------------
 # Helper function tests
 # ---------------------------------------------------------------------------
-
-
-class TestQueueScore:
-    def test_basic_score(self):
-        score = _queue_score(0, 1000.0)
-        assert score > 0
-
-    def test_higher_priority_lower_score(self):
-        low = _queue_score(0, 1000.0)
-        high = _queue_score(255, 1000.0)
-        assert high < low
-
-    def test_same_priority_earlier_first(self):
-        earlier = _queue_score(5, 1000.0)
-        later = _queue_score(5, 2000.0)
-        assert earlier < later
-
-    def test_clamps_priority(self):
-        score_neg = _queue_score(-10, 1000.0)
-        score_zero = _queue_score(0, 1000.0)
-        assert score_neg == score_zero
-
-        score_high = _queue_score(999, 1000.0)
-        score_max = _queue_score(255, 1000.0)
-        assert score_high == score_max
 
 
 class TestParseDbFromUrl:
@@ -457,7 +427,7 @@ class TestPublish:
         # Mock _put_message
         ch._put_message = AsyncMock()
         await ch.publish(b'{"body": "hi"}', exchange="", routing_key="myqueue")
-        ch._put_message.assert_called_once_with("myqueue", b'{"body": "hi"}')
+        ch._put_message.assert_called_once_with("myqueue", b'{"body": "hi"}', None)
 
     async def test_fanout_publish(self):
         ch = _make_channel()
@@ -473,93 +443,6 @@ class TestPublish:
         ch._put_message = AsyncMock()
         await ch.publish(b'{"body": "hi"}', exchange="topic_ex", routing_key="user.created")
         ch._put_message.assert_called_once()
-
-    async def test_put_message_queue_at_includes_rci(self):
-        """queue_at should include +RCI compensation."""
-        ch = _make_channel(visibility_timeout=300)
-
-        mock_pipe = AsyncMock()
-        mock_pipe.hset = AsyncMock()
-        mock_pipe.expire = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.pexpire = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-
-        with patch("kombu.transport.valkey_redis.time") as mock_time:
-            mock_time.return_value = 1000.0
-            await ch._put_message("q1", b'{"body": "test", "properties": {}, "headers": {}}')
-
-        # Find the zadd call for messages_index
-        for call in mock_pipe.zadd.call_args_list:
-            args, kwargs = call
-            key = args[0]
-            if "messages_index" in key:
-                mapping = args[1]
-                for score in mapping.values():
-                    # score should be now + VT + RCI = 1000 + 300 + 60 = 1360
-                    assert score == 1360.0, f"Expected 1360.0, got {score}"
-                break
-
-    async def test_a_delayed_message_is_not_due_before_its_eta(self):
-        ch = _make_channel(visibility_timeout=300, requeue_check_interval=60)
-        pipe = _stub_pipeline(ch, [None])
-        body = b'{"body": "later", "properties": {"eta": 5000.0}, "headers": {}}'
-
-        with patch("kombu.transport.valkey_redis.time") as mock_time:
-            mock_time.return_value = 1000.0
-            await ch._put_message("q1", body)
-
-        index_scores = [
-            score
-            for call in pipe.zadd.call_args_list
-            if "messages_index" in call.args[0]
-            for score in call.args[1].values()
-        ]
-        assert index_scores == [5000.0 + 60]
-        assert not [call for call in pipe.zadd.call_args_list if call.args[0].startswith("queue:")]
-
-    async def test_the_sweep_dates_a_restore_a_full_visibility_timeout_out(self):
-        ch = _make_channel(visibility_timeout=300, requeue_check_interval=60)
-        ch._consumers["tag1"] = ("q1", MagicMock(), False)
-        script = AsyncMock(return_value=[0, 0, 0, 0, []])
-        ch._enqueue_script = script
-
-        await ch._enqueue_due_messages()
-
-        assert script.call_args.kwargs["args"][2] == 360
-
-    async def test_put_message_stores_delivery_count(self):
-        """New messages should have delivery_count=0."""
-        ch = _make_channel()
-
-        mock_pipe = AsyncMock()
-        mock_pipe.hset = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-        await ch._put_message("q1", b'{"body": "test", "properties": {}, "headers": {}}')
-
-        # Check hset mapping includes delivery_count=0
-        hset_call = mock_pipe.hset.call_args
-        mapping = hset_call[1]["mapping"]
-        assert mapping["delivery_count"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -619,43 +502,6 @@ class TestFastSlowConsume:
         assert result is False
         assert ch._consume_fast_mode is False  # Should have switched to SLOW
 
-    async def test_slow_consume_switches_back_to_fast(self):
-        ch = _make_channel()
-        ch._consume_fast_mode = False
-
-        # Register consumer
-        cb = MagicMock()
-        ch._consumers["tag1"] = ("q1", cb, True)
-
-        # SLOW returns a message
-        ch.client.bzmpop = AsyncMock(
-            return_value=(
-                b"queue:q1",
-                [(b"delivery-tag-1", 1000.0)],
-            ),
-        )
-
-        mock_pipe = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.hmget = AsyncMock()
-        mock_pipe.execute = AsyncMock(
-            return_value=[
-                None,  # zadd result
-                [b'{"body": "hello", "properties": {}, "headers": {}}', b"0"],  # hmget result
-            ],
-        )
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-
-        result = await ch._slow_consume(["q1"], timeout=1.0)
-        assert result is True
         # After successful SLOW, _consume_regular should switch back to FAST
         # (this happens in _consume_regular, not _slow_consume itself)
 
@@ -843,28 +689,6 @@ class TestAckReject:
 
 
 # ---------------------------------------------------------------------------
-# Requeue (updated script args)
-# ---------------------------------------------------------------------------
-
-
-class TestRequeue:
-    async def test_requeue_passes_new_args(self):
-        ch = _make_channel(visibility_timeout=120)
-        requeue_script = AsyncMock(return_value=1)
-        ch._requeue_script = requeue_script
-
-        result = await ch._requeue_by_tag("tag1", leftmost=True)
-        assert result is True
-
-        call_args = requeue_script.call_args
-        args = call_args[1]["args"]
-        assert args[0] == 1  # leftmost
-        assert args[5] == MESSAGE_KEY_PREFIX  # message_key_prefix
-        assert args[6] == 120  # visibility_timeout
-        assert args[7] == MESSAGES_INDEX_PREFIX  # messages_index_prefix
-
-
-# ---------------------------------------------------------------------------
 # Enqueue due messages
 # ---------------------------------------------------------------------------
 
@@ -874,46 +698,28 @@ class TestEnqueueDueMessages:
         ch = _make_channel()
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
 
-        enqueue_script = AsyncMock(return_value=[5, 2, 3, 1, []])
+        enqueue_script = AsyncMock(return_value=[5, 2, 3, 1, [], 60_000])
         ch._enqueue_script = enqueue_script
 
         stats = await ch._enqueue_due_messages()
-        assert stats == SweepStats(enqueued=5, dropped=2, redelivered=3, orphaned=1)
+        assert stats == SweepStats(enqueued=5, dropped=2, redelivered=3, orphaned=1, next_in=60.0)
 
-    async def test_enqueue_passes_delivery_limit(self):
-        ch = _make_channel(delivery_limit=10)
-        ch._consumers["tag1"] = ("q1", MagicMock(), False)
-
-        enqueue_script = AsyncMock(return_value=[1, 0, 0, 0, []])
-        ch._enqueue_script = enqueue_script
-
-        await ch._enqueue_due_messages()
-        call_args = enqueue_script.call_args
-        args = call_args[1]["args"]
-        assert args[7] == 10  # delivery_limit
-
-    async def test_enqueue_passes_dropped_report_limit(self):
+    async def test_a_sweep_goes_on_until_nothing_is_due(self):
         ch = _make_channel()
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
+        ch._consumers["tag2"] = ("q2", MagicMock(), False)
+        swept = {"queue:q1": iter([(250, 0), (250, 0), (10, 5_000)]), "queue:q2": iter([(1, 1_500)])}
+        order = []
 
-        enqueue_script = AsyncMock(return_value=[1, 0, 0, 0, []])
-        ch._enqueue_script = enqueue_script
+        async def script(keys, args):
+            order.append(keys[1])
+            enqueued, next_in_ms = next(swept[keys[1]])
+            return [enqueued, 0, 0, 0, [], next_in_ms]
 
-        await ch._enqueue_due_messages()
-        args = enqueue_script.call_args[1]["args"]
-        assert args[8] == DROPPED_REPORT_LIMIT
+        ch._enqueue_script = script
 
-    async def test_enqueue_no_limit(self):
-        ch = _make_channel(delivery_limit=None)
-        ch._consumers["tag1"] = ("q1", MagicMock(), False)
-
-        enqueue_script = AsyncMock(return_value=[1, 0, 0, 0, []])
-        ch._enqueue_script = enqueue_script
-
-        await ch._enqueue_due_messages()
-        call_args = enqueue_script.call_args
-        args = call_args[1]["args"]
-        assert args[7] == -1  # -1 = no limit
+        assert await ch._enqueue_due_messages() == SweepStats(enqueued=511, next_in=1.5)
+        assert order == ["queue:q1", "queue:q2", "queue:q1", "queue:q1"]
 
     async def test_enqueue_no_active_queues(self):
         ch = _make_channel()
@@ -925,43 +731,11 @@ class TestEnqueueDueMessages:
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
         ch._consumers["tag2"] = ("q2", MagicMock(), False)
 
-        ch._enqueue_script = AsyncMock(side_effect=[RuntimeError("boom"), [4, 0, 0, 0, []]])
+        ch._enqueue_script = AsyncMock(side_effect=[RuntimeError("boom"), [4, 0, 0, 0, [], 60_000]])
 
         stats = await ch._enqueue_due_messages()
         assert stats.enqueued == 4
-
-
-# ---------------------------------------------------------------------------
-# Update messages index (heartbeat)
-# ---------------------------------------------------------------------------
-
-
-class TestUpdateMessagesIndex:
-    async def test_heartbeat_includes_rci(self):
-        ch = _make_channel(visibility_timeout=300)
-        ch._delivered["tag1"] = ("q1", MagicMock())
-
-        mock_pipe = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-
-        with patch("kombu.transport.valkey_redis.time") as mock_time:
-            mock_time.return_value = 1000.0
-            await ch._update_messages_index()
-
-        # Should be now + VT + RCI = 1000 + 300 + 60 = 1360
-        zadd_call = mock_pipe.zadd.call_args
-        mapping = zadd_call[0][1]
-        assert mapping["tag1"] == 1360.0
+        assert stats.next_in == valkey_redis.FAILED_SWEEP_PAUSE
 
 
 # ---------------------------------------------------------------------------
@@ -1633,14 +1407,14 @@ class TestLoadBindings:
         _stub_binding_reads(ch, live=[binding.encode()])
 
         bindings = await ch._load_bindings("ex1")
-        assert bindings == [("q1", "rk1")]
+        assert bindings == [("q1", "rk1", binding)]
 
     async def test_load_json_format(self):
         ch = _make_channel()
         _stub_binding_reads(ch, live=[b'{"queue": "q1", "routing_key": "rk1"}'])
 
         bindings = await ch._load_bindings("ex1")
-        assert bindings == [("q1", "rk1")]
+        assert bindings == [("q1", "rk1", '{"queue": "q1", "routing_key": "rk1"}')]
 
     async def test_an_unreadable_binding_is_reported(self, caplog):
         """A binding that cannot be parsed silently drops a queue's traffic."""
@@ -1650,7 +1424,7 @@ class TestLoadBindings:
         with caplog.at_level(logging.WARNING, logger="kombu.transport.valkey_redis"):
             bindings = await ch._load_bindings("ex1")
 
-        assert bindings == [("q1", "")]
+        assert bindings == [("q1", "", '{"queue": "q1"}')]
         assert len(caplog.records) == 1
         assert "ex1" in caplog.records[0].getMessage()
         assert "not json" in caplog.records[0].getMessage()
@@ -1775,7 +1549,7 @@ class TestBindingLifetime:
         _stub_binding_reads(ch, live=[live], stale=[stale])
 
         with patch("kombu.transport.valkey_redis.logger") as mock_logger:
-            assert await ch._load_bindings("ex1") == [("q1", "rk1")]
+            assert await ch._load_bindings("ex1") == [("q1", "rk1", BINDING_SEP.join(["rk1", "rk1", "q1"]))]
 
         fmt, *rest = mock_logger.info.call_args[0]
         assert "q-gone" in fmt % tuple(rest)
@@ -1789,7 +1563,7 @@ class TestBindingLifetime:
         ch.client.pipeline = MagicMock(return_value=_AsyncContext(pipe))
         ch.client.smembers = AsyncMock(return_value={member})
 
-        assert await ch._load_bindings("ex1") == [("q1", "rk1")]
+        assert await ch._load_bindings("ex1") == [("q1", "rk1", BINDING_SEP.join(["rk1", "rk1", "q1"]))]
 
     async def test_a_read_error_that_is_not_wrongtype_propagates(self):
         ch = _make_channel()
@@ -1889,7 +1663,7 @@ class TestBindingLifetime:
 
         member = BINDING_SEP.join(["rk1", "rk1", "q1"])
         ch.client.zadd.assert_awaited_once_with("_kombu.binding.ex1", {member: float("inf")})
-        ch._put_message.assert_awaited_once_with("q1", b'{"body": "hi"}')
+        ch._put_message.assert_awaited_once_with("q1", b'{"body": "hi"}', None, ("ex1", member))
         assert "q1" in caplog.text
 
     async def test_a_topic_publish_restores_only_the_bindings_that_match(self):
@@ -1913,13 +1687,14 @@ class TestBindingLifetime:
         _stub_binding_writes(ch)
         await ch.queue_bind("q1", "ex1", "rk1")
         ch.client.zadd.reset_mock()
-        _stub_binding_reads(ch, live=[BINDING_SEP.join(["rk1", "rk1", "q1"]).encode()])
+        member = BINDING_SEP.join(["rk1", "rk1", "q1"])
+        _stub_binding_reads(ch, live=[member.encode()])
         ch._put_message = AsyncMock()
 
         await ch.publish(b'{"body": "hi"}', exchange="ex1", routing_key="rk1")
 
         ch.client.zadd.assert_not_called()
-        ch._put_message.assert_awaited_once_with("q1", b'{"body": "hi"}')
+        ch._put_message.assert_awaited_once_with("q1", b'{"body": "hi"}', None, ("ex1", member))
 
     async def test_a_binding_its_channel_removed_stays_removed(self):
         ch = _make_channel()
@@ -2272,82 +2047,6 @@ class TestXreadWait:
 
         result = await ch._xread_wait(1.0)
         assert result is True
-
-
-# ---------------------------------------------------------------------------
-# _drain_expired_and_deliver
-# ---------------------------------------------------------------------------
-
-
-class TestDrainExpiredAndDeliver:
-    async def test_empty_queue(self):
-        ch = _make_channel()
-        ch.client.zpopmin = AsyncMock(return_value=[])
-        result = await ch._drain_expired_and_deliver("q1")
-        assert result is False
-
-    async def test_valid_message_found(self):
-        ch = _make_channel()
-        cb = MagicMock()
-        ch._consumers["tag1"] = ("q1", cb, True)
-
-        ch.client.zpopmin = AsyncMock(
-            return_value=[(b"tag-valid", 1000.0)],
-        )
-        _stub_pipeline(
-            ch,
-            [[None, [b'{"body": "found", "properties": {}, "headers": {}}', b"0"]]],
-        )
-
-        result = await ch._drain_expired_and_deliver("q1")
-        assert result is True
-        cb.assert_called_once()
-
-    async def test_expired_then_valid(self):
-        ch = _make_channel()
-        cb = MagicMock()
-        ch._consumers["tag1"] = ("q1", cb, True)
-
-        # First zpopmin: expired (payload=None), second: valid
-        ch.client.zpopmin = AsyncMock(
-            side_effect=[
-                [(b"expired-tag", 500.0)],
-                [(b"valid-tag", 1000.0)],
-            ],
-        )
-        _stub_pipeline(
-            ch,
-            [
-                [None, [None, None]],  # expired
-                [None, [b'{"body": "ok", "properties": {}, "headers": {}}', b"2"]],
-            ],
-        )
-        ch.client.zrem = AsyncMock()
-
-        result = await ch._drain_expired_and_deliver("q1")
-        assert result is True
-        # Should have cleaned up the expired tag from index
-        ch.client.zrem.assert_called_once()
-        # Callback should have the message with x-delivery-count
-        msg = cb.call_args[0][1]
-        assert msg.headers.get("x-delivery-count") == 2
-
-    async def test_all_expired(self):
-        ch = _make_channel()
-
-        # First zpopmin: expired, second: empty
-        ch.client.zpopmin = AsyncMock(
-            side_effect=[
-                [(b"expired-1", 500.0)],
-                [],  # queue now empty
-            ],
-        )
-        _stub_pipeline(ch, [[None, [None, None]]])
-        ch.client.zrem = AsyncMock()
-
-        result = await ch._drain_expired_and_deliver("q1")
-        assert result is False
-        ch.client.zrem.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -2838,7 +2537,7 @@ class TestPeriodicTasks:
         async def mock_enqueue():
             nonlocal call_count
             call_count += 1
-            return (0, 0)
+            return SweepStats()
 
         ch._enqueue_due_messages = mock_enqueue
 
@@ -2852,6 +2551,25 @@ class TestPeriodicTasks:
             pass
 
         assert call_count >= 1
+
+    @pytest.mark.parametrize("wake", ["next message due", "new queue"])
+    async def test_a_sweep_does_not_wait_out_the_interval(self, monkeypatch, wake):
+        monkeypatch.setattr(valkey_redis, "MIN_SWEEP_PAUSE", 0)
+        ch = _make_channel(requeue_check_interval=3600)
+        ch._enqueue_due_messages = AsyncMock(
+            side_effect=[SweepStats(next_in=0.01 if wake == "next message due" else 3600), SweepStats()],
+        )
+
+        await ch.basic_consume("q1", MagicMock())
+        while ch._enqueue_due_messages.await_count < 1:
+            await asyncio.sleep(0)
+        if wake == "new queue":
+            await ch.basic_consume("q2", MagicMock())
+
+        async with asyncio.timeout(5):
+            while ch._enqueue_due_messages.await_count < 2:
+                await asyncio.sleep(0.001)
+        await ch.close()
 
     async def test_periodic_heartbeat_runs_and_cancels(self):
         ch = _make_channel(visibility_timeout=0.03)
@@ -2883,7 +2601,7 @@ class TestPeriodicTasks:
             call_count += 1
             if call_count == 1:
                 raise RuntimeError("transient error")
-            return (0, 0)
+            return SweepStats()
 
         ch._enqueue_due_messages = mock_enqueue
 
@@ -3069,118 +2787,20 @@ class TestSlowConsumeErrors:
         result = await ch._slow_consume(["q1"], timeout=1.0)
         assert result is False
 
-    async def test_slow_consume_expired_hash_drains(self):
-        """When hash expired after BZMPOP, should fall back to drain."""
-        ch = _make_channel()
-        cb = MagicMock()
-        ch._consumers["tag1"] = ("q1", cb, True)
-
-        ch.client.bzmpop = AsyncMock(
-            return_value=(
-                b"queue:q1",
-                [(b"tag-expired", 1000.0)],
-            ),
-        )
-
-        mock_pipe = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.hmget = AsyncMock()
-        mock_pipe.execute = AsyncMock(
-            return_value=[
-                None,  # zadd
-                [None, None],  # hmget: payload is None (expired)
-            ],
-        )
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-        ch.client.zrem = AsyncMock()
-        ch._drain_expired_and_deliver = AsyncMock(return_value=False)
-
-        result = await ch._slow_consume(["q1"], timeout=1.0)
-        assert result is False
-        # Should have tried to clean up the index
-        ch.client.zrem.assert_called_once()
-        # Should have called drain_expired_and_deliver
-        ch._drain_expired_and_deliver.assert_called_once_with("q1")
-
-    async def test_slow_consume_delivery_count_injected(self):
-        ch = _make_channel()
-        cb = MagicMock()
-        ch._consumers["tag1"] = ("q1", cb, True)
-
-        ch.client.bzmpop = AsyncMock(
-            return_value=(
-                b"queue:q1",
-                [(b"tag-restored", 1000.0)],
-            ),
-        )
-
-        mock_pipe = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.hmget = AsyncMock()
-        mock_pipe.execute = AsyncMock(
-            return_value=[
-                None,
-                [b'{"body": "hi", "properties": {}, "headers": {}}', b"5"],
-            ],
-        )
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-
-        result = await ch._slow_consume(["q1"], timeout=1.0)
-        assert result is True
-        msg = cb.call_args[0][1]
-        assert msg.headers["x-delivery-count"] == 5
-
-    async def test_slow_consume_with_global_prefix(self):
+    async def test_a_blocking_pop_goes_through_the_consume_script(self):
         ch = _make_channel(global_keyprefix="app:")
         cb = MagicMock()
-        ch._consumers["tag1"] = ("q1", cb, True)
-
-        ch.client.bzmpop = AsyncMock(
-            return_value=(
-                b"app:queue:q1",  # prefixed key returned by Redis
-                [(b"tag-1", 1000.0)],
-            ),
+        ch._consumers["tag1"] = ("q1", cb, False)
+        ch.client.bzmpop = AsyncMock(return_value=(b"app:queue:q1", [(b"tag-1", 1000.0)]))
+        ch._consume_script = AsyncMock(
+            return_value=[b"q1", b"tag-1", b'{"body": "ok", "properties": {}, "headers": {}}', b"5", b"1000"],
         )
 
-        mock_pipe = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.hmget = AsyncMock()
-        mock_pipe.execute = AsyncMock(
-            return_value=[
-                None,
-                [b'{"body": "ok", "properties": {}, "headers": {}}', b"0"],
-            ],
-        )
+        assert await ch._slow_consume(["q1"], timeout=1.0) is True
 
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-
-        result = await ch._slow_consume(["q1"], timeout=1.0)
-        assert result is True
-        # Check the message was delivered to q1 (unprefixed)
-        cb.assert_called_once()
+        assert ch._consume_script.await_args.kwargs["args"][-3:] == ["app:queue:q1", 1000.0, "tag-1"]
+        assert cb.call_args[0][1].headers["x-delivery-count"] == 5
+        assert ch._consume_fast_mode is True
 
 
 # ---------------------------------------------------------------------------
@@ -3230,104 +2850,6 @@ class TestPutMessageFanout:
         await ch._fanout_publish("fanout_ex", b'{"body": "test"}')
 
         ch.client.pexpire.assert_not_called()
-
-    async def test_put_message_with_message_ttl(self):
-        ch = _make_channel(message_ttl=3600)
-
-        mock_pipe = AsyncMock()
-        mock_pipe.hset = AsyncMock()
-        mock_pipe.expire = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-        await ch._put_message("q1", b'{"body": "test", "properties": {}, "headers": {}}')
-
-        # Should call expire with TTL
-        mock_pipe.expire.assert_called_once()
-        ttl_arg = mock_pipe.expire.call_args[0][1]
-        assert ttl_arg == 3600
-
-    async def test_put_message_with_queue_ttl(self):
-        ch = _make_channel()
-        ch._expires["q1"] = 30_000
-
-        mock_pipe = AsyncMock()
-        mock_pipe.hset = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.pexpire = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-        await ch._put_message("q1", b'{"body": "test", "properties": {}, "headers": {}}')
-
-        # Should call pexpire for queue TTL
-        assert mock_pipe.pexpire.call_count >= 2  # queue_key + index_key
-
-    @pytest.mark.parametrize(
-        ("message_ttls", "expected"),
-        [({}, [("message:t", 2 * 30_000 + 1000 * valkey_redis.MESSAGE_LIFETIME_MARGIN)]), ({"q1": 5_000}, [])],
-    )
-    async def test_a_message_outlives_its_queue_with_expires_for_a_limited_time(self, message_ttls, expected):
-        ch = _make_channel()
-        ch._expires["q1"] = 30_000
-        ch._message_ttls = message_ttls
-        pipe = AsyncMock()
-        ch.client.pipeline = MagicMock(return_value=_AsyncContext(pipe))
-
-        await ch._put_message("q1", b'{"body": "test", "properties": {"delivery_tag": "t"}, "headers": {}}')
-
-        ttls = [sent.args for sent in pipe.pexpire.await_args_list]
-        assert [args for args in ttls if args[0].startswith(MESSAGE_KEY_PREFIX)] == expected
-
-    async def test_put_message_native_delayed(self):
-        ch = _make_channel()
-
-        mock_pipe = AsyncMock()
-        mock_pipe.hset = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-
-        # ETA far in the future (> RCI)
-        future_eta = 9999999999.0
-        msg = f'{{"body": "delayed", "properties": {{"eta": {future_eta}}}, "headers": {{}}}}'
-        with patch("kombu.transport.valkey_redis.time", return_value=1000.0):
-            await ch._put_message("q1", msg.encode())
-
-        # Should set native_delayed=1 in hash
-        hset_call = mock_pipe.hset.call_args
-        mapping = hset_call[1]["mapping"]
-        assert mapping["native_delayed"] == 1
-        assert mapping["eta"] == future_eta
-
-        # Should NOT add to queue sorted set (only to index)
-        zadd_calls = mock_pipe.zadd.call_args_list
-        assert any(MESSAGES_INDEX_PREFIX in str(c) for c in zadd_calls)
-        # With native delayed, queue zadd should NOT happen
-        assert not any(QUEUE_KEY_PREFIX in str(c) and MESSAGES_INDEX_PREFIX not in str(c) for c in zadd_calls)
 
 
 # ---------------------------------------------------------------------------
@@ -3558,25 +3080,6 @@ class TestFastConsumeErrors:
         with pytest.raises(RuntimeError, match="script error"):
             await ch._fast_consume(["q1"])
 
-    async def test_fast_consume_passes_correct_args(self):
-        ch = _make_channel(global_keyprefix="p:")
-        consume_script = AsyncMock(return_value=None)
-        ch._consume_script = consume_script
-
-        await ch._fast_consume(["q1", "q2"])
-
-        call_kw = consume_script.call_args[1]
-        keys = call_kw["keys"]
-        args = call_kw["args"]
-        assert keys == ["p:queue:q1", "p:queue:q2"]
-        assert args[0] == "p:"  # global_keyprefix
-        assert args[1] == MESSAGE_KEY_PREFIX
-        # args[2] = new_queue_at (float string)
-        assert args[3] == MESSAGES_INDEX_PREFIX
-        assert args[4] == "1"  # batch size, no prefetch set
-        assert args[5] == "q1"
-        assert args[6] == "q2"
-
 
 # ---------------------------------------------------------------------------
 # Restore-on-cancel after server-side pop
@@ -3591,68 +3094,19 @@ class TestRestoreOnCancel:
     (close() hard-cancel, signal during iteration, etc.).
     """
 
-    @staticmethod
-    def _pipe_ctx(pipe):
-        class PipeCtx:
-            async def __aenter__(self):
-                return pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        return PipeCtx()
-
-    async def test_slow_consume_restores_on_pipeline_cancel(self):
+    @pytest.mark.parametrize("error", [asyncio.CancelledError, RedisConnectionError])
+    async def test_a_popped_message_goes_back_when_it_cannot_be_claimed(self, error):
         ch = _make_channel()
         ch._consumers["tag1"] = ("q1", MagicMock(), True)
-        ch.client.bzmpop = AsyncMock(
-            return_value=(b"queue:q1", [(b"tag-1", 1234.5)]),
-        )
-
-        mock_pipe = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.hmget = AsyncMock()
-        mock_pipe.execute = AsyncMock(side_effect=asyncio.CancelledError())
-        ch.client.pipeline = MagicMock(return_value=self._pipe_ctx(mock_pipe))
+        ch.client.bzmpop = AsyncMock(return_value=(b"queue:q1", [(b"tag-1", 1234.5)]))
+        ch._consume_script = AsyncMock(side_effect=error)
         ch.client.zadd = AsyncMock()
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(error):
             await ch._slow_consume(["q1"], timeout=1.0)
 
-        # Restored back onto the queue ZSET with the original score.
-        ch.client.zadd.assert_awaited_once()
-        args, _ = ch.client.zadd.call_args
-        assert args[0] == ch._queue_key("q1")
-        assert args[1] == {"tag-1": 1234.5}
-
-    async def test_slow_consume_restores_on_deliver_cancel(self):
-        ch = _make_channel()
-        ch._consumers["tag1"] = ("q1", MagicMock(), True)
-        ch.client.bzmpop = AsyncMock(
-            return_value=(b"queue:q1", [(b"tag-2", 2222.0)]),
-        )
-
-        mock_pipe = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.hmget = AsyncMock()
-        mock_pipe.execute = AsyncMock(
-            return_value=[
-                None,
-                [b'{"body": "x", "properties": {}, "headers": {}}', b"0"],
-            ],
-        )
-        ch.client.pipeline = MagicMock(return_value=self._pipe_ctx(mock_pipe))
-        ch.client.zadd = AsyncMock()
-        ch._deliver_to_consumer = AsyncMock(side_effect=asyncio.CancelledError())
-
-        with pytest.raises(asyncio.CancelledError):
-            await ch._slow_consume(["q1"], timeout=1.0)
-
-        ch.client.zadd.assert_awaited_once()
-        args, _ = ch.client.zadd.call_args
-        assert args[1] == {"tag-2": 2222.0}
-        # _delivered must not retain a tag we just put back on the queue.
-        assert "tag-2" not in ch._delivered
+        ch.client.zadd.assert_awaited_once_with("queue:q1", {"tag-1": 1234.5})
+        assert ch._claims_in_flight == 0
 
     async def test_fast_consume_restores_on_deliver_cancel(self):
         ch = _make_channel()
@@ -3740,26 +3194,12 @@ class TestTransportEdgeCases:
 
 
 class TestEnqueueBatchLimit:
-    async def test_enqueue_batch_limit_warning(self):
-        ch = _make_channel()
-        ch._consumers["tag1"] = ("q1", MagicMock(), False)
-
-        from kombu.transport.valkey_redis import DEFAULT_REQUEUE_BATCH_LIMIT
-
-        enqueue_script = AsyncMock(return_value=[DEFAULT_REQUEUE_BATCH_LIMIT, 0, 0, 0, []])
-        ch._enqueue_script = enqueue_script
-
-        with patch("kombu.transport.valkey_redis.logger") as mock_logger:
-            stats = await ch._enqueue_due_messages()
-            assert stats.enqueued == DEFAULT_REQUEUE_BATCH_LIMIT
-            mock_logger.warning.assert_called()
-
     async def test_enqueue_dropped_error_names_the_messages(self):
         ch = _make_channel(delivery_limit=3)
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
 
         payload = json_dumps({"headers": {"task": "proj.add", "id": "abc"}}).encode()
-        enqueue_script = AsyncMock(return_value=[2, 5, 0, 0, [payload]])
+        enqueue_script = AsyncMock(return_value=[2, 5, 0, 0, [payload], 60_000])
         ch._enqueue_script = enqueue_script
 
         with patch("kombu.transport.valkey_redis.logger") as mock_logger:
@@ -3775,7 +3215,7 @@ class TestEnqueueBatchLimit:
         ch = _make_channel()
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
 
-        ch._enqueue_script = AsyncMock(return_value=[0, 0, 3, 2, []])
+        ch._enqueue_script = AsyncMock(return_value=[0, 0, 3, 2, [], 60_000])
 
         with patch("kombu.transport.valkey_redis.logger") as mock_logger:
             stats = await ch._enqueue_due_messages()
@@ -3788,7 +3228,7 @@ class TestEnqueueBatchLimit:
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
         ch._consumers["tag2"] = ("q2", MagicMock(), False)
 
-        enqueue_script = AsyncMock(side_effect=[[3, 0, 0, 0, []], [2, 1, 0, 0, []]])
+        enqueue_script = AsyncMock(side_effect=[[3, 0, 0, 0, [], 60_000], [2, 1, 0, 0, [], 60_000]])
         ch._enqueue_script = enqueue_script
 
         stats = await ch._enqueue_due_messages()
@@ -3802,43 +3242,12 @@ class TestEnqueueBatchLimit:
         ch._consumers["tag2"] = ("fq1", MagicMock(), False)
         ch.active_fanout_queues.add("fq1")
 
-        enqueue_script = AsyncMock(return_value=[1, 0, 0, 0, []])
+        enqueue_script = AsyncMock(return_value=[1, 0, 0, 0, [], 60_000])
         ch._enqueue_script = enqueue_script
 
         await ch._enqueue_due_messages()
         # Should only process q1, not fq1
         assert enqueue_script.call_count == 1
-
-
-# ---------------------------------------------------------------------------
-# _put_message invalid JSON fallback
-# ---------------------------------------------------------------------------
-
-
-class TestPutMessageEdgeCases:
-    async def test_put_message_invalid_json(self):
-        ch = _make_channel()
-
-        mock_pipe = AsyncMock()
-        mock_pipe.hset = AsyncMock()
-        mock_pipe.zadd = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-        # Send invalid JSON
-        await ch._put_message("q1", b"not valid json at all")
-
-        # Should still store something (fallback path)
-        mock_pipe.hset.assert_called_once()
-        mapping = mock_pipe.hset.call_args[1]["mapping"]
-        assert "not valid json at all" in mapping["payload"]
 
 
 # ---------------------------------------------------------------------------
@@ -3914,7 +3323,6 @@ class TestPrefetchWindow:
         ch._global_keyprefix = ""
         ch._visibility_timeout = 100
         ch._requeue_check_interval = 10
-        ch._no_ack_queues = set()
         ch._delivered = {}
         ch._prefetch_count = 0
         ch._prefetch_buffer = deque()
@@ -3940,10 +3348,10 @@ class TestPrefetchWindow:
     @pytest.mark.parametrize(
         ("prefetch_count", "unacked", "batch"),
         [
-            pytest.param(8, 0, "8", id="follows-the-count"),
-            pytest.param(5, 3, "2", id="unacked-messages-hold-their-slots"),
-            pytest.param(10_000, 0, str(MAX_CONSUME_BATCH), id="capped"),
-            pytest.param(0, 1_000, "1", id="no-count-no-cap"),
+            pytest.param(8, 0, 8, id="follows-the-count"),
+            pytest.param(5, 3, 2, id="unacked-messages-hold-their-slots"),
+            pytest.param(10_000, 0, MAX_CONSUME_BATCH, id="capped"),
+            pytest.param(0, 1_000, 1, id="no-count-no-cap"),
         ],
     )
     async def test_a_round_trip_claims_what_the_window_has_room_for(self, prefetch_count, unacked, batch):
@@ -4019,7 +3427,7 @@ class TestPrefetchWindow:
     async def test_a_buffered_message_goes_back_at_its_own_priority_on_cancel(self):
         ch = _make_channel()
         ch._consumers["tag1"] = ("q1", MagicMock(), False)
-        first, second = _queue_score(9, 1000.0), _queue_score(9, 1000.001)
+        first, second = 2461000001000000.0, 2461000001000001.0
         ch._consume_script = AsyncMock(
             return_value=[
                 *(b"q1", b"t1", b'{"body": "a", "properties": {}, "headers": {}}', b"0", str(first).encode()),

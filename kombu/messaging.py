@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import nullcontext
 from functools import partial
@@ -210,6 +211,8 @@ class Producer:
         if not retry:
             await attempt()
             return
+        # The reply can get lost, not only the message. The id lets the broker see that it has this one.
+        attempt = partial(attempt, publish_id=str(uuid.uuid7()))
         await self.ensure(attempt, **(retry_policy or {}))
 
     async def ensure(
@@ -315,6 +318,7 @@ class Producer:
         expiration: float | None,
         timeout: float | None,
         confirm_timeout: float | None,
+        publish_id: str | None = None,
         **kwargs: Any,
     ) -> None:
         channel = await self._ensure_channel()
@@ -405,6 +409,7 @@ class Producer:
                 message=message_bytes,
                 exchange=exchange_name,
                 routing_key=routing_key,
+                publish_id=publish_id,
                 **options,
             )
 

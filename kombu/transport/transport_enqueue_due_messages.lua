@@ -6,88 +6,70 @@
 -- A tag that is still in the queue was never delivered, only backlogged, so it is
 -- re-dated in the index but neither counted nor dropped.
 -- If delivery_limit is set and exceeded, the message is dropped (removed from index, hash deleted).
--- Reads routing_key from hash to add message to the correct queue.
--- KEYS: [1] = messages_index:{queue} (per-queue index, passed with global_keyprefix applied)
--- ARGV: [1] = threshold, [2] = batch_limit,
+--
+-- One call does one batch, so that a large backlog never blocks Redis for long. The
+-- caller repeats it until nothing is due, and then sleeps until the next message is.
+-- What is due goes by the clock of the server, the one clock all workers share.
+--
+-- KEYS: [1] = messages_index:{queue}, [2] = queue:{queue} (global_keyprefix applied)
+-- ARGV: [1] = requeue_check_interval, which every queue_at has on top,
+--       [2] = batch_limit,
 --       [3] = visibility_margin (visibility_timeout + requeue_check_interval,
 --             matching what the publish and consume paths write),
---       [4] = priority_multiplier, [5] = message_key_prefix, [6] = global_keyprefix,
---       [7] = queue_key_prefix, [8] = delivery_limit (-1 = no limit),
---       [9] = dropped_report_limit (max dropped payloads returned)
--- Returns: {total_enqueued, total_dropped, total_redelivered, total_orphaned, dropped_payloads}
+--       [4] = priority_multiplier, [5] = message key prefix (global_keyprefix applied),
+--       [6] = delivery_limit (-1 = no limit),
+--       [7] = dropped_report_limit (max dropped payloads returned)
+-- Returns: {total_enqueued, total_dropped, total_redelivered, total_orphaned, dropped_payloads, next_in_ms}
 -- dropped_payloads holds the payloads of up to dropped_report_limit dropped
 -- messages; the DEL below is their last trace, so they go back for logging.
+-- next_in_ms is the time until the next message is due, 0 if one is due now.
 
 local messages_index = KEYS[1]
-local threshold = tonumber(ARGV[1])
-local batch_limit = tonumber(ARGV[2])
+local queue_key = KEYS[2]
+local check_interval = tonumber(ARGV[1])
 local visibility_margin = tonumber(ARGV[3])
 local priority_multiplier = tonumber(ARGV[4])
 local message_key_prefix = ARGV[5]
-local global_keyprefix = ARGV[6]
-local queue_key_prefix = ARGV[7]
-local delivery_limit = tonumber(ARGV[8])
-local dropped_report_limit = tonumber(ARGV[9])
+local delivery_limit = tonumber(ARGV[6])
+local dropped_report_limit = tonumber(ARGV[7])
 local total_enqueued = 0
 local total_dropped = 0
 local total_redelivered = 0
 local total_orphaned = 0
 local dropped_payloads = {}
 
--- Get current time in seconds and milliseconds
 local time_result = redis.call('TIME')
-local now_sec = tonumber(time_result[1])
-local now_ms = now_sec * 1000 + math.floor(tonumber(time_result[2]) / 1000)
+local now = tonumber(time_result[1]) + tonumber(time_result[2]) / 1000000
+local threshold = now + check_interval
+-- The margin is part of the deadline because the threshold reaches the same distance
+-- into the future; without it every redelivery would be counted one interval early.
+local new_queue_at = now + visibility_margin
 
--- Get messages ready for enqueue (score <= threshold)
-local ready = redis.call('ZRANGEBYSCORE', messages_index, '-inf', threshold, 'LIMIT', 0, batch_limit)
+local due = redis.call('ZRANGEBYSCORE', messages_index, '-inf', threshold, 'LIMIT', 0, ARGV[2])
+local in_queue = #due > 0 and redis.call('ZMSCORE', queue_key, unpack(due)) or {}
+local dated = {}
 
-for _, tag in ipairs(ready) do
-    -- Build prefixed message key
-    local message_key = global_keyprefix .. message_key_prefix .. tag
-
-    -- Get all needed fields in a single call
-    local fields = redis.call('HMGET', message_key, 'priority', 'routing_key', 'eta', 'native_delayed', 'delivery_count')
-    local priority = fields[1]
-
-    if priority then
-        priority = tonumber(priority)
-        local routing_key = fields[2]
-        local eta = fields[3]
-        eta = eta and tonumber(eta) or 0
-        local native_delayed = fields[4]
-        local delivery_count = tonumber(fields[5] or 0)
-
-        -- Calculate queue score using eta if it's in the future, else use now
-        local score_time_ms
-        if eta > 0 and eta * 1000 > now_ms then
-            score_time_ms = eta * 1000
-        else
-            score_time_ms = now_ms
-        end
-        local queue_score = (255 - priority) * priority_multiplier + score_time_ms
-
-        -- Add to the message's queue (with global prefix and queue: prefix).
-        -- NX reports whether the tag was actually absent: it returns 1 only on a
-        -- real (re)enqueue. A tag still sitting in a backlog past its deadline was
-        -- never delivered, so it must not be counted as a redelivery.
-        local queue_key = global_keyprefix .. queue_key_prefix .. routing_key
-        local restored = redis.call('ZADD', queue_key, 'NX', queue_score, tag) == 1
-
-        -- Check if this is a native delayed message (first delivery) or a timed-out message (redelivery)
-        if native_delayed and tonumber(native_delayed) == 1 then
-            -- Native delayed message: clear the flag (this is the first delivery)
-            redis.call('HSET', message_key, 'native_delayed', '0')
-        elseif restored then
-            -- Timed-out message: count the redelivery
-            delivery_count = delivery_count + 1
+for i, tag in ipairs(due) do
+    if in_queue[i] then
+        -- Backlogged. Without a new date every cycle would look at it again.
+        dated[#dated + 1] = new_queue_at
+        dated[#dated + 1] = tag
+    else
+        local message_key = message_key_prefix .. tag
+        local fields = redis.call('HMGET', message_key, 'priority', 'eta', 'native_delayed', 'delivery_count')
+        if fields[1] then
+            local eta_ms = math.floor(tonumber(fields[2] or 0) * 1000)
+            local first_delivery = tonumber(fields[3] or 0) == 1
+            local delivery_count = tonumber(fields[4] or 0)
+            if not first_delivery then
+                delivery_count = delivery_count + 1
+            end
 
             -- delivery_count counts redeliveries and is 0 on the first
             -- delivery, so a count that has reached the limit means this
             -- restore would start attempt limit+1. '>=' makes the limit the
             -- number of attempts, as in RabbitMQ.
-            if delivery_limit >= 0 and delivery_count >= delivery_limit then
-                -- Drop the message: remove from index, queue, and delete hash
+            if not first_delivery and delivery_limit >= 0 and delivery_count >= delivery_limit then
                 if #dropped_payloads < dropped_report_limit then
                     local dropped_payload = redis.call('HGET', message_key, 'payload')
                     if dropped_payload then
@@ -95,35 +77,44 @@ for _, tag in ipairs(ready) do
                     end
                 end
                 redis.call('ZREM', messages_index, tag)
-                redis.call('ZREM', queue_key, tag)
                 redis.call('DEL', message_key)
                 total_dropped = total_dropped + 1
-                -- Skip to next message (do not use goto, use flag approach below)
-                routing_key = nil
             else
-                redis.call('HSET', message_key, 'delivery_count', tostring(delivery_count))
-                total_redelivered = total_redelivered + 1
-            end
-        end
-
-        if routing_key then
-            -- Update queue_at for the next cycle. Done for backlogged tags
-            -- too, otherwise their deadline stays in the past and every cycle
-            -- re-checks them. The margin is part of the deadline because the
-            -- threshold this script is called with reaches the same distance
-            -- into the future; without it every redelivery would be counted
-            -- one check interval early.
-            local new_queue_at = now_sec + visibility_margin
-            redis.call('ZADD', messages_index, new_queue_at, tag)
-            if restored then
+                -- A delayed message queues up at its eta, so that a batch of
+                -- them keeps its order. Any other goes to the end.
+                local score_time_ms = math.floor(now * 1000)
+                if first_delivery or eta_ms > score_time_ms then
+                    score_time_ms = eta_ms
+                end
+                redis.call('ZADD', queue_key, (255 - tonumber(fields[1])) * priority_multiplier + score_time_ms, tag)
+                if first_delivery then
+                    redis.call('HSET', message_key, 'native_delayed', '0')
+                else
+                    redis.call('HSET', message_key, 'delivery_count', tostring(delivery_count))
+                    total_redelivered = total_redelivered + 1
+                end
+                dated[#dated + 1] = new_queue_at
+                dated[#dated + 1] = tag
                 total_enqueued = total_enqueued + 1
             end
+        else
+            -- No message hash = message was already acked/deleted, clean up index
+            redis.call('ZREM', messages_index, tag)
+            total_orphaned = total_orphaned + 1
         end
-    else
-        -- No message hash = message was already acked/deleted, clean up index
-        redis.call('ZREM', messages_index, tag)
-        total_orphaned = total_orphaned + 1
     end
 end
 
-return {total_enqueued, total_dropped, total_redelivered, total_orphaned, dropped_payloads}
+if #dated > 0 then
+    redis.call('ZADD', messages_index, unpack(dated))
+end
+
+local next_in = check_interval
+local next_entry = redis.call('ZRANGE', messages_index, 0, 0, 'WITHSCORES')
+if next_entry[2] then
+    next_in = math.max(math.min(tonumber(next_entry[2]) - threshold, check_interval), 0)
+end
+
+return {
+    total_enqueued, total_dropped, total_redelivered, total_orphaned, dropped_payloads, math.ceil(next_in * 1000),
+}

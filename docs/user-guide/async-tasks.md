@@ -98,6 +98,12 @@ async_task.apply_async(args=(42,), eta=eta)
 An `eta` or an `expires` without a time zone is read as UTC, whatever the
 `timezone` setting is, as in Celery.
 
+On Valkey and Redis a task that is due in more than 60 seconds waits in the
+database, and any worker of its queue picks it up when it is due. A task that is
+due sooner goes to a worker at once, which holds it until then. The transport
+option `requeue_check_interval` sets this limit. Producers and workers must use
+the same value.
+
 `celery beat` sends one task by its name, so an entry of `beat_schedule` cannot
 be a group, a chain or a chord. Send it from a task and schedule that task:
 

@@ -720,7 +720,7 @@ class test_Producer_retry:
             publish = channel.publish
 
             async def flaky_publish(*args, **kwargs):
-                attempts.append(1)
+                attempts.append(kwargs["publish_id"])
                 if failures:
                     raise failures.pop(0)
                 return await publish(*args, **kwargs)
@@ -779,6 +779,18 @@ class test_Producer_retry:
                 {"a": 1}, routing_key="retry_q", retry=True, retry_policy={"interval_start": 0}
             )
             assert (conn.transport is not used) is reconnects
+
+    async def test_every_attempt_of_one_publish_has_the_same_id(self):
+        conn, attempts = await self._flaky_connection([ConnectionError("no reply")])
+        async with conn:
+            producer = conn.Producer(auto_declare=False)
+            for _ in range(2):
+                await producer.publish(1, routing_key="retry_q", retry=True, retry_policy={"interval_start": 0})
+            message = await (await conn.default_channel()).get("retry_q", no_ack=True)
+
+        first, repeated, second = attempts
+        assert first == repeated != second
+        assert "publish_id" not in message.properties
 
     async def test_the_retry_policy_backs_off_and_reports_every_failure(self, sleeps):
         failures = [ConnectionError(f"attempt {i}") for i in range(10)]

@@ -268,7 +268,10 @@ class Channel(ABC):
         routing_key: str,
         **kwargs: Any,
     ) -> None:
-        """Publish a message to an exchange."""
+        """Publish a message to an exchange.
+
+        ``publish_id`` in ``kwargs`` is the same for every attempt of one publish.
+        """
         ...
 
     @abstractmethod

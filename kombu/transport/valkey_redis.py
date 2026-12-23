@@ -7,7 +7,7 @@ This transport uses valkey.asyncio or redis.asyncio for all operations and provi
 4. Per-message hash storage for reliability and visibility tracking
 5. Global key prefixing for multi-tenant setups
 6. FAST/SLOW consume mode: atomic Lua script with a BZMPOP fallback
-7. Atomic ack: one Lua script for the ZREM and the DEL
+7. Atomic publish and ack: one Lua script each, a publish that is sent twice counts once
 8. Delivery count tracking for delivery_limit enforcement
 
 Supports both valkey-py and redis-py client libraries. The URL scheme selects the
@@ -31,15 +31,16 @@ Transport Options
 =================
 * ``global_keyprefix``: Global prefix for all keys (multi-tenant)
 * ``visibility_timeout``: Seconds before unacked messages are restored (default: 300)
-* ``requeue_check_interval``: Seconds between sweeps that restore timed-out and delayed
-  messages (default: 60). It is also the grace margin added to each visibility deadline,
-  so the worst-case restore delay is roughly ``visibility_timeout + 2 *
-  requeue_check_interval``. Lower it alongside a low ``visibility_timeout``, which on its
-  own cannot make restores happen sooner than the sweep.
+* ``requeue_check_interval``: Longest pause in seconds between two sweeps that restore
+  timed-out and delayed messages (default: 60). A sweep runs as soon as the next message is
+  due, so this is no lower limit for either. A message with a longer delay than this waits in
+  the database, one with a shorter delay goes to a consumer at once, which has to hold it.
+  Use the same value for producers and consumers.
 * ``queue_expires``: Fallback ``x-expires`` in seconds for queues declared without one,
   which also puts the same TTL on fanout streams (default: None, queues live until deleted).
   The messages of a queue that expired go away after twice that time and a week
-* ``message_ttl``: TTL for per-message hashes in seconds (-1 = no TTL)
+* ``message_ttl``: TTL for per-message hashes in seconds (-1 = no TTL). It starts at the eta
+  of a message that waits for one in the database
 * ``stream_maxlen``: Maximum stream length for fanout streams (default: 10000)
 * ``fanout_prefix``: Prefix for fanout stream keys (default: '/{db}.')
 * ``delivery_limit``: Max times a message may be delivered before it is dropped, as in
@@ -69,6 +70,7 @@ import math
 import urllib.parse
 import uuid
 from collections import deque
+from contextlib import suppress
 from contextvars import ContextVar
 from functools import cache, partial
 from pathlib import Path
@@ -94,7 +96,7 @@ from kombu.utils.json import loads as json_loads
 from kombu.utils.url import maybe_sanitize_url, url_to_parts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
     from collections.abc import Set as AbstractSet
 
     from kombu.entity import Exchange, Queue
@@ -123,6 +125,8 @@ class SweepStats(NamedTuple):
     dropped: int = 0
     redelivered: int = 0
     orphaned: int = 0
+    #: Seconds until the next message of any of the queues is due.
+    next_in: float = math.inf
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +137,7 @@ QUEUE_KEY_PREFIX = "queue:"
 MESSAGE_KEY_PREFIX = "message:"
 MESSAGES_INDEX_PREFIX = "messages_index:"
 MESSAGES_RENEWED_PREFIX = "messages_renewed:"
+PUBLISHED_KEY = "published"
 BINDING_KEY_PREFIX = "_kombu.binding."
 
 PRIORITY_SCORE_MULTIPLIER = 10**13
@@ -143,12 +148,22 @@ DEFAULT_PRIORITY = 0
 DEFAULT_VISIBILITY_TIMEOUT = 300
 DEFAULT_STREAM_MAXLEN = 10000
 DEFAULT_REQUEUE_CHECK_INTERVAL = 60
-DEFAULT_REQUEUE_BATCH_LIMIT = 1000
+# Messages that one script run of a sweep handles, which blocks Redis for about 1 ms.
+REQUEUE_BATCH_LIMIT = 250
+# Shortest pause between two sweeps, so that messages which come due one after the other do
+# not keep every worker sweeping, and the pause after a failed one.
+MIN_SWEEP_PAUSE = 0.25
+FAILED_SWEEP_PAUSE = 5.0
 # Ceiling on one consume batch, so a large prefetch_count cannot make a single
 # script run hold the Redis event loop for long.
 MAX_CONSUME_BATCH = 100
 # The same ceiling for the acks sent together in one script run.
 MAX_ACK_BATCH = 100
+# How long the id of a publish is kept for a retry that comes late, in seconds. Only of a
+# publish whose reply nobody confirmed.
+PUBLISH_ID_LIFETIME = 3600
+# How many ids of confirmed publishes one publish removes at most.
+MAX_CONFIRMED_IDS = 500
 DEFAULT_MESSAGE_TTL = -1
 MIN_QUEUE_EXPIRES = 10_000
 # Fallback x-expires in seconds for queues declared without one. None keeps
@@ -223,6 +238,7 @@ _CONSUME_MESSAGE_LUA = (_PACKAGE_DIR / "transport_consume_message.lua").read_tex
 _ACK_MESSAGE_LUA = (_PACKAGE_DIR / "transport_ack_message.lua").read_text(encoding="utf-8")
 _CONVERT_BINDINGS_LUA = (_PACKAGE_DIR / "transport_convert_bindings.lua").read_text(encoding="utf-8")
 _RENEW_MESSAGES_LUA = (_PACKAGE_DIR / "transport_renew_messages.lua").read_text(encoding="utf-8")
+_PUBLISH_MESSAGE_LUA = (_PACKAGE_DIR / "transport_publish_message.lua").read_text(encoding="utf-8")
 
 # ---------------------------------------------------------------------------
 # Valkey/Redis error tuples (from ALL installed libraries for catch-all)
@@ -250,18 +266,6 @@ def _is_wrongtype(exc: Exception) -> bool:
     "Command # 1 (ZRANGEBYSCORE ...) of pipeline caused error: WRONGTYPE ...".
     """
     return "WRONGTYPE" in str(exc)
-
-
-def _queue_score(priority: int, timestamp: float | None = None) -> float:
-    """Compute sorted set score for queue ordering.
-
-    Higher priority number → lower score → popped first (RabbitMQ semantics).
-    Within same priority, earlier timestamp → lower score → FIFO.
-    """
-    if timestamp is None:
-        timestamp = time()
-    priority = max(MIN_PRIORITY, min(MAX_PRIORITY, priority))
-    return (MAX_PRIORITY - priority) * PRIORITY_SCORE_MULTIPLIER + int(timestamp * 1000)
 
 
 def _parse_db_from_url(url: str) -> str:
@@ -329,12 +333,12 @@ class Channel:
     # Lua script handles. Registered on first use; the accessor's assignment
     # shadows the class default, so each channel keeps its own handle.
     _enqueue_script = _requeue_script = _consume_script = _ack_script = None
-    _convert_bindings_script = None
+    _convert_bindings_script = _publish_script = None
     _renew_messages_script = None
     _renew_task: asyncio.Task | None = None
     _delivery_tag_counter = 0
 
-    def __init__(self, transport: Transport) -> None:
+    def __init__(self, transport: Transport) -> None:  # noqa: PLR0915
         self._transport = transport
         self._channel_id = str(uuid.uuid4())
         self._closed = False
@@ -342,9 +346,6 @@ class Channel:
         # Consumer state: tag → (queue, callback, no_ack)
         self._consumers: dict[str, tuple[str, Callable, bool]] = {}
         self.no_ack_consumers: set[str] | None = set()
-        # Queues whose consumers never ack, so a delivery from one is finished
-        # the moment it is popped. Consulted by the consume Lua script.
-        self._no_ack_queues: set[str] = set()
 
         # Exchange / binding state
         self._exchanges: dict[str, dict] = {}
@@ -378,6 +379,9 @@ class Channel:
         self._expires: dict[str, int] = {}  # queue → TTL ms
         self._message_ttls: dict[str, int] = {}  # queue → message TTL ms
         self._renewed: dict[str, tuple[int, float]] = {}  # queue → (lifetime ms, monotonic time of the next renewal)
+
+        # Ids of publishes that got their reply, which Redis need not remember any more.
+        self._confirmed_ids: list[str] = []
 
         # Config from transport options
         opts = transport._options
@@ -430,6 +434,8 @@ class Channel:
 
         # Periodic task handles
         self._enqueue_task: asyncio.Task | None = None
+        # Set when a queue is new here, whose messages may be due already.
+        self._sweep_wanted = asyncio.Event()
         self._heartbeat_task: asyncio.Task | None = None
         self._expires_task: asyncio.Task | None = None
 
@@ -612,6 +618,13 @@ class Channel:
                 _ACK_MESSAGE_LUA,
             )
         return self._ack_script
+
+    async def _get_publish_script(self):
+        if self._publish_script is None:
+            self._publish_script = self.client.register_script(
+                _PUBLISH_MESSAGE_LUA,
+            )
+        return self._publish_script
 
     async def _get_convert_bindings_script(self):
         if self._convert_bindings_script is None:
@@ -852,6 +865,7 @@ class Channel:
         message: bytes,
         exchange: str,
         routing_key: str,
+        publish_id: str | None = None,
         **kwargs: Any,
     ) -> None:
         exchange = exchange or DEFAULT_EXCHANGE
@@ -861,9 +875,9 @@ class Channel:
         if exchange_type == "fanout":
             await self._fanout_publish(exchange, message)
         elif exchange_type == "topic":
-            await self._topic_publish(exchange, routing_key, message)
+            await self._topic_publish(exchange, routing_key, message, publish_id)
         else:
-            await self._direct_publish(exchange, routing_key, message)
+            await self._direct_publish(exchange, routing_key, message, publish_id)
 
     def _exchange_is_durable(self, exchange: str) -> bool:
         """Whether the exchange was declared durable.
@@ -916,8 +930,11 @@ class Channel:
             )
         return live
 
-    async def _load_bindings(self, exchange: str) -> list[tuple[str, str]]:
-        """Load bindings from Redis, supporting both sep and JSON formats."""
+    async def _load_bindings(self, exchange: str) -> list[tuple[str, str, str]]:
+        """Load bindings from Redis, supporting both sep and JSON formats.
+
+        Returns the queue, the routing key and the member of the table for each.
+        """
         members = await self._read_bindings(exchange)
         bindings = []
         for member in members:
@@ -927,11 +944,11 @@ class Channel:
                 parts = member.split(BINDING_SEP)
                 while len(parts) < 3:
                     parts.append("")
-                bindings.append((parts[2], parts[0]))  # (queue, routing_key)
+                bindings.append((parts[2], parts[0], member))
             else:
                 try:
                     data = json_loads(member)
-                    bindings.append((data["queue"], data.get("routing_key", "")))
+                    bindings.append((data["queue"], data.get("routing_key", ""), member))
                 except (ValueError, KeyError):  # fmt: skip
                     # Skipping it means every message that should have gone to
                     # that queue goes nowhere, which is worth saying out loud.
@@ -947,11 +964,12 @@ class Channel:
         exchange: str,
         routing_key: str,
         message: bytes,
+        publish_id: str | None,
     ) -> None:
         if exchange:
             bindings = await self._load_bindings(exchange)
-            queues = [queue for queue, rk in bindings if rk == routing_key]
-            queues += await self._restore_lost_bindings(exchange, queues, lambda rk: rk == routing_key)
+            queues = {queue: member for queue, rk, member in bindings if rk == routing_key}
+            queues |= await self._restore_lost_bindings(exchange, queues, lambda rk: rk == routing_key)
             if not queues and not bindings:
                 # An empty table is inconsistent state here, not nowhere to go:
                 # a direct binding is known by name (topic and fanout may empty
@@ -974,11 +992,11 @@ class Channel:
                     f" Probably the key {key!r} has been removed from the database,"
                     f" or every binding in it went stale.",
                 )
-            for queue in queues:
-                await self._put_message(queue, message)
+            for queue, member in queues.items():
+                await self._put_message(queue, message, publish_id, (exchange, member))
         else:
             # Default exchange: routing_key is the queue name
-            await self._put_message(routing_key, message)
+            await self._put_message(routing_key, message, publish_id)
 
     async def _fanout_publish(self, exchange: str, message: bytes) -> None:
         stream_key = self._fanout_stream_key(exchange)
@@ -1003,23 +1021,25 @@ class Channel:
         exchange: str,
         routing_key: str,
         message: bytes,
+        publish_id: str | None,
     ) -> None:
         bindings = await self._load_bindings(exchange)
-        queues = [queue for queue, pattern in bindings if topic_match(routing_key, pattern)]
-        queues += await self._restore_lost_bindings(exchange, queues, partial(topic_match, routing_key))
-        for queue in queues:
-            await self._put_message(queue, message)
+        queues = {queue: member for queue, pattern, member in bindings if topic_match(routing_key, pattern)}
+        queues |= await self._restore_lost_bindings(exchange, queues, partial(topic_match, routing_key))
+        for queue, member in queues.items():
+            await self._put_message(queue, message, publish_id, (exchange, member))
 
     async def _restore_lost_bindings(
         self,
         exchange: str,
-        routed: list[str],
+        routed: Collection[str],
         matches: Callable[[str], bool],
-    ) -> list[str]:
+    ) -> dict[str, str]:
         """Bind again each binding this channel declared that ``matches`` and the table lost.
 
         A channel declares each queue once, so its declare cannot put one back.
-        Returns the queues they route to, skipping the ones in ``routed``.
+        Returns the queues they route to with one member of the table each,
+        skipping the queues in ``routed``.
         """
         lost: dict[str, list[str]] = {}
         for queue, members in self._binding_members.items():
@@ -1038,10 +1058,19 @@ class Channel:
                 exchange,
                 ", ".join(sorted(lost)),
             )
-        return list(lost)
+        return {queue: self._binding_member(routing_keys[0], queue) for queue, routing_keys in lost.items()}
 
-    async def _put_message(self, queue: str, raw_message: bytes) -> None:
-        """Publish a message to a queue via sorted set with per-message hash."""
+    async def _put_message(
+        self,
+        queue: str,
+        raw_message: bytes,
+        publish_id: str | None = None,
+        binding: tuple[str, str] | None = None,
+    ) -> None:
+        """Publish a message to a queue via sorted set with per-message hash.
+
+        ``binding`` is the exchange and the member of its table that led here.
+        """
         # Parse envelope
         payload: dict[str, Any]
         try:
@@ -1056,77 +1085,67 @@ class Channel:
             }
 
         props = payload.setdefault("properties", {})
-        priority = int(props.get("priority", DEFAULT_PRIORITY))
-        delivery_tag = props.get("delivery_tag") or str(uuid.uuid4())
-        props["delivery_tag"] = delivery_tag
+        priority = max(MIN_PRIORITY, min(MAX_PRIORITY, int(props.get("priority") or DEFAULT_PRIORITY)))
+        # Always a new one. The properties of a message that a consumer sends on hold its
+        # old tag, and one tag is one message in Redis. The tag decides between messages
+        # of the same millisecond, and the uuid7 of one process are in order.
+        delivery_tag = props["delivery_tag"] = str(uuid.uuid7())
 
-        now = time()
+        ttls = [self._message_ttls[queue]] if queue in self._message_ttls else []
+        if self._message_ttl >= 0:
+            ttls.append(int(self._message_ttl * 1000))
+        lifetime_ms = self._message_lifetime_ms(queue)
 
-        raw_eta = props.get("eta")
-        eta_timestamp = None if raw_eta is None else float(raw_eta)
+        if queue in self._expires and queue in self._binding_members:
+            await self._keep_bindings(queue)
 
-        # queue_at is when the sweep picks this up. The sweep looks one check
-        # interval ahead, so both branches carry that margin or an eta fires early.
-        if eta_timestamp is not None and eta_timestamp - now > self._requeue_check_interval:
-            # Native delayed delivery, for delays longer than the sweep interval.
-            is_native_delayed = True
-            visible_at = visible_from = eta_timestamp
-        else:
-            is_native_delayed = False
-            visible_at = now
-            visible_from = now + self._visibility_timeout
-        queue_score = _queue_score(priority, visible_at)
-        queue_at = visible_from + self._requeue_check_interval
+        exchange, member = binding or ("", "")
+        # One id per queue, as a publish can go to several.
+        published = f"{publish_id}:{queue}" if publish_id else ""
+        confirmed, self._confirmed_ids = (
+            self._confirmed_ids[:MAX_CONFIRMED_IDS],
+            self._confirmed_ids[MAX_CONFIRMED_IDS:],
+        )
+        script = await self._get_publish_script()
+        await script(
+            keys=[
+                self._queue_key(queue),
+                self._messages_index_key(queue),
+                self._message_key(delivery_tag),
+                self._prefixed(PUBLISHED_KEY),
+                self._binding_key(exchange),
+            ],
+            args=[
+                delivery_tag,
+                json_dumps(payload),
+                queue,
+                priority,
+                PRIORITY_SCORE_MULTIPLIER,
+                float(props.get("eta") or 0),
+                self._visibility_timeout,
+                self._requeue_check_interval,
+                min(ttls, default=-1),
+                published,
+                PUBLISH_ID_LIFETIME,
+                member,
+                self._expires.get(queue, -1),
+                -1 if lifetime_ms is None else lifetime_ms,
+                *confirmed,
+            ],
+        )
+        if published:
+            self._confirmed_ids.append(published)
 
-        message_key = self._message_key(delivery_tag)
-        index_key = self._messages_index_key(queue)
-        queue_key = self._queue_key(queue)
-
+    async def _keep_bindings(self, queue: str) -> None:
+        """Rescore the bindings of a queue with x-expires, as a producer runs no refresh timer."""
+        stale_at = self._binding_stale_at(queue)
+        ttl_ms = self._binding_ttl_ms(queue)
         async with self.client.pipeline(transaction=False) as pipe:
-            # Per-message hash
-            await pipe.hset(
-                message_key,
-                mapping={
-                    "payload": json_dumps(payload),
-                    "routing_key": queue,
-                    "priority": priority,
-                    "native_delayed": 1 if is_native_delayed else 0,
-                    "eta": eta_timestamp or 0,
-                    "delivery_count": 0,
-                },
-            )
-
-            # Message TTL
-            effective_ttl = self._message_ttl
-            if queue in self._message_ttls:
-                queue_ttl_s = self._message_ttls[queue] // 1000
-                effective_ttl = queue_ttl_s if effective_ttl < 0 else min(effective_ttl, queue_ttl_s)
-            lifetime_ms = self._message_lifetime_ms(queue)
-            if effective_ttl >= 0:
-                await pipe.expire(message_key, effective_ttl)
-            elif lifetime_ms is not None:
-                await pipe.pexpire(message_key, lifetime_ms)
-
-            # Messages index (visibility tracking)
-            await pipe.zadd(index_key, {delivery_tag: queue_at})
-
-            # Queue sorted set (skip if native delayed)
-            if not is_native_delayed:
-                await pipe.zadd(queue_key, {delivery_tag: queue_score})
-
-            # Queue TTL
-            if queue in self._expires:
-                await self._extend_queue(pipe, queue)
-                # Publishing keeps the route alive (producers run no refresh
-                # timer); GT never pulls back another channel's longer deadline.
-                stale_at = self._binding_stale_at(queue, now=now)
-                binding_ttl_ms = self._binding_ttl_ms(queue)
-                for exchange, member in self._binding_members.get(queue, ()):
-                    binding_key = self._binding_key(exchange)
-                    await pipe.zadd(binding_key, {member: stale_at}, gt=True)
-                    if binding_ttl_ms is not None:
-                        await pipe.pexpire(binding_key, binding_ttl_ms, gt=True)
-
+            for exchange, member in self._binding_members[queue]:
+                # GT never pulls back another channel's longer deadline.
+                await pipe.zadd(self._binding_key(exchange), {member: stale_at}, gt=True)
+                if ttl_ms is not None:
+                    await pipe.pexpire(self._binding_key(exchange), ttl_ms, gt=True)
             await pipe.execute()
 
     # ---- consumer operations -----------------------------------------------
@@ -1144,15 +1163,14 @@ class Channel:
 
         self._consumers[consumer_tag] = (queue, callback, no_ack)
 
-        if no_ack:
-            self._no_ack_queues.add(queue)
-            if self.no_ack_consumers is not None:
-                self.no_ack_consumers.add(consumer_tag)
+        if no_ack and self.no_ack_consumers is not None:
+            self.no_ack_consumers.add(consumer_tag)
 
         if queue in self._fanout_queues:
             await self._remember_stream_position(self._fanout_queues[queue][0])
             self.active_fanout_queues.add(queue)
 
+        self._sweep_wanted.set()
         self._start_periodic_tasks()
         return consumer_tag
 
@@ -1160,10 +1178,7 @@ class Channel:
         entry = self._consumers.pop(consumer_tag, None)
         if entry:
             queue, _, _ = entry
-            # Recomputed rather than discarded: another consumer may still be
-            # reading the same queue, with no_ack set or without.
-            if not any(q == queue and na for q, _cb, na in self._consumers.values()):
-                self._no_ack_queues.discard(queue)
+            # Another consumer may still be reading the same queue.
             if not any(q == queue for q, _cb, _na in self._consumers.values()):
                 self.active_fanout_queues.discard(queue)
                 await self._restore_prefetch_buffer(queue)
@@ -1357,8 +1372,8 @@ class Channel:
         """Consume from regular queues using FAST/SLOW mode.
 
         FAST is the non-blocking atomic Lua script (ZPOPMIN + ZADD index +
-        HMGET), SLOW the blocking BZMPOP it falls back to once the script
-        reports every queue empty.
+        HMGET), SLOW the blocking BZMPOP in front of it once the script has
+        reported every queue empty.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -1383,10 +1398,7 @@ class Channel:
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
-        delivered = await self._slow_consume(queues, remaining)
-        if delivered:
-            self._consume_fast_mode = True  # Switch back to FAST
-        return delivered
+        return await self._slow_consume(queues, remaining)
 
     def _room(self) -> int | None:
         """How many more messages the prefetch window lets this channel claim.
@@ -1429,14 +1441,19 @@ class Channel:
         """FAST mode: atomic Lua script for non-blocking consume."""
         if await self._deliver_buffered():
             return True
-
-        room = self._room()
-        if room == 0:
+        if self._room() == 0 or not await self._claim(queues):
             return False
-        batch = 1 if room is None else min(room, MAX_CONSUME_BATCH)
+        return await self._deliver_buffered()
+
+    async def _claim(self, queues: list[str], popped: tuple[str, float, str] | None = None) -> bool:
+        """Take what the prefetch window has room for into the buffer.
+
+        ``popped`` is the key, the score and the tag of what BZMPOP took. The
+        script puts it back first, so there is one way to claim a message.
+        """
+        room = self._room()
+        batch = 1 if room is None else min(max(room, 1), MAX_CONSUME_BATCH)
         queue_keys = [self._queue_key(q) for q in queues]
-        # Set at the pop, so a worker that dies holding a full buffer loses nothing.
-        new_queue_at = time() + self._visibility_timeout + self._requeue_check_interval
 
         self._claims_in_flight += batch
         try:
@@ -1446,11 +1463,14 @@ class Channel:
                 args=[
                     self._global_keyprefix,
                     MESSAGE_KEY_PREFIX,
-                    str(new_queue_at),
+                    # Set at the pop, so a worker that dies holding a full buffer loses nothing.
+                    self._visibility_timeout + self._requeue_check_interval,
                     MESSAGES_INDEX_PREFIX,
-                    str(batch),
+                    batch,
+                    # Not even for a no_ack consumer: it can go before it gets the message.
+                    0,
                     *queues,
-                    *("1" if q in self._no_ack_queues else "0" for q in queues),
+                    *(popped or ()),
                 ],
             )
         finally:
@@ -1463,7 +1483,7 @@ class Channel:
 
         # Buffered before anything awaits, so the window never loses count.
         self._prefetch_buffer.extend(self._parse_consume_result(result[i : i + 5]) for i in range(0, len(result), 5))
-        return await self._deliver_buffered()
+        return True
 
     async def _deliver_buffered(self) -> bool:
         """Hand out the next claimed message waiting in the buffer."""
@@ -1494,28 +1514,16 @@ class Channel:
             await self._restore_undeliverable(queue_name, delivery_tag, score)
         return delivered
 
-    async def _restore_to_queue(
-        self,
-        queue: str,
-        delivery_tag: str,
-        score: float | None = None,
-    ) -> None:
-        """Put a popped tag back on the queue ZSET. Best-effort recovery."""
-        await self._zadd_restore(queue, delivery_tag, score)
-
     async def _restore_undeliverable(
         self,
         queue: str,
         delivery_tag: str,
-        score: float | None = None,
+        score: float,
     ) -> None:
         """Put back a message popped for a queue that no longer has a consumer.
 
         Unlike `_restore_to_queue` this is not a cancellation path, so it is
         worth a warning: it means a `basic_cancel` raced an in-flight consume.
-        A `no_ack` consumer is the one case that cannot be recovered, because
-        the consume script already deleted the message hash; the tag restored
-        here is then dangling and the next consume drops it.
         """
         logger.warning(
             "No consumer for %s when message %s was delivered; restoring it. "
@@ -1524,19 +1532,17 @@ class Channel:
             delivery_tag,
         )
         self._forget_delivery(delivery_tag)
-        await self._zadd_restore(queue, delivery_tag, score)
+        await self._restore_to_queue(queue, delivery_tag, score)
 
-    async def _zadd_restore(
+    async def _restore_to_queue(
         self,
         queue: str,
         delivery_tag: str,
-        score: float | None = None,
+        score: float,
     ) -> None:
-        queue_key = self._queue_key(queue)
-        if score is None:
-            score = _queue_score(DEFAULT_PRIORITY, time())
+        """Put a popped tag back on the queue ZSET. Best-effort recovery."""
         try:
-            await self.client.zadd(queue_key, {delivery_tag: score})
+            await self.client.zadd(self._queue_key(queue), {delivery_tag: score})
         except Exception:
             # Reported rather than raised so the cancellation is not masked; the
             # message stays in messages_index and the sweep re-enqueues it.
@@ -1548,13 +1554,12 @@ class Channel:
             )
 
     async def _slow_consume(self, queues: list[str], timeout: float) -> bool:
-        """SLOW mode: blocking BZMPOP with pipeline index refresh + HMGET."""
+        """SLOW mode: blocking BZMPOP, then the script claims what it popped."""
         if self._room() == 0:
             return False
         queue_keys = [self._queue_key(q) for q in queues]
 
-        # Taken before the pop, as a popped message is outside the window until
-        # delivered. Held until the callback returns, which errs toward claiming less.
+        # Taken before the pop, as a popped message is outside the window until it is claimed.
         self._claims_in_flight += 1
         try:
             result = await self.client.bzmpop(
@@ -1564,83 +1569,25 @@ class Channel:
                 min=True,
             )
 
-            if not result:
-                return False
-
-            queue_key_raw, members = result
-            queue_key = queue_key_raw.decode() if isinstance(queue_key_raw, bytes) else queue_key_raw
-            queue_key = self._unprefixed(queue_key)
-            queue = queue_key.removeprefix(QUEUE_KEY_PREFIX)
-
-            delivery_tag_raw, score_raw = members[0]
-            delivery_tag = delivery_tag_raw.decode() if isinstance(delivery_tag_raw, bytes) else delivery_tag_raw
-            original_score = float(score_raw)
-
-            # BZMPOP popped this tag server-side. From here on we either deliver
-            # it or push it back, even on cancellation, so the message isn't
-            # stuck in messages_index for the visibility-timeout window.
-            delivered = await self._claim_and_deliver(queue, delivery_tag, original_score)
-            if delivered is None:
-                return await self._drain_expired_and_deliver(queue)
-            return delivered
         finally:
             self._claims_in_flight -= 1
             self._slot_freed.set()
+        if not result:
+            return False
 
-    async def _claim_and_deliver(
-        self,
-        queue: str,
-        delivery_tag: str,
-        original_score: float,
-    ) -> bool | None:
-        """Take ownership of a popped tag and hand its message to a consumer.
-
-        Returns None when the message hash is gone, which leaves the caller to
-        move on to the next tag.
-        """
-        message_key = self._message_key(delivery_tag)
-        index_key = self._messages_index_key(queue)
-        new_queue_at = time() + self._visibility_timeout + self._requeue_check_interval
-
-        no_ack = queue in self._no_ack_queues
-
+        # There can be more behind it.
+        self._consume_fast_mode = True
+        queue_key_raw, members = result
+        queue_key = queue_key_raw.decode() if isinstance(queue_key_raw, bytes) else queue_key_raw
+        delivery_tag_raw, score = members[0]
+        delivery_tag = delivery_tag_raw.decode() if isinstance(delivery_tag_raw, bytes) else delivery_tag_raw
         try:
-            async with self.client.pipeline(transaction=False) as pipe:
-                if no_ack:
-                    # Nothing will ever ack this delivery, so an index entry
-                    # would leak and the next sweep would redeliver. Mirrors the
-                    # no_ack branch of the consume Lua script.
-                    await pipe.zrem(index_key, delivery_tag)
-                else:
-                    # Not xx=True: a delivery with no index entry is tracked by
-                    # nothing and lost on a worker crash. Without a transaction
-                    # this can revive an entry for a just-acked message, which
-                    # the empty-payload branch below ZREMs again.
-                    await pipe.zadd(index_key, {delivery_tag: new_queue_at})
-                await pipe.hmget(message_key, "payload", "delivery_count")
-                if no_ack:
-                    await pipe.delete(message_key)
-                results = await pipe.execute()
+            claimed = await self._claim(queues, (queue_key, float(score), delivery_tag))
         except BaseException:
-            await self._restore_to_queue(queue, delivery_tag, original_score)
+            # Popped, so without this it would be hidden until the visibility timeout.
+            await self._restore_to_queue(queues[queue_keys.index(queue_key)], delivery_tag, float(score))
             raise
-
-        payload = results[1][0]
-        if not payload:
-            await self.client.zrem(index_key, delivery_tag)
-            return None
-
-        delivery_count = int(results[1][1] or 0)
-        message = self._create_message(queue, payload, delivery_tag, delivery_count)
-        try:
-            delivered = await self._deliver_to_consumer(queue, message)
-        except BaseException:
-            self._forget_delivery(delivery_tag)
-            await self._restore_to_queue(queue, delivery_tag, original_score)
-            raise
-        if not delivered:
-            await self._restore_undeliverable(queue, delivery_tag, original_score)
-        return delivered
+        return claimed and await self._deliver_buffered()
 
     def _parse_consume_result(self, result: list) -> tuple[str, str, bytes, int, float]:
         """Parse the result from consume_message Lua script.
@@ -1652,25 +1599,6 @@ class Channel:
         delivery_tag = result[1].decode() if isinstance(result[1], bytes) else result[1]
         delivery_count = int(result[3] or 0)
         return queue_name, delivery_tag, result[2], delivery_count, float(result[4])
-
-    async def _drain_expired_and_deliver(self, queue: str) -> bool:
-        """Pop tags until one still has its message, or the queue runs dry.
-
-        A message whose hash has expired leaves its tag behind on the queue
-        ZSET. Delivery goes through the same claim path as the BZMPOP one, so
-        a message handed out here is tracked in ``messages_index`` and comes
-        back after the visibility timeout if it is never acked.
-        """
-        queue_key = self._queue_key(queue)
-        while True:
-            popped = await self.client.zpopmin(queue_key, count=1)
-            if not popped:
-                return False
-            delivery_tag_raw, score = popped[0]
-            delivery_tag = delivery_tag_raw.decode() if isinstance(delivery_tag_raw, bytes) else delivery_tag_raw
-            delivered = await self._claim_and_deliver(queue, delivery_tag, float(score))
-            if delivered is not None:
-                return delivered
 
     async def _remember_stream_position(self, exchange: str) -> None:
         """Note where a fanout stream ends, so the reader can resume from it.
@@ -1810,6 +1738,9 @@ class Channel:
             if q == queue:
                 if not no_ack:
                     self._delivered[delivery_tag] = (queue, message)
+                elif delivery_tag not in self._fanout_tags:
+                    # Only now that somebody takes it, and before the callback, as RabbitMQ does.
+                    await self._remove_acked(queue, delivery_tag)
 
                 try:
                     body = message.decode()
@@ -2004,6 +1935,7 @@ class Channel:
         self,
         delivery_tag: str,
         leftmost: bool = False,
+        counted: bool = True,
     ) -> bool:
         """Requeue a rejected message to its queue using Lua script.
 
@@ -2011,7 +1943,8 @@ class Channel:
         hash, adds the message back to that queue with NX flag, and updates
         the messages_index with a new queue_at score. It also enforces
         ``delivery_limit``, since a consumer rejecting in a tight loop never
-        lets the sweep see the message come due.
+        lets the sweep see the message come due. ``counted=False`` leaves that
+        limit alone, for messages that go back because the channel closes.
 
         Returns False when the message was not found or was dropped at the
         delivery limit.
@@ -2024,13 +1957,14 @@ class Channel:
             args=[
                 1 if leftmost else 0,
                 PRIORITY_SCORE_MULTIPLIER,
-                self._message_ttl,
+                -1 if self._message_ttl < 0 else int(self._message_ttl * 1000),
                 self._global_keyprefix,
                 QUEUE_KEY_PREFIX,
                 MESSAGE_KEY_PREFIX,
-                self._visibility_timeout,
+                self._visibility_timeout + self._requeue_check_interval,
                 MESSAGES_INDEX_PREFIX,
                 -1 if self._delivery_limit is None else self._delivery_limit,
+                1 if counted else 0,
             ],
         )
         if result == -1:
@@ -2056,17 +1990,19 @@ class Channel:
             )
 
     async def _periodic_enqueue_due(self) -> None:
-        """Periodically enqueue delayed / timed-out messages."""
+        """Enqueue delayed and timed-out messages when they are due."""
         while not self._closed:
+            self._sweep_wanted.clear()
             try:
-                await asyncio.sleep(self._requeue_check_interval)
-                if self._closed:
-                    break
-                await self._enqueue_due_messages()
-            except asyncio.CancelledError:
-                break
+                pause = (await self._enqueue_due_messages()).next_in
             except Exception:
                 logger.exception("Error in periodic enqueue")
+                pause = FAILED_SWEEP_PAUSE
+            pause = min(pause, self._requeue_check_interval)
+            rest = min(MIN_SWEEP_PAUSE, self._requeue_check_interval)
+            await asyncio.sleep(rest)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._sweep_wanted.wait(), pause - rest)
 
     async def _periodic_heartbeat(self) -> None:
         """Periodically update message index scores (visibility heartbeat)."""
@@ -2112,7 +2048,7 @@ class Channel:
             )
 
     async def _enqueue_due_messages(self) -> SweepStats:
-        """Run Lua script to enqueue messages whose queue_at has passed."""
+        """Run Lua script to enqueue the messages whose queue_at has passed, until none is left."""
         # Same predicate the consume path uses, and deliberately the same
         # order-preserving dedupe: a set here made the sweep visit queues in
         # hash order, so which backlog got restored first under the batch limit
@@ -2121,81 +2057,81 @@ class Channel:
         if not active_queues:
             return SweepStats()
 
-        now = time()
-        threshold = now + self._requeue_check_interval
         totals = SweepStats()
         script = await self._get_enqueue_script()
 
         # Compute delivery_limit arg (-1 = no limit)
         limit = -1 if self._delivery_limit is None else self._delivery_limit
 
-        for queue in active_queues:
-            try:
-                index_key = self._messages_index_key(queue)
-                result = await script(
-                    keys=[index_key],
-                    args=[
-                        threshold,
-                        DEFAULT_REQUEUE_BATCH_LIMIT,
-                        self._visibility_timeout + self._requeue_check_interval,
-                        PRIORITY_SCORE_MULTIPLIER,
-                        MESSAGE_KEY_PREFIX,
-                        self._global_keyprefix,
-                        QUEUE_KEY_PREFIX,
-                        limit,
-                        DROPPED_REPORT_LIMIT,
-                    ],
-                )
-                if not result:
-                    continue
-                enqueued, dropped, redelivered, orphaned, dropped_payloads = result
-                if dropped:
-                    # The script deleted these hashes, so this line is the only
-                    # remaining trace of the messages.
-                    described = ", ".join(self._describe_message(payload) for payload in dropped_payloads)
-                    if dropped > len(dropped_payloads):
-                        described += ", ..."
-                    logger.error(
-                        "Queue %s: %d message(s) dropped after reaching the delivery limit of %s: %s",
-                        queue,
-                        dropped,
-                        self._delivery_limit,
-                        described,
+        while active_queues:
+            unfinished = []
+            # One batch of each per round, so a large backlog does not hold up the other queues.
+            for queue in active_queues:
+                try:
+                    result = await script(
+                        keys=[self._messages_index_key(queue), self._queue_key(queue)],
+                        args=[
+                            self._requeue_check_interval,
+                            REQUEUE_BATCH_LIMIT,
+                            self._visibility_timeout + self._requeue_check_interval,
+                            PRIORITY_SCORE_MULTIPLIER,
+                            self._prefixed(MESSAGE_KEY_PREFIX),
+                            limit,
+                            DROPPED_REPORT_LIMIT,
+                        ],
                     )
-                if redelivered:
-                    logger.info(
-                        "Queue %s: %d message(s) redelivered after their visibility timeout expired.",
-                        queue,
-                        redelivered,
-                    )
-                if orphaned:
-                    logger.info(
-                        "Queue %s: removed %d orphaned index entries (message already acked or expired).",
-                        queue,
-                        orphaned,
-                    )
-                if enqueued >= DEFAULT_REQUEUE_BATCH_LIMIT:
+                except Exception:
+                    # One unreachable or misbehaving queue must not cost the
+                    # others their sweep.
                     logger.warning(
-                        "Queue %s hit the enqueue batch limit of %d. There may be more messages waiting.",
+                        "Failed to enqueue due messages for queue %s, will retry in %.0fs",
                         queue,
-                        DEFAULT_REQUEUE_BATCH_LIMIT,
+                        FAILED_SWEEP_PAUSE,
+                        exc_info=True,
                     )
+                    totals = totals._replace(next_in=min(totals.next_in, FAILED_SWEEP_PAUSE))
+                    continue
+                enqueued, dropped, redelivered, orphaned, dropped_payloads, next_in_ms = result
+                self._log_sweep(queue, dropped, redelivered, orphaned, dropped_payloads)
+                if not next_in_ms:
+                    unfinished.append(queue)
                 totals = SweepStats(
-                    totals.enqueued + int(enqueued),
-                    totals.dropped + int(dropped),
-                    totals.redelivered + int(redelivered),
-                    totals.orphaned + int(orphaned),
+                    totals.enqueued + enqueued,
+                    totals.dropped + dropped,
+                    totals.redelivered + redelivered,
+                    totals.orphaned + orphaned,
+                    min(totals.next_in, next_in_ms / 1000) if next_in_ms else totals.next_in,
                 )
-            except Exception:
-                # One unreachable or misbehaving queue must not cost the others
-                # their sweep; the next cycle retries it in 60s anyway.
-                logger.warning(
-                    "Failed to enqueue due messages for queue %s, will retry next cycle",
-                    queue,
-                    exc_info=True,
-                )
+            active_queues = unfinished
 
         return totals
+
+    def _log_sweep(self, queue: str, dropped: int, redelivered: int, orphaned: int, dropped_payloads: list) -> None:
+        if dropped:
+            # The script deleted these hashes, so this line is the only
+            # remaining trace of the messages.
+            described = ", ".join(self._describe_message(payload) for payload in dropped_payloads)
+            if dropped > len(dropped_payloads):
+                described += ", ..."
+            logger.error(
+                "Queue %s: %d message(s) dropped after reaching the delivery limit of %s: %s",
+                queue,
+                dropped,
+                self._delivery_limit,
+                described,
+            )
+        if redelivered:
+            logger.info(
+                "Queue %s: %d message(s) redelivered after their visibility timeout expired.",
+                queue,
+                redelivered,
+            )
+        if orphaned:
+            logger.info(
+                "Queue %s: removed %d orphaned index entries (message already acked or expired).",
+                queue,
+                orphaned,
+            )
 
     @staticmethod
     def _describe_message(payload: bytes | str) -> str:
@@ -2225,7 +2161,9 @@ class Channel:
         held += [(claimed[0], claimed[1]) for claimed in self._prefetch_buffer]
         if not held:
             return
-        queue_at = time() + self._visibility_timeout + self._requeue_check_interval
+        # By the clock of the server, like every other deadline in the index.
+        seconds, _ = await self.client.time()
+        queue_at = seconds + self._visibility_timeout + self._requeue_check_interval
         async with self.client.pipeline(transaction=False) as pipe:
             for queue, tag in held:
                 # XX = only update if member already exists
@@ -2312,20 +2250,17 @@ class Channel:
         raise, so a caller such as ``SimpleQueue.get_nowait`` reports the
         outage instead of a spurious ``Empty``.
         """
-        queue_key = self._queue_key(queue)
-        new_queue_at = time() + self._visibility_timeout + self._requeue_check_interval
-
         script = await self._get_consume_script()
         result = await script(
-            keys=[queue_key],
+            keys=[self._queue_key(queue)],
             args=[
                 self._global_keyprefix,
                 MESSAGE_KEY_PREFIX,
-                str(new_queue_at),
+                self._visibility_timeout + self._requeue_check_interval,
                 MESSAGES_INDEX_PREFIX,
-                "1",
+                1,
+                1 if no_ack else 0,
                 queue,
-                "1" if no_ack else "0",
             ],
         )
 
@@ -2402,7 +2337,7 @@ class Channel:
         for delivery_tag, (queue, _) in list(self._delivered.items()):
             if delivery_tag not in self._fanout_tags and delivery_tag in self._delivered:
                 try:
-                    await self._requeue_by_tag(delivery_tag, leftmost=True)
+                    await self._requeue_by_tag(delivery_tag, leftmost=True, counted=False)
                 except Exception:
                     logger.warning(
                         "Failed to requeue %s to %s",
