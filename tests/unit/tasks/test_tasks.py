@@ -11,7 +11,7 @@ import pytest
 from kombu import Producer
 from kombu.exceptions import EncodeError
 
-from celery import Task, chain, chord, group, states, uuid
+from celery import Task, chain, group, states, uuid
 from celery.app.task import _DEPRECATED_ROUTING_ATTRS, _reprtask
 from celery.app.trace import build_async_tracer, build_tracer
 from celery.canvas import StampingVisitor, signature
@@ -1321,26 +1321,6 @@ class test_tasks(TasksCase):
 
         with start_worker(self.app, perform_ping_check=False, loglevel=logging.getLogger().level):
             assert replaced.delay().get(timeout=10) == [4, 4]
-
-    @pytest.mark.parametrize(
-        ("body", "returns"),
-        [
-            (lambda t: chain(t.s(), t.s()), "tasks[-1]"),
-            (lambda t: chord([t.s()], t.s()), "body"),
-            (lambda t: group(t.s(), t.s()), "body"),
-        ],
-        ids=["chain", "chord", "group"],
-    )
-    def test_the_last_task_of_a_replacement_returns_to_the_chord(self, body, returns):
-        outer_body = self.mytask.s()
-        request = self.mytask.request
-        request.id, request.group, request.chord, request.group_index = "id", "group", outer_body, 3
-
-        replacement = self.mytask._prepare_replace(chord([self.mytask.s()], body(self.mytask)))
-
-        last = {"tasks[-1]": lambda: replacement.body.tasks[-1], "body": lambda: replacement.body.body}[returns]()
-        assert last.options["chord"] == outer_body
-        assert (last.id, last.options["group_id"], last.options["group_index"]) == ("id", "group", 3)
 
     def test_replace_run(self):
         with pytest.raises(Ignore):

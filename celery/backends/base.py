@@ -409,7 +409,7 @@ class Backend:
                 continue
             # Only chord members read their state, so a plain chain needs no result backend.
             already_failed = (
-                "chord" in chain_elem_ctx.options
+                chain_elem_ctx.options.get("chord")
                 and chain_elem_ctx.id is not None
                 and self.get_state(chain_elem_ctx.id) in states.PROPAGATE_STATES
             )
@@ -431,7 +431,7 @@ class Backend:
             # If the chain element is a member of a chord, we also need
             # to call `on_chord_part_return()` as well to avoid stalls.
             # An element that already failed has returned its part.
-            if "chord" in chain_elem_ctx.options and not already_failed:
+            if chain_elem_ctx.options.get("chord") and not already_failed:
                 self.on_chord_part_return(chain_elem_ctx, state, exc)
             # A chord step completes only when its body does, so the result
             # that later steps and any enclosing chord wait on is the body,
@@ -1217,7 +1217,7 @@ class Backend:
                     chain_elems.extend(nested_steps)
                     continue
                 already_failed = (
-                    "chord" in chain_elem_ctx.options
+                    chain_elem_ctx.options.get("chord")
                     and chain_elem_ctx.id is not None
                     and await sync_to_async(self.get_state, thread_sensitive=False)(chain_elem_ctx.id)
                     in states.PROPAGATE_STATES
@@ -1231,7 +1231,7 @@ class Backend:
                         request=chain_elem_ctx,
                     )
                 # An element that already failed has returned its part -- see _fail_chain().
-                if "chord" in chain_elem_ctx.options and not already_failed:
+                if chain_elem_ctx.options.get("chord") and not already_failed:
                     await self.aon_chord_part_return(chain_elem_ctx, state, exc)
                 # Descend into a chord step's body -- see mark_as_failure().
                 if getattr(chain_elem_ctx, "subtask_type", None) == "chord":

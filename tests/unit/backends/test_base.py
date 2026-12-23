@@ -1009,6 +1009,21 @@ class test_BaseBackend_dict:
         assert members <= {c.args[0] for c in store_result.call_args_list}
         assert {c.args[0].id for c in part_return.call_args_list} == members
 
+    @pytest.mark.parametrize("prefix", ["", "a"])
+    async def test_mark_as_failure_with_a_step_whose_chord_is_none(self, prefix):
+        request = Context(chain=[{"task": "a", "options": {"task_id": "tid", "chord": None}}], errbacks=[])
+
+        with (
+            patch.object(self.b, f"{prefix}store_result") as store_result,
+            patch.object(self.b, f"{prefix}on_chord_part_return") as part_return,
+        ):
+            failing = getattr(self.b, f"{prefix}mark_as_failure")("fail-id", ValueError("boom"), request=request)
+            if prefix:
+                await failing
+
+        assert store_result.call_args.args[0] == "tid"
+        part_return.assert_not_called()
+
     def test_exception_to_python_when_None(self):
         b = BaseBackend(app=self.app)
         assert b.exception_to_python(None) is None
