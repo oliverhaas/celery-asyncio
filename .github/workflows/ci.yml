@@ -139,13 +139,15 @@ jobs:
             async: "1"
           # Serial: the xdist workers divide up Redis databases, and there is no
           # such division of one vhost or of the tables of one database.
+          # The first two files share a worker that start_worker() in the others
+          # would stop: it ends every worker of the process.
           - name: RabbitMQ
             tests: >-
               tests/integration/test_tasks.py
+              tests/integration/test_concurrency.py
               tests/integration/test_quorum_queue_qos_cluster_simulation.py
               tests/integration/test_rabbitmq_chord_unlock_routing.py
               tests/integration/test_rabbitmq_worker.py
-              tests/integration/test_concurrency.py
               tests/integration/test_shutdown.py
             broker: amqp://guest:guest@localhost:5672//
           - name: PostgreSQL
