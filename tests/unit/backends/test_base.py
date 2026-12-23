@@ -1584,9 +1584,24 @@ class test_KeyValueStoreBackend:
     def setup_method(self):
         self.b = KVBackend(app=self.app)
 
-    def test_on_chord_part_return(self):
+    @pytest.mark.parametrize(
+        ("mark", "outcome", "state"),
+        [("mark_as_done", 42, states.SUCCESS), ("mark_as_failure", KeyError("foo"), states.FAILURE)],
+    )
+    def test_the_outcome_of_a_header_task_with_ignore_result_is_stored_for_the_body(self, mark, outcome, state):
         assert not self.b.implements_incr
-        self.b.on_chord_part_return(None, None, None)
+        header_task, other_task = (
+            Context(id=uuid(), group=gid, chord=chord_body, ignore_result=True)
+            for gid, chord_body in ((uuid(), {"task": "body"}), (None, None))
+        )
+
+        for request in header_task, other_task:
+            getattr(self.b, mark)(request.id, outcome, request=request, store_result=False)
+
+        meta = self.b.get_task_meta(header_task.id)
+        assert meta["status"] == state
+        assert repr(meta["result"]) == repr(outcome)
+        assert self.b.get_state(other_task.id) == states.PENDING
 
     def test_get_store_delete_result(self):
         tid = uuid()
@@ -1865,8 +1880,7 @@ class test_KeyValueStoreBackend:
         GroupResult.restore.side_effect = KeyError()
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name="callback")
-        request = Mock(name="request")
-        request.group = "gid"
+        request = Context(id=uuid(), group="gid", chord={})
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
@@ -1881,8 +1895,7 @@ class test_KeyValueStoreBackend:
         GroupResult.restore.return_value = None
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name="callback")
-        request = Mock(name="request")
-        request.group = "gid"
+        request = Context(id=uuid(), group="gid", chord={})
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
@@ -1923,10 +1936,10 @@ class test_KeyValueStoreBackend:
             b.incr = Mock()
             b.incr.return_value = 10
             b.expire = Mock()
+            cb = callback.s()
+            cb.freeze()
             task = Mock()
-            task.request.group = "grid"
-            cb = task.request.chord = callback.s()
-            task.request.chord.freeze()
+            task.request = Context(id=uuid(), group="grid", chord=cb)
             callback.backend = b
             callback.backend.fail_from_current_stack = Mock()
             yield task, deps, cb

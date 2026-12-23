@@ -3,6 +3,7 @@ import os
 import pickle
 import sys
 import tempfile
+import threading
 import time
 from unittest.mock import Mock, patch
 
@@ -228,7 +229,8 @@ class test_FilesystemBackend:
         with patch("celery.backends.base.time.time", return_value=time.time() + tb.chord_unlock_claim_lease + 1):
             assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
 
-    def test_a_chord_sent_again_starts_afresh_only_after_its_last_run_ended(self):
+    def test_a_chord_sent_again_starts_afresh_only_after_its_last_run_ended(self, monkeypatch):
+        monkeypatch.setattr("celery.backends.base._CHORD_END_TIMEOUT", 0.01)
         self.app.tasks["celery.chord_unlock"] = Mock()
         tb = FilesystemBackend(app=self.app, url=self.url)
         group_id = uuid()
@@ -244,6 +246,21 @@ class test_FilesystemBackend:
 
         tb.mark_chord_unlock_dispatched(group_id)
         tb.apply_chord(header, body)
+
+        assert tb.get_state("header-task") == states.PENDING
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+
+    def test_a_chord_sent_again_waits_for_its_last_run_to_end(self):
+        self.app.tasks["celery.chord_unlock"] = Mock()
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        group_id = uuid()
+        tb.mark_as_failure("header-task", KeyError("first run"))
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+
+        end_of_last_run = threading.Timer(0.05, tb.mark_chord_unlock_dispatched, [group_id])
+        end_of_last_run.start()
+        tb.apply_chord((group_id, [self.app.AsyncResult("header-task", backend=tb)]), self.app.signature("body"))
+        end_of_last_run.join()
 
         assert tb.get_state("header-task") == states.PENDING
         assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED

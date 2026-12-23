@@ -1,4 +1,5 @@
-from unittest.mock import Mock, patch
+import threading
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -192,11 +193,28 @@ class test_CacheBackend_chord_parts:
     def test_a_chord_applied_again_completes_again(self):
         self.header_returns(0, 1)
         self.header_returns(1, 2)
-        self.ids = [uuid(), uuid()]
         self.tb.apply_chord((self.gid, [self.app.AsyncResult(task_id) for task_id in self.ids]), self.body)
         self.header_returns(0, 3)
         self.header_returns(1, 4)
         assert [c.args for c in self.body.delay.call_args_list] == [([1, 2],), ([3, 4],)]
+
+    def test_a_chord_sent_again_while_its_last_run_ends_completes_again(self):
+        header = [self.app.AsyncResult(task_id) for task_id in self.ids]
+        resend = threading.Thread(target=self.tb.apply_chord, args=((self.gid, header), self.body))
+
+        def send_again(results):
+            resend.start()
+            resend.join(0.05)
+
+        self.body.delay.side_effect = send_again
+        self.header_returns(0, 1)
+        self.header_returns(1, 2)
+        resend.join()
+        self.body.delay.side_effect = None
+        self.header_returns(0, 1)
+        self.header_returns(1, 2)
+
+        assert self.body.delay.call_args_list == [call([1, 2]), call([1, 2])]
 
     def test_an_expired_group_fails_the_chord_once(self):
         self.tb.delete_group(self.gid)

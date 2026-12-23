@@ -89,3 +89,17 @@ class test_store_result_script:
         assert backend.get_state(started) == states.STARTED
         assert backend.get_state(unstarted) == states.REVOKED
         assert backend.get_result(done) == 1
+
+
+def test_the_dispatch_of_a_chord_waits_for_the_claim_of_a_dead_worker(backend):
+    group_id = uuid()
+    claim, size = keys = [backend.get_key_for_group(group_id, suffix) for suffix in (".c", ".s")]
+    backend.set_chord_size(group_id, 1)
+    backend.client.set(claim, "dead worker", px=200)
+    try:
+        assert backend._take_chord_claim(lambda: backend._chord_claim_extend_script(keys=keys, args=["own", 5]))
+        assert backend.client.get(claim) == b"own"
+        backend.delete(size)
+        assert not backend._take_chord_claim(lambda: backend._chord_claim_extend_script(keys=keys, args=["late", 5]))
+    finally:
+        backend.client.delete(*keys)

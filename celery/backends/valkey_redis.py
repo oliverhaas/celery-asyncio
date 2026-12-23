@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from functools import partial
 from importlib import import_module
 from ssl import CERT_NONE, CERT_OPTIONAL, CERT_REQUIRED
-from time import monotonic
+from time import monotonic, sleep
 from types import ModuleType
 from urllib.parse import unquote
 
@@ -165,6 +165,14 @@ CHORD_DONE_MIN_EXPIRES = 300
 CHORD_ADD_EXPIRES = 3600
 
 
+def _chord_claim_naps():
+    """Seconds between two looks at a dispatch claim that another worker holds, rarely for long."""
+    nap = 0.05
+    while True:
+        yield nap
+        nap = min(nap * 2, 0.5)
+
+
 def _consume_outcome(future):
     """Mark a future's exception as retrieved, whoever else reads it."""
     if not future.cancelled():
@@ -266,18 +274,21 @@ return won
     #: if nobody holds it and the chord is still open (its size KEYS[2] exists),
     #: or extends it while the token ARGV[1] holds it, so a call whose reply was
     #: lost can be repeated. Returns 1 when the token holds the claim afterwards,
-    #: else 0.
+    #: -1 while another one does and the chord is open, 0 when the chord is over.
     _CHORD_CLAIM_EXTEND_LUA = """\
 local owner = redis.call('GET', KEYS[1])
 if owner == ARGV[1] then
     redis.call('EXPIRE', KEYS[1], ARGV[2])
     return 1
 end
-if not owner and redis.call('EXISTS', KEYS[2]) == 1 then
-    redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-    return 1
+if owner == 'done' or redis.call('EXISTS', KEYS[2]) == 0 then
+    return 0
 end
-return 0
+if owner then
+    return -1
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return 1
 """
 
     #: Deletes a finished chord's keys KEYS[2] and on while the token ARGV[1]
@@ -888,14 +899,14 @@ end
                     hold_claim = partial(
                         self._chord_claim_extend_script, keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
                     )
-                    if not self._with_store_retry(hold_claim):
-                        # Another worker dispatches the body, or already has.
+                    if not self._take_chord_claim(hold_claim):
+                        # Another worker dispatched the body.
                         claim = None
                         return None
                     header_result = GroupResult.restore(gid, app=app)
                     parts = self._with_store_retry(partial(client.hvals, jkey))
                     resl = self._unpack_chord_parts(parts, header_result)
-                    if not self._with_store_retry(hold_claim):
+                    if self._with_store_retry(hold_claim) != 1:
                         logger.warning(
                             "Chord callback for %r not published: another worker took over its dispatch", gid
                         )
@@ -926,6 +937,24 @@ end
                 if claim is not None:
                     keys = [ckey, skey] if join_failed else [ckey, jkey, tkey, skey]
                     self._release_chord_claim(gid, keys, claim)
+
+    def _take_chord_claim(self, hold_claim):
+        """Return true once `hold_claim` got the dispatch claim, false when the chord is over.
+
+        The worker that holds it may have died, and this run may be the one that the broker sent
+        again for it: the last one that can dispatch the body. So wait until the claim is gone.
+        """
+        naps = _chord_claim_naps()
+        while (held := self._with_store_retry(hold_claim)) < 0:
+            sleep(next(naps))
+        return held > 0
+
+    async def _atake_chord_claim(self, hold_claim):
+        """Async version of _take_chord_claim."""
+        naps = _chord_claim_naps()
+        while (held := await self._awith_store_retry(hold_claim)) < 0:
+            await asyncio.sleep(next(naps))
+        return held > 0
 
     @cached_property
     def _chord_claim_extend_script(self):
@@ -1002,8 +1031,8 @@ end
                     hold_claim = partial(
                         self._achord_claim_extend_script, keys=[ckey, skey], args=[claim, self._chord_claim_expires()]
                     )
-                    if not await self._awith_store_retry(hold_claim):
-                        # Another worker dispatches the body, or already has.
+                    if not await self._atake_chord_claim(hold_claim):
+                        # Another worker dispatched the body.
                         claim = None
                         return None
                     # Try to restore a saved GroupResult (only exists for
@@ -1011,7 +1040,7 @@ end
                     header_result = await self.arestore_group(gid)
                     parts = await self._awith_store_retry(partial(client.hvals, jkey))
                     resl = self._unpack_chord_parts(parts, header_result)
-                    if not await self._awith_store_retry(hold_claim):
+                    if await self._awith_store_retry(hold_claim) != 1:
                         logger.warning(
                             "Chord callback for %r not published: another worker took over its dispatch", gid
                         )

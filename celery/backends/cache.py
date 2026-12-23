@@ -101,9 +101,20 @@ class CacheBackend(KeyValueStoreBackend):
 
     def _apply_chord_incr(self, header_result_args, body, **kwargs):
         chord_key = self.get_key_for_chord(header_result_args[0])
+        done_key = self._get_key_for_chord_done(header_result_args[0])
+
+        def reset():
+            if self.get(done_key) is None:
+                return True
+            if self.get(chord_key) is not None:
+                return False
+            self.app.GroupResult(*header_result_args).forget()
+            return True
+
+        # Reapplying a frozen chord reuses its ids, so the last run ends first and its claim and results go.
+        self._reset_chord(reset)
         self.client.set(chord_key, 0, time=self.expires)
-        # Reapplying a frozen chord reuses its group id, so the last run's claim goes.
-        self.delete(self.get_key_for_chord(header_result_args[0], ".done"))
+        self.delete(done_key)
         return super()._apply_chord_incr(header_result_args, body, **kwargs)
 
     def incr(self, key):

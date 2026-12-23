@@ -2019,12 +2019,16 @@ class BaseKeyValueStoreBackend(Backend):
             body["chord_size"] = len(list(_chord_header_tasks(header_result)))
 
     def on_chord_part_return(self, request, state, result, **kwargs):
-        if not self.implements_incr:
-            return
-        app = self.app
         gid = request.group
         if not gid:
             return
+        stored = self._with_store_retry(partial(self._get_task_meta_for, request.id))
+        if stored["status"] not in states.READY_STATES:
+            # The body gets the stored results, so that of a task with ignore_result is needed too.
+            self.store_result(request.id, result, state, request=request)
+        if not self.implements_incr:
+            return
+        app = self.app
         key = self.get_key_for_chord(gid)
         # Restoring the header loads all of it, so with a size only the part that reaches it does.
         size = request.chord.get("chord_size")
@@ -2077,11 +2081,12 @@ class BaseKeyValueStoreBackend(Backend):
                     self.chord_error_from_stack(callback=callback, exc=chord_error)
             finally:
                 deps.delete()
-                self.delete(key)
                 if self.implements_add:
                     # The chord's claim stays: it stops a copy of a header task that returns later.
                     for task_id in dict.fromkeys(result.id for result in _chord_header_tasks(deps)):
                         self.delete(self._get_key_for_chord_part(gid, task_id))
+                # Last: with the claim there and the counter gone, the chord can be sent again.
+                self.delete(key)
         else:
             self.expire(key, self.expires)
 
@@ -2139,13 +2144,21 @@ class BaseKeyValueStoreBackend(Backend):
 
     def fallback_chord_unlock(self, header_result, body, **kwargs):
         if self.implements_add:
-            # A frozen chord that is sent again reuses its ids, so the claim and the header results of
-            # the last run go. An open run stays: the task that sent it may only have been redelivered.
-            key = self.get_key_for_chord(header_result.id, ".unlock")
-            if bytes_to_str(self.get(key) or "") == CHORD_UNLOCK_DONE:
-                header_result.forget()
-                self.delete(key)
+            self._reset_chord(partial(self._reset_chord_unlock, header_result))
         super().fallback_chord_unlock(header_result, body, **kwargs)
+
+    def _reset_chord_unlock(self, header_result):
+        """Remove what the last run of a frozen chord left, or return False while that run is about to end.
+
+        A frozen chord that is sent again reuses its ids, so the claim and the header results go.
+        An open run stays: the task that sent it may only have been redelivered.
+        """
+        key = self.get_key_for_chord(header_result.id, ".unlock")
+        claim = bytes_to_str(self.get(key) or "")
+        if claim == CHORD_UNLOCK_DONE:
+            header_result.forget()
+            self.delete(key)
+        return claim in ("", CHORD_UNLOCK_DONE)
 
     def mark_chord_unlock_dispatched(self, group_id):
         if self.implements_add:

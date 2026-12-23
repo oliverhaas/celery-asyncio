@@ -5,6 +5,7 @@ import json
 import logging
 import random
 import ssl
+import threading
 import time
 import types
 from contextlib import contextmanager
@@ -161,11 +162,13 @@ class Redis(conftest.MockCallbacks):
         if owner == token:
             self.expiry[claim_key] = expires
             return 1
-        if owner is None and size_key in self.keyspace:
-            self.keyspace[claim_key] = token
-            self.expiry[claim_key] = expires
-            return 1
-        return 0
+        if owner == "done" or size_key not in self.keyspace:
+            return 0
+        if owner is not None:
+            return -1
+        self.keyspace[claim_key] = token
+        self.expiry[claim_key] = expires
+        return 1
 
     def reset_finished_chord(self, keys):
         if keys[0] in self.keyspace:
@@ -1247,25 +1250,19 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
         with self.chord_context(2) as (tasks, _request, callback):
             last = tasks[1].request
 
+            copy = threading.Thread(target=self.b.on_chord_part_return, args=(last, states.SUCCESS, 20))
+
             def redeliver_last(resl):
                 if callback.delay.call_count == 1:
-                    self.b.on_chord_part_return(last, states.SUCCESS, 20)
+                    copy.start()
+                    copy.join(0.02)
 
             callback.delay.side_effect = redeliver_last
             self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
             self.b.on_chord_part_return(last, states.SUCCESS, 20)
+            copy.join(10)
             callback.delay.assert_called_once_with([10, 20])
             self.assert_chord_cleaned_up("gid1")
-
-    def test_on_chord_part_return__claimed_by_another_worker(self):
-        with self.chord_context(2) as (tasks, _request, callback):
-            ckey = self.b.get_key_for_group("gid1", ".c")
-            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
-            self.b.client.keyspace[ckey] = "other-worker"
-            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
-            callback.delay.assert_not_called()
-            assert self.b.client.keyspace[ckey] == "other-worker"
-            assert self.b.get_key_for_group("gid1", ".j") in self.b.client.keyspace
 
     def test_on_chord_part_return__claim_lost_during_the_join(self):
         with self.chord_context(1) as (tasks, _request, callback):
@@ -2413,28 +2410,42 @@ class test_RedisBackend_aon_chord_part_return:
         callback_sig.adelay.assert_called_once_with([10, 10])
 
     async def test_copy_of_the_last_task_during_dispatch(self):
+        copies = []
         with self._chord("gid-copy", 2) as ((first, last), callback_sig):
 
             async def redeliver_last(resl):
                 if callback_sig.adelay.await_count == 1:
-                    await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
+                    copies.append(asyncio.create_task(self.b.aon_chord_part_return(last, states.SUCCESS, 20)))
+                    await asyncio.sleep(0.02)
 
             callback_sig.adelay.side_effect = redeliver_last
             await self.b.aon_chord_part_return(first, states.SUCCESS, 10)
             await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
+            await asyncio.gather(*copies)
         callback_sig.adelay.assert_awaited_once_with([10, 20])
         keyspace = self.b.client.keyspace
         assert self.b.get_key_for_group("gid-copy", ".j") not in keyspace
         assert keyspace[self.b.get_key_for_group("gid-copy", ".c")] == "done"
 
-    async def test_claimed_by_another_worker(self):
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize("worker_lives", [True, False])
+    async def test_a_chord_claimed_by_another_worker_is_sent_only_if_that_worker_died(self, is_async, worker_lives):
         ckey = self.b.get_key_for_group("gid-claimed", ".c")
-        with self._chord("gid-claimed", 2) as ((first, last), callback_sig):
-            await self.b.aon_chord_part_return(first, states.SUCCESS, 10)
-            self.b.client.keyspace[ckey] = "other-worker"
-            await self.b.aon_chord_part_return(last, states.SUCCESS, 20)
-        callback_sig.adelay.assert_not_called()
-        assert self.b.client.keyspace[ckey] == "other-worker"
+        keyspace = self.b.client.keyspace
+        with self._chord("gid-claimed", 1) as ((last,), callback_sig):
+            keyspace[ckey] = "other-worker"
+            if is_async:
+                copy = asyncio.ensure_future(self.b.aon_chord_part_return(last, states.SUCCESS, 20))
+            else:
+                copy = asyncio.ensure_future(asyncio.to_thread(self.b.on_chord_part_return, last, states.SUCCESS, 20))
+            await asyncio.sleep(0.02)
+            if worker_lives:
+                keyspace[ckey] = "done"
+            else:
+                del keyspace[ckey]
+            await asyncio.wait_for(copy, 10)
+        publish = callback_sig.adelay if is_async else callback_sig.delay
+        assert publish.call_count == (0 if worker_lives else 1)
 
     async def test_claim_lost_during_the_join(self):
         ckey = self.b.get_key_for_group("gid-lost", ".c")
