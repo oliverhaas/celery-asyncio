@@ -15,6 +15,11 @@ UNKNOWN_BACKEND = """
 Unknown result backend: {0!r}.  Did you spell that correctly? ({1!r})
 """
 
+REMOVED_BACKEND = """
+celery-asyncio has no {0!r} result backend. Use redis://, valkey://, sentinel:// or postgresql://,
+or file:// or cache+memory:// for tests. Without result_backend, tasks run and their results are dropped.
+"""
+
 BACKEND_ALIASES = {
     "cache": "celery.backends.cache:CacheBackend",
     "valkey": "celery.backends.valkey_redis:RedisBackend",
@@ -28,6 +33,28 @@ BACKEND_ALIASES = {
     "disabled": "celery.backends.base:DisabledBackend",
 }
 
+#: Backends of classic Celery that this package does not have.
+REMOVED_BACKENDS = frozenset(
+    {
+        "arangodb",
+        "azureblockblob",
+        "cassandra",
+        "consul",
+        "cosmosdbsql",
+        "couchbase",
+        "couchdb",
+        "database",
+        "db",
+        "dynamodb",
+        "elasticsearch",
+        "gs",
+        "mongodb",
+        "riak",
+        "rpc",
+        "s3",
+    }
+)
+
 
 def by_name(backend=None, loader=None, extension_namespace="celery.result_backends"):
     """Get backend class by name/alias."""
@@ -35,6 +62,8 @@ def by_name(backend=None, loader=None, extension_namespace="celery.result_backen
     loader = loader or current_app.loader
     aliases = dict(BACKEND_ALIASES, **loader.override_backends)
     aliases.update(load_extension_class_names(extension_namespace))
+    if isinstance(backend, str) and backend in REMOVED_BACKENDS and backend not in aliases:
+        raise ImproperlyConfigured(REMOVED_BACKEND.strip().format(backend))
     try:
         cls = symbol_by_name(backend, aliases)
     except ValueError as exc:

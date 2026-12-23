@@ -240,12 +240,19 @@ settings = '''
 '''
 
 [[difference]]
-cause = "Settings of the old AMQP result backend"
+cause = "Result backends that send results through the broker"
 kind = "deliberate"
-reason = "Nothing reads them without that backend."
-docs = "getting-started/migration.md#Removed settings"
+reason = "Redis and PostgreSQL do more for results: any client can read them, and more than once. The error for rpc:// names the alternatives."
+docs = "getting-started/migration.md#What's removed"
+api = '''
+celery.app.backends.BACKEND_ALIASES[rpc]: gone
+celery.backends.rpc: module gone
+'''
 settings = '''
-{result_exchange,result_exchange_type}: gone
+{result_exchange,result_exchange_type,result_persistent}: gone
+'''
+behaviour = '''
+result_backend, class of a backend that needs a server of its own ['rpc://']: RPCBackend -> not available
 '''
 
 [[difference]]
@@ -744,21 +751,6 @@ reason = "Classic falls back to amqp:// and to localhost. Here an app without a 
 behaviour = '''
 broker_host, connection to the broker [not set]: amqp://localhost:5672/ -> raises ImproperlyConfigured
 broker_url, connection to the broker [not set]: {'read': 'amqp://localhost:5672/', 'write': 'amqp://localhost:5672/'} -> raises ImproperlyConfigured
-'''
-
-[[difference]]
-cause = "rpc:// result backend"
-kind = "undecided"
-reason = "The migration guide lists it as removed. Bring it back?"
-api = '''
-celery.app.backends.BACKEND_ALIASES[rpc]: gone
-celery.backends.rpc: module gone
-'''
-settings = '''
-result_persistent: gone
-'''
-behaviour = '''
-result_backend, class of a backend that needs a server of its own ['rpc://']: RPCBackend -> not available
 '''
 
 [[difference]]

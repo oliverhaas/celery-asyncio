@@ -52,6 +52,11 @@ class test_backends:
         with pytest.raises(ImportError):
             backends.by_name("fasodaopjeqijwqe", app.loader)
 
+    @pytest.mark.parametrize("url", ["rpc://", "db+postgresql://localhost/results", "mongodb://localhost"])
+    def test_a_backend_of_classic_celery_names_the_alternatives(self, app, url):
+        with pytest.raises(ImproperlyConfigured, match=r"has no .* result backend\. Use redis://"):
+            backends.by_url(url, app.loader)
+
     @pytest.mark.skipif(
         not importlib.util.find_spec("redis"),
         reason="redis not installed",
