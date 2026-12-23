@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from operator import attrgetter
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from click.exceptions import Exit
 from dateutil.parser import isoparse
@@ -1545,8 +1545,9 @@ class Celery:
                 are for failover, see :setting:`broker_failover_strategy`.
             transport_options (Dict): Transport specific options, merged over
                 :setting:`broker_transport_options`.
-            heartbeat (int): Heartbeat interval in seconds (AMQP only),
-                defaults to :setting:`broker_heartbeat`.
+            heartbeat (int): Heartbeat interval in seconds (AMQP only), 0 for
+                none, defaults to :setting:`broker_heartbeat`. One in the URL
+                (`?heartbeat=20`) counts instead.
 
         Returns:
             kombu.Connection: the connection, not yet connected. To check the
@@ -1571,7 +1572,8 @@ class Celery:
         options = {**completed[0][1], **(conf.broker_transport_options or {}), **(transport_options or {})}
         if heartbeat is None:
             heartbeat = conf.broker_heartbeat
-        if heartbeat and urlparse(urls[0]).scheme in ("amqp", "amqps"):
+        in_url = any("heartbeat" in parse_qs(urlparse(url).query) for url in urls)
+        if heartbeat is not None and not in_url and urlparse(urls[0]).scheme in ("amqp", "amqps"):
             # AMQP only. Redis passes unknown options to its client.
             options.setdefault("heartbeat", heartbeat)
         return self.amqp.Connection(

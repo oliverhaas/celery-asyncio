@@ -290,7 +290,7 @@ class test_broker_settings:
         ],
     )
     def test_the_options_for_tls_reach_the_transport(self, url, given, expected):
-        assert self.connection(url, broker_use_ssl=given, broker_heartbeat=0)._transport_options == expected
+        assert self.connection(url, broker_use_ssl=given, broker_heartbeat=None)._transport_options == expected
 
     @pytest.mark.parametrize(
         "scheme,conf,message",

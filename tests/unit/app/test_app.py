@@ -15,12 +15,14 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pickle import dumps, loads
 from unittest.mock import DEFAULT, Mock, call, patch
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import ConnectionError as KombuConnectionError
 from kombu.exceptions import EncodeError
+from kombu.transport.amqp import Transport as AMQPTransport
 from kombu.transport.memory import Transport as MemoryTransport
 
 pydantic = pytest.importorskip("pydantic")
@@ -2058,6 +2060,21 @@ class test_connection_options:
             broker_transport_options={"heartbeat": 5},
         )
         assert app.connection_for_write()._transport_options["heartbeat"] == 5
+
+    @pytest.mark.parametrize(
+        ("query", "settings", "expected"),
+        [
+            ("?heartbeat=20", {}, "20"),
+            ("?heartbeat=0", {"broker_heartbeat": 30}, "0"),
+            ("?heartbeat=20", {"broker_transport_options": {"heartbeat": 5}}, "5"),
+            ("", {"broker_heartbeat": 0}, "0"),
+        ],
+    )
+    def test_the_heartbeat_of_the_url_wins_over_the_setting(self, query, settings, expected):
+        app = self._app(f"amqp://guest:guest@h:5672//{query}", **settings)
+        connection = app.connection_for_read(heartbeat=app.conf.broker_heartbeat)  # As the worker does.
+        url, _ = AMQPTransport(connection._url, **connection._transport_options)._connect_arguments()
+        assert parse_qs(urlsplit(url).query)["heartbeat"] == [expected]
 
     def test_a_redis_connection_is_left_without_a_heartbeat(self):
         # Redis has no protocol-level heartbeat, and its transport hands
