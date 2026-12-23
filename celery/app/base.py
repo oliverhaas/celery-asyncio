@@ -103,7 +103,9 @@ from .utils import (
     _unpickle_app_v2,
     appstr,
     bugreport,
+    complete_broker_url,
     detect_settings,
+    warn_removed_settings,
 )
 
 __all__ = ("Celery",)
@@ -1490,7 +1492,8 @@ class Celery:
 
     def _connection(self, url, transport_options=None, heartbeat=None):
         conf = self.conf
-        options = dict(conf.broker_transport_options or {}, **(transport_options or {}))
+        url, options = complete_broker_url(url, conf)
+        options |= {**(conf.broker_transport_options or {}), **(transport_options or {})}
         if heartbeat is None:
             heartbeat = conf.broker_heartbeat
         if heartbeat and urlparse(url).scheme in ("amqp", "amqps"):
@@ -1587,6 +1590,7 @@ class Celery:
         pending_def = self._pending_defaults
         while pending_def:
             self._conf.add_defaults(maybe_evaluate(pending_def.popleft()()))
+        warn_removed_settings(self._conf)
 
         # load lazy periodic tasks
         pending_beat = self._pending_periodic_tasks

@@ -101,13 +101,13 @@ class test_LoaderBase:
         with pytest.raises(ValueError, match=r"^'worker_prefetch_multiplier': "):
             self.loader.cmdline_config_parser(["worker.prefetch_multiplier=(int)abc"])
 
-    @pytest.mark.parametrize("arg", ["broker.port=5672", "nosuchns.key=1"])
+    @pytest.mark.parametrize("arg", ["broker.pool_limit=5", "nosuchns.key=1"])
     def test_cmdline_config_unknown_setting_names_it(self, arg):
         with pytest.raises(ValueError, match=r"no such setting"):
             self.loader.cmdline_config_parser([arg])
 
     def test_cmdline_config_unknown_setting_with_a_type_is_kept(self):
-        assert self.loader.cmdline_config_parser(["broker.port=(int)5672"]) == {"broker_port": 5672}
+        assert self.loader.cmdline_config_parser(["broker.pool_limit=(int)5"]) == {"broker_pool_limit": 5}
 
     def test_cmdline_config_reads_a_setting_whose_default_is_none(self):
         config = self.loader.cmdline_config_parser(["beat.cron_starting_deadline=60"])

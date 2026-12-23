@@ -238,23 +238,6 @@ kombu.connection.Connection.__init__: parameters userid, password, virtual_host,
 settings = '''
 {broker_failover_strategy,broker_native_delayed_delivery_queue_type,broker_pool_limit}: gone
 '''
-behaviour = '''
-broker_transport, connection to the broker ['memory']: memory://h:None/ -> raises ValueError
-broker_transport, connection to the broker ['redis']: redis://h:6379/ -> raises ValueError
-broker_transport, connection to the broker [not set]: amqp://h:5672/ -> raises ValueError
-'''
-
-[[difference]]
-cause = "TLS and login settings of the broker are ignored without a word"
-kind = "undecided"
-reason = "The worker then connects without TLS, as guest, to /. Decision 1 of the compatibility report (S4): ignore, warn, or refuse to start? test_removed_settings.py holds the silence until then."
-settings = '''
-{broker_login_method,broker_password,broker_port,broker_user,broker_vhost}: gone
-'''
-behaviour = '''
-broker_use_ssl, connection to the broker [True] TLS: True -> False
-broker_use_ssl, connection to the broker [dict(keyfile=<str>)] TLS: True -> False
-'''
 
 [[difference]]
 cause = "Settings of the old AMQP result backend"
@@ -944,11 +927,10 @@ celery worker --pool-start-method: gone
 '''
 
 [[difference]]
-cause = "A broker URL has no default, and broker_host does not help"
+cause = "A broker URL has no default"
 kind = "undecided"
-reason = "Classic falls back to amqp:// and to localhost. Here an app without a complete broker URL raises ValueError, and the docs do not say so."
+reason = "Classic falls back to amqp:// and to localhost. Here an app without a broker URL and without broker_host raises ValueError, and the docs do not say so."
 behaviour = '''
-broker_host, connection to the broker ['h']: amqp://h:5672/ -> raises ValueError
 broker_host, connection to the broker [not set]: amqp://localhost:5672/ -> raises ValueError
 broker_url, connection to the broker [not set]: {'read': 'amqp://localhost:5672/', 'write': 'amqp://localhost:5672/'} -> raises ValueError
 '''

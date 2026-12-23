@@ -101,8 +101,14 @@ NAMESPACES = Namespace(
         channel_error_retry=Option(False, type="bool"),
         heartbeat=Option(120, type="int"),
         heartbeat_checkrate=Option(3.0, type="int"),
+        # Parts of the connection that are not in the URL, see `complete_broker_url`.
         use_ssl=Option(False, type="bool"),
+        login_method=Option(None, type="string"),
         host=Option(type="string"),
+        port=Option(type="int"),
+        user=Option(type="string"),
+        password=Option(type="string"),
+        vhost=Option(type="string"),
     ),
     cache=Namespace(
         __old__=old_ns("celery_cache"),
@@ -298,6 +304,119 @@ NAMESPACES = Namespace(
 )
 
 
+def _removed(alt, *keys, __old__=None, **renamed):
+    """Describe settings by what a user can do without them. The old name of the `renamed` ones is no pattern."""
+    options = Namespace(__old__, **{key: Option(alt=alt) for key in keys})
+    return options | {key: Option(alt=alt, old={old}) for key, old in renamed.items()}
+
+
+_NO_BACKEND = "there is no such result backend; use one for Redis, Valkey or PostgreSQL"
+_NO_SQL_BACKEND = "there is no SQLAlchemy result backend; use `result_backend = 'postgresql://...'`"
+_NO_CHILDREN = "the worker has no child processes; remove it"
+_NO_SIGNING = "messages are not signed; use TLS and a password for the broker"
+_NO_OTHER_TIMER = "the worker uses the timers of asyncio; remove it"
+
+#: Settings of Celery that do not exist here. ``alt`` is what the user reads about them.
+_REMOVED_NAMESPACES = Namespace(
+    arangodb=_removed(_NO_BACKEND, "backend_settings", __old__=old_ns("celery_arangodb")),
+    azureblockblob=_removed(
+        _NO_BACKEND,
+        "base_path",
+        "connection_timeout",
+        "container_name",
+        "read_timeout",
+        "retry_increment_base",
+        "retry_initial_backoff_sec",
+        "retry_max_attempts",
+    ),
+    cassandra=_removed(
+        _NO_BACKEND,
+        "auth_kwargs",
+        "auth_provider",
+        "bundle_path",
+        "entry_ttl",
+        "keyspace",
+        "options",
+        "port",
+        "read_consistency",
+        "servers",
+        "table",
+        "write_consistency",
+    ),
+    cosmosdbsql=_removed(
+        _NO_BACKEND,
+        "collection_name",
+        "consistency_level",
+        "database_name",
+        "max_retry_attempts",
+        "max_retry_wait_time",
+    ),
+    couchbase=_removed(_NO_BACKEND, "backend_settings", __old__=old_ns("celery_couchbase")),
+    database=_removed(
+        _NO_SQL_BACKEND,
+        "create_tables_at_setup",
+        "engine_callback",
+        "table_schemas",
+        url="celery_result_dburi",
+        engine_options="celery_result_engine_options",
+        short_lived_sessions="celery_result_db_short_lived_sessions",
+        table_names="celery_result_db_tablenames",
+    ),
+    elasticsearch=_removed(
+        _NO_BACKEND,
+        "max_retries",
+        "retry_on_timeout",
+        "save_meta_as_text",
+        "timeout",
+        __old__=old_ns("celery_elasticsearch"),
+    ),
+    gcs=_removed(_NO_BACKEND, "base_path", "bucket", "project", "ttl"),
+    mongodb=_removed(_NO_BACKEND, "backend_settings", __old__=old_ns("celery_mongodb")),
+    s3=_removed(_NO_BACKEND, "access_key_id", "base_path", "bucket", "endpoint_url", "region", "secret_access_key"),
+    result=_removed(
+        "there is no AMQP or RPC result backend; remove it",
+        "exchange",
+        "exchange_type",
+        __old__=old_ns("celery_result"),
+    ),
+    security=_removed(
+        _NO_SIGNING, "cert_store", "certificate", "digest", "key", "key_password", __old__=old_ns("celery_security")
+    ),
+    broker={
+        **_removed("the servers in `broker_url` are tried in their order; remove it", "failover_strategy"),
+        **_removed("each event loop has one connection to publish on; remove it", "pool_limit", "pool_acquire_timeout"),
+        **_removed(
+            "the worker holds a task with an ETA itself; remove it",
+            "native_delayed_delivery_queue_type",
+        ),
+    },
+    worker={
+        **_removed("nothing can be put in its place; remove it", "agent", __old__=OLD_NS_WORKER),
+        **_removed(
+            "the size of the pool is fixed; see `worker_loop_concurrency` and `worker_sync_workers`",
+            "autoscaler",
+            __old__=OLD_NS_WORKER,
+        ),
+        **_removed("quorum queues need no setting; remove it", "detect_quorum_queues", __old__=OLD_NS_WORKER),
+        **_removed(
+            "use `worker_prefetch_multiplier = 1` with `task_acks_late`", "disable_prefetch", __old__=OLD_NS_WORKER
+        ),
+        **_removed(
+            "the worker holds tasks with an ETA without a limit; remove it", "eta_task_limit", __old__=OLD_NS_WORKER
+        ),
+        **_removed(
+            _NO_CHILDREN,
+            "pool_putlocks",
+            "pool_start_method",
+            "proc_alive_timeout",
+            __old__=OLD_NS_WORKER,
+            lost_wait="celeryd_worker_lost_wait",
+        ),
+        **_removed(_NO_OTHER_TIMER, "timer", "timer_precision", __old__=OLD_NS_WORKER),
+    },
+)
+
+
 def _flatten_keys(ns, key, opt):
     return [(ns + key, opt)]
 
@@ -330,6 +449,11 @@ del __compat
 
 SETTING_KEYS = set(DEFAULTS.keys())
 _OLD_SETTING_KEYS = set(_TO_NEW_KEY.keys())
+
+#: ``{name: (old name, what to do without it)}``
+REMOVED_SETTINGS = {
+    new_key: (old_key, opt.alt) for old_key, new_key, opt in flatten(_REMOVED_NAMESPACES, keyfilter=_to_compat)
+}
 
 
 def find_deprecated_settings(source):  # pragma: no cover

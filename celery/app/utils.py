@@ -5,20 +5,31 @@
 import os
 import platform as _platform
 import re
+import warnings
 from collections import namedtuple
 from collections.abc import Mapping
 from copy import deepcopy
 from types import ModuleType
+from urllib.parse import urlsplit
 
-from kombu.utils.url import maybe_sanitize_url
+from kombu.utils.url import as_url, maybe_sanitize_url, safequote, url_to_parts
 
-from celery.exceptions import ImproperlyConfigured
+from celery.exceptions import CeleryWarning, ImproperlyConfigured
 from celery.platforms import pyimplementation
 from celery.utils.collections import ConfigurationView
 from celery.utils.imports import import_from_cwd, qualname, symbol_by_name
 from celery.utils.text import pretty
 
-from .defaults import _OLD_DEFAULTS, _OLD_SETTING_KEYS, _TO_NEW_KEY, _TO_OLD_KEY, DEFAULTS, SETTING_KEYS, find
+from .defaults import (
+    _OLD_DEFAULTS,
+    _OLD_SETTING_KEYS,
+    _TO_NEW_KEY,
+    _TO_OLD_KEY,
+    DEFAULTS,
+    REMOVED_SETTINGS,
+    SETTING_KEYS,
+    find,
+)
 
 __all__ = (
     "Settings",
@@ -65,6 +76,33 @@ Or change all of the settings to use the new format :)
 """
 
 FMT_REPLACE_SETTING = "{replace:<36} -> {with_}"
+
+W_REMOVED_SETTINGS = """\
+celery-asyncio does not have these settings of Celery, they do nothing:
+
+{settings}
+
+See "Removed settings" in the migration guide."""
+
+E_TLS_NOT_SUPPORTED = """\
+`broker_use_ssl` works for RabbitMQ, Redis and Valkey, not for {url}\
+"""
+
+E_TLS_OPTIONS = """\
+`broker_use_ssl` has options that the connection to RabbitMQ cannot use: {options}. \
+Remove them, or set `broker_use_ssl` to an `ssl.SSLContext` that has them.\
+"""
+
+E_LOGIN_METHOD = """\
+`broker_login_method` has to be PLAIN or EXTERNAL, not {method}. \
+Remove it to log in with the user and the password in `broker_url = '{url}'`.\
+"""
+
+#: How the URL asks for TLS.
+TLS_SCHEMES = {"amqp": "amqps", "redis": "rediss", "valkey": "valkeys"}
+
+#: The options in ``broker_use_ssl`` that ``kombu.transport.amqp`` knows.
+AMQP_TLS_OPTIONS = {"ca_certs", "cafile", "capath", "cadata", "certfile", "keyfile", "cert_reqs"}
 
 
 def appstr(app):
@@ -282,6 +320,74 @@ def detect_settings(conf, preconf=None, ignore_keys=None, prefix=None, all_keys=
         deprecated_settings=is_in_old,
         prefix=prefix,
     )
+
+
+def warn_removed_settings(conf):
+    """Name the settings of Celery in `conf` that do not exist here, all of them in one warning."""
+    given = conf.without_defaults()
+    found = {}
+    for name, (old_name, instead) in REMOVED_SETTINGS.items():
+        spellings = given._to_keys(name)
+        # With a namespace old names are not read. S3_BUCKET and its like can belong to something else than Celery.
+        if not conf.prefix and old_name.startswith(("CELERY", "BROKER")):
+            spellings += (old_name,)
+        for spelling in spellings:
+            if given.get(spelling) is not None:
+                found[spelling] = instead
+                break
+    if found:
+        settings = "\n".join(f"    {name}: {instead}" for name, instead in found.items())
+        warnings.warn(W_REMOVED_SETTINGS.format(settings=settings), CeleryWarning, stacklevel=2)
+
+
+def complete_broker_url(url, conf):
+    """Return `url` with what only the settings say about the broker, and the transport options for its TLS.
+
+    The URL wins over ``broker_transport``, ``broker_user`` and their like, as in Celery.
+    """
+    if not url or not isinstance(url, str):
+        return url, {}
+    if "://" not in url:
+        url = f"{conf.broker_transport or 'amqp'}://{url}"
+    scheme, _, rest = url.partition("://")
+    use_ssl, method = conf.broker_use_ssl, (conf.broker_login_method or "PLAIN").upper()
+    login = (conf.broker_user, conf.broker_password, conf.broker_port, conf.broker_vhost)
+    if scheme in {"memory", "filesystem"} or not (use_ssl or method != "PLAIN" or any(login)):
+        return url, {}
+
+    user, password, port, vhost = login
+    given = url_to_parts(url)
+    # As they were written: unquoted, the vhost ``%2Fa`` cannot be told from ``/a``.
+    _, _, path, query, _ = urlsplit("http://" + rest)
+    path = path.removeprefix("/") or safequote(str(vhost or ""))
+
+    options = {}
+    if use_ssl:
+        scheme = TLS_SCHEMES.get(scheme, scheme)
+        if scheme not in TLS_SCHEMES.values():
+            raise ImproperlyConfigured(E_TLS_NOT_SUPPORTED.format(url=maybe_sanitize_url(url)))
+        if use_ssl is not True:
+            options = {"ssl": use_ssl} if scheme == "amqps" else dict(use_ssl)
+    if scheme in {"amqp", "amqps"}:
+        if isinstance(use_ssl, Mapping):
+            unknown = {key for key, value in use_ssl.items() if value is not None} - AMQP_TLS_OPTIONS
+            if unknown:
+                raise ImproperlyConfigured(E_TLS_OPTIONS.format(options=", ".join(sorted(unknown))))
+        if method == "EXTERNAL":
+            query = f"{query}&auth=EXTERNAL" if query else "auth=EXTERNAL"
+        elif method != "PLAIN":
+            raise ImproperlyConfigured(E_LOGIN_METHOD.format(method=method, url=maybe_sanitize_url(url)))
+
+    url = as_url(
+        scheme,
+        given.hostname or "localhost",
+        given.port or port,
+        given.username or user,
+        given.password or password,
+        path,
+        query,
+    )
+    return url, options
 
 
 class AppPickler:

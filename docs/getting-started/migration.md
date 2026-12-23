@@ -31,10 +31,31 @@ Replace `celery` with `celery-asyncio`:
 pip install celery[redis]
 
 # After
+pip uninstall celery kombu
 pip install celery-asyncio[redis]
 # or
 pip install celery-asyncio[valkey]
 ```
+
+celery-asyncio installs the packages `celery` and `kombu`, the same folders as
+the distributions `celery` and `kombu`. With both installed, the files of one
+overwrite those of the other, and what runs is a mix. `import celery` warns when
+it finds such a mix. To repair it, uninstall `celery`, `kombu` and
+`celery-asyncio`, then install `celery-asyncio` again.
+
+A package that requires `celery`, such as Flower or django-celery-beat, brings
+the mix back. With uv, tell the resolver that nothing needs the two:
+
+```toml
+[tool.uv]
+override-dependencies = [
+  "celery; sys_platform == 'never'",
+  "kombu; sys_platform == 'never'",
+]
+```
+
+pip has no such option. Install that package with `pip install --no-deps`, and
+its other dependencies by name.
 
 ## Task definitions
 
@@ -92,29 +113,51 @@ AMQP libraries are gone, so `pyamqp://` and `librabbitmq://` raise a
 
 ### Removed settings
 
-These settings no longer apply:
+The app warns once when its configuration sets one of these, and names what to
+do instead. They have no effect:
 
-- `worker_pool` choices: `prefork`, `eventlet`, `gevent`, `solo` (only `asyncio`)
-- Eventlet/gevent-specific settings
 - `worker_autoscaler`, with the rest of autoscaling. The asyncio pool has no
   `grow()` or `shrink()`, so there was nothing for an autoscaler to drive
 - The prefork settings `worker_timer`, `worker_timer_precision`,
-  `worker_pool_putlocks`, `worker_lost_wait` and `worker_proc_alive_timeout`,
-  and `worker_agent`, which named a class nothing loaded
+  `worker_pool_putlocks`, `worker_pool_start_method`, `worker_lost_wait` and
+  `worker_proc_alive_timeout`, and `worker_agent`, which named a class nothing
+  loaded
 - `worker_eta_task_limit`, which limits how many tasks with a `countdown` or an
   `eta` one worker holds until they are due. The worker here holds them without
   a limit
 - `worker_detect_quorum_queues` and `worker_disable_prefetch`
-- The broker settings the URL carries: `broker_port`, `broker_user`,
-  `broker_password`, `broker_vhost`, `broker_login_method`,
-  `broker_failover_strategy`, `broker_pool_limit` (there is no producer pool;
-  a connection belongs to the loop that opened it) and
-  `broker_native_delayed_delivery_queue_type`
+- `broker_pool_limit` and `broker_pool_acquire_timeout`. There is no producer
+  pool; a connection belongs to the loop that opened it
+- `broker_failover_strategy` and `broker_native_delayed_delivery_queue_type`
 - `result_exchange` and `result_exchange_type`
+- `security_key`, `security_key_password`, `security_certificate`,
+  `security_cert_store` and `security_digest`. Messages are not signed
+- The settings of the result backends that are gone: `database_*`,
+  `mongodb_backend_settings`, `cassandra_*`, `elasticsearch_*`,
+  `couchbase_backend_settings`, `arangodb_backend_settings`, `cosmosdbsql_*`,
+  `azureblockblob_*`, `gcs_*` and `s3_*`
 
-`broker_use_ssl` and `broker_transport` are still accepted, and still ignored.
-TLS and the transport come from the broker URL: `amqps://` or `rediss://`, with
-the certificate paths in the URL query or in `broker_transport_options`.
+Old upper-case names that another package could use as well, such as
+`S3_BUCKET`, are not reported.
+
+`worker_pool` can only be `asyncio`. The settings `prefork`, `eventlet`,
+`gevent` and `solo` had are gone with these pools.
+
+### Login and TLS settings of the broker
+
+`broker_user`, `broker_password`, `broker_port`, `broker_vhost`, `broker_host`,
+`broker_transport` and `broker_use_ssl` work as before. What the broker URL says
+wins over them. New projects can put everything into the URL, see
+[Configuration](../user-guide/configuration.md#login-and-tls).
+
+Two things raise `ImproperlyConfigured` when the app connects:
+
+- `broker_login_method` other than `PLAIN` and `EXTERNAL`
+- Options in `broker_use_ssl` that aio-pika cannot use, such as `ciphers` or
+  `ssl_version`. Set `broker_use_ssl` to an `ssl.SSLContext` with them instead
+
+TLS also checks the name in the certificate, and `broker_use_ssl=True` means
+TLS on Redis too. Celery ignores it there.
 
 ### Settings that mean something different
 

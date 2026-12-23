@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 from celery import chord
@@ -648,9 +648,9 @@ def connection_to_redis(app):
 def describe_connection(connection):
     """Say where a connection goes; classic Celery fills in the defaults of the URL, this package does not."""
     url = urlsplit(connection.as_uri(include_password=True))
-    user = "" if url.username in {None, "", "guest"} else f"{url.username}:{url.password}@"
+    user = "" if url.username in {None, "", "guest"} else f"{url.username}:{url.password or 'guest'}@"
     port = url.port or {"amqp": 5672, "redis": 6379}.get(url.scheme)
-    return f"{url.scheme}://{user}{url.hostname or 'localhost'}:{port}/{url.path.strip('/')}"
+    return f"{url.scheme}://{user}{url.hostname or 'localhost'}:{port}/{unquote(url.path).strip('/')}"
 
 
 @effect(
@@ -680,6 +680,10 @@ def transport_options(app):
 
 @effect("connection to the broker", given={"broker_url": "h"}, broker_transport=["memory", "redis"])
 @effect("connection to the broker", given={"broker_url": None}, broker_host=["h", "redis://h/1"])
+@effect("connection to the broker", given={"broker_url": "amqp://h"}, broker_port=[1], broker_user=["u"])
+@effect("connection to the broker", given={"broker_url": "amqp://u@h"}, broker_password=["p/w"])
+@effect("connection to the broker", given={"broker_url": "amqp://h"}, broker_vhost=["v"])
+@effect("connection to Redis", given={"broker_url": "redis://h"}, broker_vhost=["2"])
 def url_of_the_connection(app):
     return describe_connection(app.connection_for_write())
 
@@ -690,9 +694,19 @@ def timeout_of_the_connection(app):
 
 
 @effect("connection to the broker", given={"broker_url": "amqp://h//"}, broker_use_ssl=[True, {"keyfile": "/k"}])
+@effect("connection to Redis", given={"broker_url": "redis://h/1"}, broker_use_ssl=[{"ssl_cert_reqs": "required"}])
 def tls_of_the_connection(app):
     connection = app.connection_for_write()
-    return {"TLS": connection.as_uri().startswith("amqps:") or bool(getattr(connection, "ssl", False))}
+    by_scheme = connection.as_uri().startswith(("amqps:", "rediss:"))
+    return {"TLS": by_scheme or bool(getattr(connection, "ssl", False))}
+
+
+@effect("login", given={"broker_url": "amqp://h//"}, broker_login_method=["PLAIN", "EXTERNAL"])
+def login_method_of_the_connection(app):
+    connection = app.connection_for_write()
+    if OURS:
+        return parse_qs(urlsplit(connection.as_uri()).query).get("auth", ["PLAIN"])[0]
+    return connection.login_method or "PLAIN"
 
 
 def describe_reply_queue(queue):

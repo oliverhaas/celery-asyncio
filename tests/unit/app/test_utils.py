@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Mapping, MutableMapping
 from copy import copy
 from operator import delitem, methodcaller
@@ -5,6 +6,7 @@ from operator import delitem, methodcaller
 import pytest
 
 from celery.app.utils import Settings, bugreport, filter_hidden_settings
+from celery.exceptions import CeleryWarning, ImproperlyConfigured
 
 
 class test_Settings:
@@ -185,3 +187,87 @@ class test_bugreport:
 
         assert "s3cret" not in report
         assert [part for part in shown if part not in report] == []
+
+
+class test_removed_settings:
+    @pytest.mark.parametrize(
+        "namespace,config",
+        [
+            (None, {"broker_pool_limit": 1, "s3_bucket": "b"}),
+            ("CELERY", {"CELERY_BROKER_POOL_LIMIT": 1, "CELERY_S3_BUCKET": "b"}),
+        ],
+    )
+    def test_one_warning_names_all_of_them(self, namespace, config):
+        with self.Celery(set_as_current=False) as app:
+            app.config_from_object(config, namespace=namespace)
+            app.conf.worker_lost_wait = 3
+
+            with pytest.warns(CeleryWarning) as heard:
+                app.conf.finalize()
+                app.conf.finalize()
+
+        [warning] = heard
+        assert all(f"{name}: " in str(warning.message) for name in [*config, "worker_lost_wait"])
+        assert warning.filename.endswith("base.py")
+
+    @pytest.mark.parametrize(
+        "namespace,config",
+        [
+            (None, {"own_setting": 1, "broker_pool_limit": None, "broker_transport_options": {}}),
+            ("CELERY", {"S3_BUCKET": "b", "BROKER_POOL_LIMIT": 1, "CELERY_OWN_SETTING": 1}),
+        ],
+    )
+    def test_other_settings_are_not_named(self, namespace, config):
+        with self.Celery(set_as_current=False) as app, warnings.catch_warnings():
+            warnings.simplefilter("error")
+            app.config_from_object(config, namespace=namespace)
+            app.conf.finalize()
+
+
+class test_broker_settings:
+    def connection(self, url, **conf):
+        with self.Celery(set_as_current=False, broker=url) as app:
+            app.conf.update(conf)
+            return app.connection_for_write()
+
+    @pytest.mark.parametrize(
+        "url,conf,completed",
+        [
+            ("amqp://h", {"broker_vhost": "/a"}, "amqp://h/%2Fa"),
+            ("amqp://u:p@h/%2Fa", {"broker_user": "x", "broker_port": 1}, "amqp://u:p@h:1/%2Fa"),
+            ("amqp://h//?name=n", {"broker_login_method": "external"}, "amqp://h//?name=n&auth=EXTERNAL"),
+            ("amqp://h//", {"broker_use_ssl": True}, "amqps://h//"),
+            ("valkey://h/1", {"broker_use_ssl": True}, "valkeys://h/1"),
+            ("memory://", {"broker_use_ssl": True, "broker_user": "u"}, "memory://"),
+        ],
+    )
+    def test_the_url_gets_what_only_the_settings_say(self, url, conf, completed):
+        assert self.connection(url, **conf).as_uri(include_password=True) == completed
+
+    @pytest.mark.parametrize(
+        "url,given,expected",
+        [
+            (
+                "amqp://h//",
+                {"ca_certs": "/ca", "server_hostname": None},
+                {"ssl": {"ca_certs": "/ca", "server_hostname": None}},
+            ),
+            ("redis://h/1", {"ssl_ca_certs": "/ca"}, {"ssl_ca_certs": "/ca"}),
+        ],
+    )
+    def test_the_options_for_tls_reach_the_transport(self, url, given, expected):
+        assert self.connection(url, broker_use_ssl=given, broker_heartbeat=0)._transport_options == expected
+
+    @pytest.mark.parametrize(
+        "scheme,conf,message",
+        [
+            ("amqp", {"broker_use_ssl": {"ca_certs": "/ca", "ciphers": "x"}}, "cannot use: ciphers"),
+            ("amqp", {"broker_login_method": "AMQPLAIN"}, "not AMQPLAIN"),
+            ("postgresql", {"broker_use_ssl": True}, "not for postgresql"),
+        ],
+    )
+    def test_what_would_be_dropped_is_refused_without_showing_the_password(self, scheme, conf, message):
+        with pytest.raises(ImproperlyConfigured, match=message) as refused:
+            self.connection(f"{scheme}://u:s3cret@h/v", **conf)
+
+        assert "s3cret" not in str(refused.value)

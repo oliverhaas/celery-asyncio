@@ -15,6 +15,43 @@ app.config_from_object({
 })
 ```
 
+The environment variable `CELERY_BROKER_URL` wins over all of this, also over
+`Celery(broker=...)`. `CELERY_RESULT_BACKEND` does the same for the results.
+
+### Login and TLS
+
+The URL can hold the login and the TLS files. Quote special characters in it,
+for example `/` as `%2F`:
+
+```python
+# RabbitMQ
+broker_url = "amqps://user:p%2Fw@rabbit:5671/vhost?cafile=/etc/ssl/ca.pem"
+
+# Valkey or Redis
+broker_url = "valkeys://user:p%2Fw@valkey:6379/0?ssl_ca_certs=/etc/ssl/ca.pem"
+```
+
+Or keep them apart. The URL wins over these settings where it says the same:
+
+```python
+broker_url = "amqp://rabbit"
+broker_user = "user"
+broker_password = "p/w"
+broker_vhost = "vhost"
+broker_use_ssl = {"ca_certs": "/etc/ssl/ca.pem"}
+```
+
+`broker_use_ssl` is `True` for the certificates of the system, or a dict:
+
+| Broker | Keys |
+|--------|------|
+| RabbitMQ | `ca_certs`, `certfile`, `keyfile`, `cert_reqs`. An `ssl.SSLContext` works too |
+| Valkey, Redis | `ssl_ca_certs`, `ssl_certfile`, `ssl_keyfile`, `ssl_cert_reqs` and the other `ssl_` arguments of the client library |
+
+For a login with a client certificate on RabbitMQ, set
+`broker_login_method = "EXTERNAL"`. For PostgreSQL, TLS is part of the URL, such
+as `?sslmode=verify-full`.
+
 ### PostgreSQL
 
 A project that already runs PostgreSQL can use it as the broker and run no
