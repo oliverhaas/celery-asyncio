@@ -5,6 +5,7 @@
 import os
 import platform as _platform
 import re
+import ssl
 import warnings
 from collections import namedtuple
 from collections.abc import Mapping
@@ -12,7 +13,7 @@ from copy import deepcopy
 from types import ModuleType
 from urllib.parse import urlsplit
 
-from kombu.utils.url import as_url, maybe_sanitize_url, safequote, url_to_parts
+from kombu.utils.url import _NEXT_URL, as_url, maybe_sanitize_url, safequote, url_to_parts
 
 from celery.exceptions import CeleryWarning, ImproperlyConfigured
 from celery.platforms import pyimplementation
@@ -84,6 +85,11 @@ celery-asyncio does not have these settings of Celery, they do nothing:
 
 See "Removed settings" in the migration guide."""
 
+E_SEVERAL_BROKERS = """\
+`broker_use_ssl`, `broker_user`, `broker_password` and the like cannot be used with several broker URLs. \
+Write the login and the TLS into each URL, such as `amqps://user:password@host/vhost`.\
+"""
+
 E_TLS_NOT_SUPPORTED = """\
 `broker_use_ssl` works for RabbitMQ, Redis and Valkey, not for {url}\
 """
@@ -93,6 +99,16 @@ E_TLS_OPTIONS = """\
 Remove them, or set `broker_use_ssl` to an `ssl.SSLContext` that has them.\
 """
 
+E_TLS_SERVER_HOSTNAME = """\
+`broker_use_ssl` cannot set `server_hostname` for RabbitMQ, where the certificate has to be for the host in the URL. \
+Remove it, and use the name in the certificate as the host in `broker_url`.\
+"""
+
+E_TLS_CONTEXT = """\
+`broker_use_ssl` can be an `ssl.SSLContext` only for RabbitMQ. \
+For Redis and Valkey set a dict, such as `{'ssl_ca_certs': '/path/to/ca.pem'}`.\
+"""
+
 E_LOGIN_METHOD = """\
 `broker_login_method` has to be PLAIN or EXTERNAL, not {method}. \
 Remove it to log in with the user and the password in `broker_url = '{url}'`.\
@@ -100,6 +116,9 @@ Remove it to log in with the user and the password in `broker_url = '{url}'`.\
 
 #: How the URL asks for TLS.
 TLS_SCHEMES = {"amqp": "amqps", "redis": "rediss", "valkey": "valkeys"}
+
+#: How ``result_backend`` starts, where that is not the prefix of the removed settings of the backend.
+_REMOVED_BACKENDS = {"database": ("db", "database"), "gcs": "gs"}
 
 #: The options in ``broker_use_ssl`` that ``kombu.transport.amqp`` knows.
 AMQP_TLS_OPTIONS = {"ca_certs", "cafile", "capath", "cadata", "certfile", "keyfile", "cert_reqs"}
@@ -322,12 +341,22 @@ def detect_settings(conf, preconf=None, ignore_keys=None, prefix=None, all_keys=
     )
 
 
+def _is_in_use(name, conf):
+    """Whether Celery would read the removed setting `name`. ``s3_bucket`` and its like can belong to something else."""
+    namespace = name.partition("_")[0]
+    if namespace in {"broker", "result", "worker"}:
+        return True
+    if namespace == "security":
+        return conf.task_serializer == "auth"
+    return str(conf.result_backend or "").startswith(_REMOVED_BACKENDS.get(namespace, namespace))
+
+
 def warn_removed_settings(conf):
     """Name the settings of Celery in `conf` that do not exist here, all of them in one warning."""
     given = conf.without_defaults()
     found = {}
     for name, (old_name, instead) in REMOVED_SETTINGS.items():
-        spellings = given._to_keys(name)
+        spellings = given._to_keys(name) if conf.prefix or _is_in_use(name, conf) else ()
         # With a namespace old names are not read. S3_BUCKET and its like can belong to something else than Celery.
         if not conf.prefix and old_name.startswith(("CELERY", "BROKER")):
             spellings += (old_name,)
@@ -343,16 +372,39 @@ def warn_removed_settings(conf):
 def complete_broker_url(url, conf):
     """Return `url` with what only the settings say about the broker, and the transport options for its TLS.
 
-    The URL wins over ``broker_transport``, ``broker_user`` and their like, as in Celery.
+    The URL wins over the settings. In Celery ``broker_transport`` wins over the URL.
     """
-    if not url or not isinstance(url, str):
+    if not url:
         return url, {}
+    use_ssl, method = conf.broker_use_ssl, (conf.broker_login_method or "PLAIN").upper()
+    login = (conf.broker_user, conf.broker_password, conf.broker_port, conf.broker_vhost)
+    is_complete = not (use_ssl or method != "PLAIN" or any(login))
+    urls = [part for text in ([url] if isinstance(url, str) else url) for part in _NEXT_URL.split(text)]
+    if len(urls) > 1:
+        # The others would be used without the login, and without TLS.
+        if not is_complete:
+            raise ImproperlyConfigured(E_SEVERAL_BROKERS)
+        return url, {}
+
+    [url] = urls
     if "://" not in url:
         url = f"{conf.broker_transport or 'amqp'}://{url}"
     scheme, _, rest = url.partition("://")
-    use_ssl, method = conf.broker_use_ssl, (conf.broker_login_method or "PLAIN").upper()
-    login = (conf.broker_user, conf.broker_password, conf.broker_port, conf.broker_vhost)
-    if scheme in {"memory", "filesystem"} or not (use_ssl or method != "PLAIN" or any(login)):
+    if scheme in {"memory", "filesystem"} or is_complete:
+        return url, {}
+
+    options = {}
+    if use_ssl:
+        scheme = TLS_SCHEMES.get(scheme, scheme)
+        if scheme not in TLS_SCHEMES.values():
+            raise ImproperlyConfigured(E_TLS_NOT_SUPPORTED.format(url=maybe_sanitize_url(url)))
+        if isinstance(use_ssl, ssl.SSLContext) and scheme != "amqps":
+            raise ImproperlyConfigured(E_TLS_CONTEXT)
+        # Any other true value asks for TLS with the defaults, as `True` does.
+        if isinstance(use_ssl, Mapping | ssl.SSLContext):
+            options = {"ssl": use_ssl} if scheme == "amqps" else dict(use_ssl)
+    if scheme not in {*TLS_SCHEMES, *TLS_SCHEMES.values()}:
+        # PostgreSQL reads its URL itself, which can name several hosts and ports.
         return url, {}
 
     user, password, port, vhost = login
@@ -360,17 +412,11 @@ def complete_broker_url(url, conf):
     # As they were written: unquoted, the vhost ``%2Fa`` cannot be told from ``/a``.
     _, _, path, query, _ = urlsplit("http://" + rest)
     path = path.removeprefix("/") or safequote(str(vhost or ""))
-
-    options = {}
-    if use_ssl:
-        scheme = TLS_SCHEMES.get(scheme, scheme)
-        if scheme not in TLS_SCHEMES.values():
-            raise ImproperlyConfigured(E_TLS_NOT_SUPPORTED.format(url=maybe_sanitize_url(url)))
-        if use_ssl is not True:
-            options = {"ssl": use_ssl} if scheme == "amqps" else dict(use_ssl)
     if scheme in {"amqp", "amqps"}:
         if isinstance(use_ssl, Mapping):
             unknown = {key for key, value in use_ssl.items() if value is not None} - AMQP_TLS_OPTIONS
+            if "server_hostname" in unknown:
+                raise ImproperlyConfigured(E_TLS_SERVER_HOSTNAME)
             if unknown:
                 raise ImproperlyConfigured(E_TLS_OPTIONS.format(options=", ".join(sorted(unknown))))
         if method == "EXTERNAL":
@@ -481,9 +527,9 @@ def bugreport(app):
 
     try:
         transport = app.connection().info()["transport"]
-    except ValueError as exc:
-        # A broker URL that no transport can serve belongs in the report,
-        # not behind it: this is what people run when it does not work.
+    except (ValueError, ImproperlyConfigured) as exc:
+        # A broker that cannot be used belongs in the report, not behind it:
+        # this is what people run when it does not work.
         transport = f"unusable ({exc})"
 
     return BUGREPORT_INFO.format(

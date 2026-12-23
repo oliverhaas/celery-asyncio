@@ -1590,7 +1590,6 @@ class Celery:
         pending_def = self._pending_defaults
         while pending_def:
             self._conf.add_defaults(maybe_evaluate(pending_def.popleft()()))
-        warn_removed_settings(self._conf)
 
         # load lazy periodic tasks
         pending_beat = self._pending_periodic_tasks
@@ -1599,6 +1598,8 @@ class Celery:
             self._add_periodic_task(*periodic_task_args, **periodic_task_kwargs)
 
         self.on_after_configure.send(sender=self, source=self._conf)
+        # Last, as a warning can be an error.
+        warn_removed_settings(self._conf)
         return self._conf
 
     def signature(self, *args, **kwargs):

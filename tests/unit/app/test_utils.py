@@ -1,7 +1,9 @@
+import ssl
 import warnings
 from collections.abc import Mapping, MutableMapping
 from copy import copy
 from operator import delitem, methodcaller
+from unittest.mock import Mock
 
 import pytest
 
@@ -156,6 +158,11 @@ class test_bugreport:
 
         assert "transport:unusable" in bugreport(self.app)
 
+    def test_reports_a_login_that_the_broker_does_not_take(self):
+        self.app.conf.update(broker_url="amqp://localhost", broker_login_method="AMQPLAIN")
+
+        assert "transport:unusable (`broker_login_method`" in bugreport(self.app)
+
     @pytest.mark.parametrize(
         "url,shown",
         [
@@ -191,16 +198,17 @@ class test_bugreport:
 
 class test_removed_settings:
     @pytest.mark.parametrize(
-        "namespace,config",
+        "namespace,config,used",
         [
-            (None, {"broker_pool_limit": 1, "s3_bucket": "b"}),
-            ("CELERY", {"CELERY_BROKER_POOL_LIMIT": 1, "CELERY_S3_BUCKET": "b"}),
+            (None, {"broker_pool_limit": 1, "s3_bucket": "b"}, {"result_backend": "s3"}),
+            (None, {"database_url": "u", "security_key": "k"}, {"result_backend": "db+u", "task_serializer": "auth"}),
+            ("CELERY", {"CELERY_BROKER_POOL_LIMIT": 1, "CELERY_S3_BUCKET": "b"}, {}),
         ],
     )
-    def test_one_warning_names_all_of_them(self, namespace, config):
+    def test_one_warning_names_all_of_them(self, namespace, config, used):
         with self.Celery(set_as_current=False) as app:
             app.config_from_object(config, namespace=namespace)
-            app.conf.worker_lost_wait = 3
+            app.conf.update(used, worker_lost_wait=3)
 
             with pytest.warns(CeleryWarning) as heard:
                 app.conf.finalize()
@@ -214,6 +222,7 @@ class test_removed_settings:
         "namespace,config",
         [
             (None, {"own_setting": 1, "broker_pool_limit": None, "broker_transport_options": {}}),
+            (None, {"database_url": "u", "s3_bucket": "b", "security_key": "k"}),
             ("CELERY", {"S3_BUCKET": "b", "BROKER_POOL_LIMIT": 1, "CELERY_OWN_SETTING": 1}),
         ],
     )
@@ -222,6 +231,20 @@ class test_removed_settings:
             warnings.simplefilter("error")
             app.config_from_object(config, namespace=namespace)
             app.conf.finalize()
+
+    def test_the_app_is_ready_when_the_warning_is_an_error(self):
+        configured = Mock()
+        with self.Celery(set_as_current=False) as app, warnings.catch_warnings():
+            warnings.simplefilter("error")
+            app.on_after_configure.connect(configured)
+            app.add_periodic_task(5.0, app.signature("t"), name="often")
+            app.conf.broker_pool_limit = 1
+
+            with pytest.raises(CeleryWarning):
+                app.conf.finalize()
+
+            assert "often" in app.conf.beat_schedule
+        configured.assert_called_once()
 
 
 class test_broker_settings:
@@ -233,11 +256,20 @@ class test_broker_settings:
     @pytest.mark.parametrize(
         "url,conf,completed",
         [
-            ("amqp://h", {"broker_vhost": "/a"}, "amqp://h/%2Fa"),
-            ("amqp://u:p@h/%2Fa", {"broker_user": "x", "broker_port": 1}, "amqp://u:p@h:1/%2Fa"),
+            (
+                "amqp://h",
+                {"broker_user": "u", "broker_password": "p/w", "broker_port": 1, "broker_vhost": "/a"},
+                "amqp://u:p%2Fw@h:1/%2Fa",
+            ),
+            (
+                "amqp://u:p@h:2/%2Fa",
+                {"broker_user": "x", "broker_password": "x", "broker_port": 1, "broker_vhost": "x"},
+                "amqp://u:p@h:2/%2Fa",
+            ),
             ("amqp://h//?name=n", {"broker_login_method": "external"}, "amqp://h//?name=n&auth=EXTERNAL"),
             ("amqp://h//", {"broker_use_ssl": True}, "amqps://h//"),
-            ("valkey://h/1", {"broker_use_ssl": True}, "valkeys://h/1"),
+            ("valkey://h/1", {"broker_use_ssl": "true"}, "valkeys://h/1"),
+            ("postgresql://u:p@h1:5,h2:5/d", {"broker_user": "x"}, "postgresql://u:p@h1:5,h2:5/d"),
             ("memory://", {"broker_use_ssl": True, "broker_user": "u"}, "memory://"),
         ],
     )
@@ -252,7 +284,9 @@ class test_broker_settings:
                 {"ca_certs": "/ca", "server_hostname": None},
                 {"ssl": {"ca_certs": "/ca", "server_hostname": None}},
             ),
+            ("amqp://h//", 1, {}),
             ("redis://h/1", {"ssl_ca_certs": "/ca"}, {"ssl_ca_certs": "/ca"}),
+            ("redis://h/1", 1, {}),
         ],
     )
     def test_the_options_for_tls_reach_the_transport(self, url, given, expected):
@@ -262,6 +296,8 @@ class test_broker_settings:
         "scheme,conf,message",
         [
             ("amqp", {"broker_use_ssl": {"ca_certs": "/ca", "ciphers": "x"}}, "cannot use: ciphers"),
+            ("amqp", {"broker_use_ssl": {"server_hostname": "n"}}, "name in the certificate as the host"),
+            ("redis", {"broker_use_ssl": ssl.create_default_context()}, "only for RabbitMQ"),
             ("amqp", {"broker_login_method": "AMQPLAIN"}, "not AMQPLAIN"),
             ("postgresql", {"broker_use_ssl": True}, "not for postgresql"),
         ],
@@ -271,3 +307,9 @@ class test_broker_settings:
             self.connection(f"{scheme}://u:s3cret@h/v", **conf)
 
         assert "s3cret" not in str(refused.value)
+
+    @pytest.mark.parametrize("urls", ["amqp://a//;amqp://b//", ["amqp://a//", "amqp://b//"]])
+    @pytest.mark.parametrize("conf", [{"broker_use_ssl": True}, {"broker_password": "s3cret"}])
+    def test_several_brokers_are_not_used_without_the_login_and_the_tls(self, urls, conf):
+        with pytest.raises(ImproperlyConfigured, match="several broker URLs"):
+            self.connection(urls, **conf)
