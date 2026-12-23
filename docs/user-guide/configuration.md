@@ -299,8 +299,8 @@ the number of threads.
 | `result_failure_expires` | `result_expires` | Seconds, or a `timedelta`, a result in the `FAILURE` state is kept |
 | `result_chord_expires` | `result_expires` | Seconds, or a `timedelta`, a chord's bookkeeping is kept after the chord starts or one of its header tasks finishes |
 
-A value of 0 means never. `result_failure_expires` keeps failures longer, or
-shorter, than other results.
+A value of 0 means never, and a value below one second counts as one second.
+`result_failure_expires` keeps failures longer, or shorter, than other results.
 
 A chord whose bookkeeping expires before its next header task finishes never
 runs its body, so set `result_chord_expires` longer than the slowest header

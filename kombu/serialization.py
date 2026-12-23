@@ -344,8 +344,15 @@ def register_yaml():
         registry.register("yaml", None, not_available, "application/x-yaml")
 
 
+class _Unpickler(pickle.Unpickler):
+    """Finds the exceptions that Celery 5.x takes from billiard, which is not installed here."""
+
+    def find_class(self, module, name):
+        return super().find_class("celery.exceptions" if module == "billiard.exceptions" else module, name)
+
+
 def unpickle(s):
-    return pickle_loads(str_to_bytes(s))
+    return _Unpickler(BytesIO(str_to_bytes(s))).load()
 
 
 def register_pickle():

@@ -196,7 +196,7 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     Supports both valkey-py and redis-py client libraries.
 
     It makes use of the following commands:
-    GET, MGET, DEL, INCRBY, EXPIRE, SET, SETEX
+    GET, MGET, DEL, INCRBY, EXPIRE, SET, SETEX, PUBLISH
     """
 
     #: Valkey/Redis client module (set per-instance from URL).
@@ -222,7 +222,9 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     #: states. With n > 0 the write must not overwrite them; with n < 0 it can
     #: overwrite only them. A missing key is always written. Per key it returns
     #: the stored state that kept the write out, nil after a SET, or the error of
-    #: its GET or SET. JSON only (cjson).
+    #: its GET or SET. JSON only (cjson). Classic Celery clients wait for the
+    #: message on the channel of the key; nothing here does, so a user without
+    #: the right to publish still stores results.
     _STORE_RESULTS_LUA = """\
 local won = {}
 local a = 1
@@ -262,6 +264,8 @@ for i = 1, #KEYS do
         end
         if reply.err then
             status = reply
+        else
+            redis.pcall('PUBLISH', KEYS[i], ARGV[a])
         end
     end
     won[i] = status
@@ -689,23 +693,25 @@ end
         return self.prepare_expires(self._failure_expires, type=int)
 
     def _set_with_state(self, key, value, state):
-        if state == states.FAILURE:
-            return self.set(key, value, expires=self.failure_expires)
-        return self.set(key, value)
+        value_expires = self.failure_expires if state == states.FAILURE else None
+        return self.set(key, value, expires=value_expires, publish=True)
 
-    def set(self, key, value, expires=None, **retry_policy):
+    def set(self, key, value, expires=None, publish=False, **retry_policy):
         if isinstance(value, str) and len(value) > self._MAX_STR_VALUE_SIZE:
             raise BackendStoreError("value too large for Redis backend")
 
-        return self.ensure(self._set, (key, value, expires), **retry_policy)
+        return self.ensure(self._set, (key, value, expires, publish), **retry_policy)
 
-    def _set(self, key, value, expires=None):
+    def _set(self, key, value, expires=None, publish=False):
         if expires is None:
             expires = self.expires
-        if expires:
-            self.client.setex(key, expires, value)
-        else:
-            self.client.set(key, value)
+        if not publish:
+            self.client.set(key, value, ex=expires or None)
+            return
+        # As in the store script: classic clients wait for the message, and it may be refused.
+        with self.client.pipeline(transaction=False) as pipe:
+            pipe.set(key, value, ex=expires or None).publish(key, value)
+            self._raise_failed_write(pipe.execute(raise_on_error=False)[0])
 
     @cached_property
     def _store_result_script(self):
@@ -780,11 +786,13 @@ end
 
     @staticmethod
     def _log_dropped_write(task_id, existing, state):
-        if state == states.REVOKED:
+        if state in (states.REVOKED, states.RETRY):
             # Expected: every worker the revoke reaches records it, and it can
             # arrive after the task finished; see states_not_to_overwrite().
+            # The next run of a task can finish before this one has stored its retry.
             logger.debug(
-                "Ignored a revoke of task %s, which is already %s",
+                "Ignored the state %s of task %s, which is already %s",
+                state,
                 bytes_to_str(task_id),
                 bytes_to_str(existing),
             )
@@ -1233,14 +1241,16 @@ end
         # For async, we don't use retry_over_time - caller should handle retries
         await self._aset(key, value, expires)
 
-    async def _aset(self, key, value, expires=None):
+    async def _aset(self, key, value, expires=None, publish=False):
         """Async version of _set."""
         if expires is None:
             expires = self.expires
-        if expires:
-            await self.async_client.setex(key, expires, value)
-        else:
-            await self.async_client.set(key, value)
+        if not publish:
+            await self.async_client.set(key, value, ex=expires or None)
+            return
+        async with self.async_client.pipeline(transaction=False) as pipe:
+            pipe.set(key, value, ex=expires or None).publish(key, value)
+            self._raise_failed_write((await pipe.execute(raise_on_error=False))[0])
 
     @property
     def _astore_result_script(self):
@@ -1398,9 +1408,8 @@ end
 
     async def _aset_with_state(self, key, value, state):
         """Async version of _set_with_state using native async Redis client."""
-        if state == states.FAILURE:
-            return await self._aset(key, value, self.failure_expires)
-        return await self._aset(key, value)
+        value_expires = self.failure_expires if state == states.FAILURE else None
+        return await self._aset(key, value, value_expires, publish=True)
 
     def __reduce__(self, args=(), kwargs=None):
         kwargs = {} if not kwargs else kwargs

@@ -1,6 +1,8 @@
 import asyncio
 import builtins
 import copy
+import json
+import pickle
 import re
 import time
 from contextlib import contextmanager
@@ -443,6 +445,21 @@ class test_prepare_exception:
         assert str(stored) == "Dependency x raised"
         assert stored.__cause__.args == cause.args
         assert isinstance(stored.__cause__, KeyError) or type(stored.__cause__).__name__ == type(cause).__name__
+
+    @pytest.mark.parametrize("serializer", ["json", "pickle"])
+    @pytest.mark.parametrize("name", ["SoftTimeLimitExceeded", "TimeLimitExceeded", "WorkerLostError", "Terminated"])
+    def test_a_failure_that_celery_5_stored_with_a_billiard_exception(self, serializer, name):
+        b = KVBackend(self.app, serializer=serializer)
+        exc_type = getattr(celery.exceptions, name)
+        error = {"exc_type": name, "exc_module": "billiard.exceptions", "exc_message": [3]}
+        meta = {"status": states.FAILURE, "result": exc_type(3) if serializer == "pickle" else error}
+        pickled = pickle.dumps(meta, protocol=2).replace(b"ccelery.exceptions\n", b"cbilliard.exceptions\n")
+        b.db[b.get_key_for_task("t")] = pickled if serializer == "pickle" else json.dumps(meta)
+
+        stored = b.get_result("t")
+
+        assert type(stored) is exc_type
+        assert stored.args == (3,)
 
     def test_unicode_message(self):
         message = "\u03ac"

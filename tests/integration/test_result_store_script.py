@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 
 import pytest
 
@@ -89,6 +90,24 @@ class test_store_result_script:
         assert backend.get_state(started) == states.STARTED
         assert backend.get_state(unstarted) == states.REVOKED
         assert backend.get_result(done) == 1
+
+    @pytest.mark.parametrize("serializer", ["json", "pickle"])
+    async def test_a_stored_result_is_published_for_clients_of_classic_celery(self, backend, task_ids, serializer):
+        b = type(backend)(app=backend.app, url=backend.url, serializer=serializer)
+        keys = [b.get_key_for_task(task_id) for task_id in task_ids[:2]]
+        published = {}
+        with b.client.pubsub(ignore_subscribe_messages=True) as listener:
+            listener.subscribe(*keys)
+            b.store_result(task_ids[0], 1, states.SUCCESS)
+            await b.astore_result(task_ids[1], 2, states.SUCCESS)
+            await b.async_client.aclose(close_connection_pool=True)
+            deadline = time.monotonic() + 10
+            while len(published) < len(keys) and time.monotonic() < deadline:
+                message = listener.get_message(timeout=1)
+                if message:
+                    published[message["channel"]] = message["data"]
+
+        assert published == {key: b.get(key) for key in keys}
 
 
 def test_the_dispatch_of_a_chord_waits_for_the_claim_of_a_dead_worker(backend):

@@ -313,6 +313,16 @@ result = await add.adelay(2, 3)
 await result.aget(timeout=10)
 ```
 
+With results on Redis, clients of Celery 5.x and celery-asyncio can wait for the
+results that workers of the other version store.
+
+!!! warning "Chords while both versions run"
+
+    With results on Redis, all header tasks of a chord have to run on workers of
+    one version, because each version counts the finished tasks in its own way.
+    A chord whose header tasks run on both never starts its body. Give each
+    version its own queues while you move the workers.
+
 ## Behaviour that differs
 
 ### Tasks and results
@@ -350,8 +360,7 @@ await result.aget(timeout=10)
   the options from `chunks(...).set()` are used
 - `group.apply_async(link_error=...)` works, `chord.stamp(key="value")` also
   stamps the body, and a chord with an empty header waits for its `countdown`
-- The messages of a chord also hold `chord_size`. Celery reads this key too, so
-  workers of both versions can share a chord
+- The messages of a chord also hold `chord_size`. Celery reads this key too
 - `fallback_chord_unlock()` of a result backend takes `countdown` as one of its
   `**kwargs` and passes it on
 

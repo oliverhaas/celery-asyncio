@@ -713,6 +713,9 @@ class Backend:
                 ) from e
 
         exc_module = exc.get("exc_module")
+        if exc_module == "billiard.exceptions":
+            # Celery 5.x stores its time limits and lost workers under this name.
+            exc_module = celery.exceptions.__name__
         try:
             exc_type = exc["exc_type"]
         except KeyError as e:
@@ -823,7 +826,8 @@ class Backend:
         if isinstance(value, timedelta):
             value = value.total_seconds()
         if value is not None and type:
-            return type(value)
+            # Backends take 0 for a result that never expires.
+            return type(value) or type(float(value) > 0)
         return value
 
     def encode_result(self, result, state):

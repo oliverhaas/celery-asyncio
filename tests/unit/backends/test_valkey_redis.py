@@ -70,7 +70,7 @@ class Pipeline:
     def __exit__(self, type, value, traceback):
         pass
 
-    def execute(self):
+    def execute(self, raise_on_error=True):
         return [step(*a, **kw) for step, a, kw in self.steps]
 
 
@@ -93,9 +93,8 @@ class Redis(conftest.MockCallbacks):
     def mget(self, keys):
         return [self.get(key) for key in keys]
 
-    def setex(self, key, expires, value):
-        self.set(key, value)
-        self.expire(key, expires)
+    def publish(self, channel, message):
+        return 0
 
     def set(self, key, value, nx=False, ex=None):
         if nx and key in self.keyspace:
@@ -146,10 +145,7 @@ class Redis(conftest.MockCallbacks):
                 if status is not None and (status in listed) != only:
                     won.append(status.encode())
                     continue
-                if expires:
-                    self.setex(key, expires, payload)
-                else:
-                    self.set(key, payload)
+                self.set(key, payload, ex=expires or None)
                 won.append(None)
             return won
 
@@ -199,7 +195,7 @@ class Redis(conftest.MockCallbacks):
         self.expiry[claim_key] = done_expires
         return 1
 
-    def pipeline(self):
+    def pipeline(self, transaction=True):
         return self.Pipeline(self)
 
     def _get_unsorted_list(self, key):
@@ -1090,7 +1086,7 @@ class test_RedisBackend(basetest_RedisBackend):
         b = self.Backend("redis://", app=self.app)
         gid = uuid()
         b.set_chord_size(gid, 10)
-        b.client.set.assert_called_with(b.get_key_for_group(gid, ".s"), 10)
+        b.client.set.assert_called_with(b.get_key_for_group(gid, ".s"), 10, ex=b.expires)
 
     def test_expires_is_None(self):
         b = self.Backend(expires=None, app=self.app)
@@ -1119,15 +1115,11 @@ class test_RedisBackend(basetest_RedisBackend):
         self.b.forget(tid)
         assert self.b.get_state(tid) == states.PENDING
 
-    def test_set_expires(self):
-        self.b = self.Backend(expires=512, app=self.app)
-        tid = uuid()
-        key = self.b.get_key_for_task(tid)
-        self.b.store_result(tid, 42, states.SUCCESS)
-        self.b.client.expire.assert_called_with(
-            key,
-            512,
-        )
+    @pytest.mark.parametrize(("expires", "ttl"), [(512, 512), (0.4, 1), (timedelta(milliseconds=400), 1)])
+    def test_set_expires(self, expires, ttl):
+        self.b = self.Backend(expires=expires, app=self.app)
+        self.b.store_result("t", 42, states.SUCCESS)
+        assert self.b.client.expiry[self.b.get_key_for_task("t")] == ttl
 
     def test_set_raises_error_on_large_value(self):
         with pytest.raises(BackendStoreError):
@@ -1401,7 +1393,7 @@ class _AsyncPipeline:
     async def __aexit__(self, *exc):
         return None
 
-    async def execute(self):
+    async def execute(self, raise_on_error=True):
         results = []
         for step, a, kw in self.steps:
             r = step(*a, **kw)
@@ -1433,15 +1425,10 @@ class _AsyncRedis:
         return [self.keyspace.get(key) for key in keys]
 
     async def set(self, key, value, nx=False, ex=None):
-        if nx and key in self.keyspace:
-            return None
-        self.keyspace[key] = value
-        return True
+        return self.sync_client.set(key, value, nx=nx, ex=ex)
 
-    async def setex(self, key, expires, value):
-        self.keyspace[key] = value
-        self.sync_client.expiry[key] = expires
-        return True
+    async def publish(self, channel, message):
+        return 0
 
     async def expire(self, key, value):
         self.sync_client.expiry[key] = value
@@ -1471,7 +1458,7 @@ class _AsyncRedis:
 
         return run_async
 
-    def pipeline(self):
+    def pipeline(self, transaction=True):
         return _AsyncPipeline(self)
 
 
@@ -1784,16 +1771,21 @@ class test_RedisBackend_store_result(basetest_RedisBackend):
         assert f"Dropped duplicate result write for task {task_id}" in caplog.text
 
     @pytest.mark.parametrize(
-        ("state", "result"), [(states.SUCCESS, "done"), (states.REVOKED, TaskRevokedError("first revoke"))]
+        ("state", "result", "late", "late_state"),
+        [
+            (states.SUCCESS, "done", TaskRevokedError("late"), states.REVOKED),
+            (states.REVOKED, TaskRevokedError("first revoke"), TaskRevokedError("late"), states.REVOKED),
+            (states.SUCCESS, "second run", KeyError("first run"), states.RETRY),
+        ],
     )
-    def test_a_revoke_dropped_by_the_script_is_not_an_error(self, state, result, caplog):
+    def test_an_expected_write_dropped_by_the_script_is_not_an_error(self, state, result, late, late_state, caplog):
         task_id = uuid()
         self.b.store_result(task_id, result, state)
         with caplog.at_level(logging.DEBUG, logger="celery.backends.valkey_redis"):
-            self.b.store_result(task_id, TaskRevokedError("late"), states.REVOKED)
+            self.b.store_result(task_id, late, late_state)
 
         assert [r.levelno for r in caplog.records] == [logging.DEBUG]
-        assert f"Ignored a revoke of task {task_id}, which is already {state}" in caplog.text
+        assert f"Ignored the state {late_state} of task {task_id}, which is already {state}" in caplog.text
         assert self.b.get_task_meta(task_id, cache=False)["status"] == state
 
     @pytest.mark.parametrize(
