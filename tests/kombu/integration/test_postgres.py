@@ -228,6 +228,15 @@ class TestPublishConsume:
 
         assert sorted(bodies) == list(range(8))
 
+    async def test_a_queue_name_too_long_for_a_notification_does_not_disturb_other_queues(self, connect, prefix):
+        conn = await connect()
+        async with conn.Producer(auto_declare=False) as producer:
+            await producer.publish(1, exchange="", routing_key="x" * 8100)
+
+        await publish(conn, direct_queue(), 2)
+
+        assert rows(prefix, "queue = 'q'") == 1
+
     async def test_a_channel_without_a_prefetch_limit_receives_all_messages_before_an_ack(self, connect):
         conn = await connect(synchronous_commit="off")
         queue = direct_queue()

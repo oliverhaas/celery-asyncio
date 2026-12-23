@@ -299,7 +299,7 @@ class AsyncPool(AsyncConnectionPool[AsyncConnection]):
             try:
                 async with self.connection(answer_timeout=self._connect_timeout) as conn:
                     await conn.execute(_NOTIFY, (list(channels), list(batch_payloads)))
-            except CONNECTION_ERRORS as exc:
+            except Exception as exc:
                 _log_lost_notification(exc)
             except BaseException:
                 self._notifications |= batch
@@ -375,7 +375,7 @@ class SyncPool(ConnectionPool[SyncConnection]):
         try:
             with self.connection() as conn:
                 conn.execute(_NOTIFY, ([channel], [payload]))
-        except CONNECTION_ERRORS as exc:
+        except Exception as exc:
             _log_lost_notification(exc)
 
 
