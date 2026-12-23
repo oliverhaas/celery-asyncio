@@ -354,16 +354,17 @@ class test_Request(RequestCase):
             expired=False,
         )
 
-    def test_on_failure_propagates_MemoryError(self):
-        einfo = None
+    def test_an_acks_late_task_that_runs_out_of_memory_is_acknowledged(self):
         try:
             raise MemoryError()
         except MemoryError:
             einfo = ExceptionInfo(internal=True)
-        assert einfo is not None
+        self.add.acks_late = True
         req = self.get_request(self.add.s(2, 2))
-        with pytest.raises(MemoryError):
-            req.on_failure(einfo)
+
+        req.on_failure(einfo)
+
+        req.on_ack.assert_called_with(req_logger, req.connection_errors)
 
     def test_on_failure_Ignore_acknowledges(self):
         einfo = None

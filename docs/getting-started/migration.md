@@ -364,6 +364,8 @@ await result.aget(timeout=10)
   not in the threads of the sync tasks. Code that opens one global connection
   there runs `worker_loop_workers` times, so open it in `worker_init`, and use a
   client that threads can share
+- An `acks_late` task that raises `MemoryError` fails and is acknowledged. Celery
+  stops the worker and leaves the message for the next one
 - A task that raises `CancelledError` fails with `WorkerLostError`. In Celery it
   fails with the `CancelledError`
 - `celery purge` has a space after `WARNING:`, and

@@ -769,8 +769,6 @@ class Request:
                 # would not have had time to write the result.
                 self._announce_revoked("terminated", True, str(exc), False)
             return None
-        elif isinstance(exc, MemoryError):
-            raise MemoryError(f"Process got: {exc}")
         elif isinstance(exc, Reject):
             if not exc.requeue:
                 # Nobody will run this task again, so a PENDING result is one
