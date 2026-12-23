@@ -55,6 +55,7 @@ def _make_transport(**opts) -> Transport:
     transport._client.register_script.return_value = AsyncMock(return_value=0)
     transport._subclient = MagicMock()
     transport._channels = []
+    transport._exchanges = {}
     transport._connected = True
     transport._db = "0"
     transport._lock = asyncio.Lock()
@@ -354,59 +355,6 @@ class TestQueueOps:
             "_kombu.binding.ex1",
             BINDING_SEP.join(["rk1", "rk1", "q1"]),
         )
-
-    async def test_queue_purge_cleans_hashes(self):
-        ch = _make_channel()
-        ch.client.zcard = AsyncMock(return_value=2)
-        ch.client.zrange = AsyncMock(
-            side_effect=[
-                [b"tag1", b"tag2"],  # queue tags
-                [b"tag1", b"tag3"],  # index tags (tag3 is extra)
-            ],
-        )
-        mock_pipe = AsyncMock()
-        mock_pipe.delete = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-        size = await ch.queue_purge("myqueue")
-        assert size == 2
-        # Should have called delete for queue, index, and each tag's message hash
-        assert mock_pipe.delete.call_count >= 4  # queue, index, tag1, tag2, tag3
-
-    async def test_queue_delete_cleans_hashes(self):
-        ch = _make_channel()
-        ch.client.zcard = AsyncMock(return_value=1)
-        ch.client.zrange = AsyncMock(
-            side_effect=[
-                [b"tag1"],  # queue tags
-                [b"tag1"],  # index tags (same)
-            ],
-        )
-
-        mock_pipe = AsyncMock()
-        mock_pipe.delete = AsyncMock()
-        mock_pipe.execute = AsyncMock()
-
-        class PipeCtx:
-            async def __aenter__(self):
-                return mock_pipe
-
-            async def __aexit__(self, *a):
-                pass
-
-        ch.client.pipeline = MagicMock(return_value=PipeCtx())
-        size = await ch.queue_delete("myqueue")
-        assert size == 1
-        # queue_key, index_key, message:tag1 = 3 delete calls
-        assert mock_pipe.delete.call_count == 3
 
     async def test_queue_delete_if_empty(self):
         ch = _make_channel()
@@ -864,15 +812,6 @@ class TestClose:
         # Only tag1 should be requeued, not ftag1
         ch._requeue_by_tag.assert_called_once()
 
-    async def test_close_deletes_auto_delete_queues(self):
-        ch = _make_channel()
-        ch._requeue_by_tag = AsyncMock()
-        ch.queue_delete = AsyncMock()
-        ch.auto_delete_queues.add("auto_q")
-
-        await ch.close()
-        ch.queue_delete.assert_called_once_with("auto_q")
-
     async def test_close_waits_for_the_acks_on_their_way(self):
         # An acked message is off _delivered before its batch reaches Redis,
         # so close cannot requeue it, and returning before the batch lands
@@ -1114,10 +1053,10 @@ class TestTransportLifecycle:
         t._client.aclose = AsyncMock()
         t._subclient.aclose = AsyncMock()
         channel = await t.create_channel()
-        channel.auto_delete_queues.add("q1")
+        channel._delivered["tag"] = ("q1", MagicMock())
         client = t._client
         seen = []
-        channel.queue_delete = AsyncMock(side_effect=lambda q: seen.append(channel.client))
+        channel._requeue_by_tag = AsyncMock(side_effect=lambda *args, **kwargs: seen.append(channel.client))
 
         await t.close()
 
@@ -2727,9 +2666,9 @@ class TestClosePeriodicTasks:
 
     async def test_close_auto_delete_error_ignored(self):
         ch = _make_channel()
-        ch._requeue_by_tag = AsyncMock()
-        ch.queue_delete = AsyncMock(side_effect=RuntimeError("delete failed"))
         ch.auto_delete_queues.add("auto_q")
+        ch._consumers["ctag"] = ("auto_q", MagicMock(), False)
+        ch._delete_queue_script = AsyncMock(side_effect=RuntimeError("delete failed"))
 
         # Should not raise despite delete failure
         await ch.close()
@@ -3290,15 +3229,12 @@ class TestRejectFanout:
 class TestRecoverEdgeCases:
     async def test_recover_no_requeue(self):
         ch = _make_channel()
-        ch._requeue_by_tag = AsyncMock()
         ch._delivered["tag1"] = ("q1", MagicMock())
-        ch._fanout_tags.add("ftag1")
-        ch._delivered["ftag1"] = ("fq1", MagicMock())
 
-        await ch.basic_recover(requeue=False)
-        ch._requeue_by_tag.assert_not_called()
-        assert len(ch._delivered) == 0
-        assert len(ch._fanout_tags) == 0
+        with pytest.raises(NotImplementedError):
+            await ch.basic_recover(requeue=False)
+
+        assert "tag1" in ch._delivered
 
     async def test_recover_skips_fanout(self):
         ch = _make_channel()

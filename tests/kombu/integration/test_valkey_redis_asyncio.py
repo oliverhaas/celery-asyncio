@@ -55,15 +55,16 @@ class TestConnection:
     async def test_closing_the_connection_finishes_the_channel_work(self):
         """A channel does broker work as it closes: this must still reach Redis.
 
-        Unacked messages go back on the queue and auto-delete queues are
-        removed. A transport that drops its clients before draining its
-        channels turns all of it into a warning and leaves the queue behind.
+        Unacked messages go back on the queue and auto-delete queues that it
+        consumed are removed. A transport that drops its clients before draining
+        its channels turns all of it into a warning and leaves the queue behind.
         """
         conn = Connection(REDIS_URL)
         await conn.connect()
         channel = await conn.default_channel()
         queue = Queue("test_close_autodelete", durable=False, auto_delete=True)
         await channel.declare_queue(queue)
+        await channel.basic_consume("test_close_autodelete", callback=lambda *args: None)
         queue_key = channel._queue_key("test_close_autodelete")
         await channel.client.zadd(queue_key, {"leftover": 1})
         assert await channel.client.exists(queue_key) == 1
@@ -1225,6 +1226,127 @@ class TestRepeatedPublish:
         forwarded = await channel.get(name, no_ack=True)
         assert forwarded is not None
         assert forwarded.payload == "x"
+
+
+class TestQueueRemoval:
+    @pytest.fixture
+    async def own_db(self):
+        """Two connections that share a key prefix which nobody else uses."""
+        options = {"global_keyprefix": f"removal-{uuid4()}:"}
+        async with (
+            Connection(REDIS_URL, transport_options=options) as first,
+            Connection(REDIS_URL, transport_options=options) as second,
+        ):
+            yield first, second
+
+    @staticmethod
+    async def keys(channel):
+        prefix = channel._global_keyprefix
+        found = [key.decode().removeprefix(prefix) async for key in channel.client.scan_iter(match=f"{prefix}*")]
+        return sorted(key for key in found if not key.startswith("message:"))
+
+    async def test_purge_keeps_what_a_consumer_holds(self, channel, monkeypatch):
+        name = "test_purge_held"
+        monkeypatch.setattr(valkey_redis, "DELETE_BATCH_LIMIT", 2)
+        await channel.queue_purge(name)
+        for _ in range(6):
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key=name)
+        for _ in range(3):
+            await channel.publish(envelope("later", eta=time() + 3600), exchange="", routing_key=name)
+        held = await channel.get(name)
+
+        assert await channel.queue_purge(name) == 5 + 3
+
+        assert await channel.client.zrange(channel._messages_index_key(name), 0, -1) == [held.delivery_tag.encode()]
+        await held.reject(requeue=True)
+        assert (await channel.get(name, no_ack=True)).delivery_tag == held.delivery_tag
+
+    async def test_a_deleted_queue_gets_no_messages_any_more(self, own_db):
+        exchange, other = Exchange("ex", type="topic"), Exchange("other", type="topic")
+        owner, visitor = [await conn.default_channel() for conn in own_db]
+        for channel in (owner, visitor):
+            await channel.declare_exchange(exchange)
+            await channel.declare_exchange(other)
+            await channel.declare_queue(Queue("kept", exchange, routing_key="rk"))
+        await owner.declare_queue(Queue("gone", exchange, routing_key="rk"))
+        await visitor.queue_bind("gone", "other", "rk")
+        await visitor.publish(JSON_MESSAGE, exchange="ex", routing_key="rk")
+        await visitor.publish(JSON_MESSAGE, exchange="other", routing_key="rk")
+
+        assert await owner.queue_delete("gone") == 2
+
+        await owner.publish(JSON_MESSAGE, exchange="other", routing_key="rk")
+        await owner.publish(JSON_MESSAGE, exchange="ex", routing_key="rk")
+        assert await self.keys(owner) == ["_kombu.binding.ex", "messages_index:kept", "queue:kept"]
+        assert await owner.queue_delete("kept") == 2
+        assert await self.keys(owner) == []
+
+    async def test_a_publish_that_overlaps_the_deletion_does_not_bring_the_queue_back(self, own_db, monkeypatch):
+        owner, late = [await conn.default_channel() for conn in own_db]
+        await owner.declare_queue(Queue("gone", Exchange("ex"), routing_key="rk", auto_delete=True))
+        load_bindings = late._load_bindings
+
+        async def load_then_delete(exchange):
+            bindings = await load_bindings(exchange)
+            await owner.after_reply_message_received("gone")
+            return bindings
+
+        monkeypatch.setattr(late, "_load_bindings", load_then_delete)
+        await late.publish(JSON_MESSAGE, exchange="ex", routing_key="rk")
+
+        assert await self.keys(late) == []
+
+    @pytest.mark.parametrize("leave", ["cancel", "close"])
+    async def test_an_auto_delete_queue_lives_until_its_last_consumer_leaves(self, own_db, leave):
+        queue = Queue("shared", Exchange("ex", type="topic"), routing_key="rk", auto_delete=True)
+        channels = [await conn.default_channel() for conn in own_db]
+        tags = []
+        for channel in channels:
+            await channel.declare_exchange(queue.exchange)
+            await channel.declare_queue(queue)
+            tags.append(await channel.basic_consume("shared", callback=lambda *args: None))
+        await channels[0].publish(JSON_MESSAGE, exchange="ex", routing_key="rk")
+        reader = await own_db[1].channel()
+
+        async def leave_with(number):
+            await (channels[number].basic_cancel(tags[number]) if leave == "cancel" else channels[number].close())
+
+        await leave_with(0)
+        assert "queue:shared" in await self.keys(reader)
+        await leave_with(1)
+        assert await self.keys(reader) == []
+
+    async def test_a_producer_does_not_delete_the_auto_delete_queue_that_it_declares(self, own_db):
+        queue = Queue("filled", Exchange("ex"), routing_key="rk", auto_delete=True)
+        producer = await own_db[0].channel()
+        await producer.declare_queue(queue)
+        await producer.publish(JSON_MESSAGE, exchange="ex", routing_key="rk")
+        await producer.close()
+
+        reader = await own_db[1].default_channel()
+        assert await reader.get("filled", no_ack=True) is not None
+        await reader.declare_queue(queue)
+        await reader.queue_delete("filled")
+
+    async def test_a_consumer_that_comes_as_the_last_one_leaves_keeps_its_binding(self, own_db):
+        queue = Queue("handover", Exchange("ex"), routing_key="rk", auto_delete=True)
+        old, new = [await conn.default_channel() for conn in own_db]
+        await old.declare_queue(queue)
+        tag = await old.basic_consume("handover", callback=lambda *args: None)
+        await new.declare_queue(queue)
+        await old.basic_cancel(tag)
+        await new.basic_consume("handover", callback=lambda *args: None)
+
+        assert await load_bindings(old, "ex") == [("handover", "rk")]
+
+    async def test_a_channel_knows_the_exchanges_that_another_one_declared(self, own_db):
+        first, second = await own_db[0].channel(), await own_db[0].channel()
+        await first.declare_exchange(Exchange("ex", type="topic"))
+        await first.declare_queue(Queue("by_pattern", Exchange("ex", type="topic"), routing_key="a.#"))
+
+        await second.publish(JSON_MESSAGE, exchange="ex", routing_key="a.b")
+
+        assert await second.queue_delete("by_pattern") == 1
 
 
 class TestConsumerCancellation:

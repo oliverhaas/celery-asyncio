@@ -432,6 +432,9 @@ results that workers of the other version store.
 - `control.add_consumer()` makes a queue that no worker has yet as sending a task
   to it does, with `task_create_missing_queue_type`. In Celery it is always a
   classic queue
+- `celery purge` on Valkey and Redis also deletes the tasks with an `eta` or a
+  `countdown` that wait in the database. With Celery a worker holds them, and
+  they stay
 - `celery purge` has a space after `WARNING:`, and
   `beat.cron_starting_deadline=60` after `--` on the command line is read as a
   number. Celery raises a `KeyError`

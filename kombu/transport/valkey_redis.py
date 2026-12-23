@@ -67,6 +67,7 @@ the two can no longer share it; the first bind converts an inherited set in plac
 
 import asyncio
 import math
+import re
 import urllib.parse
 import uuid
 from collections import deque
@@ -137,6 +138,7 @@ QUEUE_KEY_PREFIX = "queue:"
 MESSAGE_KEY_PREFIX = "message:"
 MESSAGES_INDEX_PREFIX = "messages_index:"
 MESSAGES_RENEWED_PREFIX = "messages_renewed:"
+QUEUE_CONSUMERS_PREFIX = "queue_consumers:"
 PUBLISHED_KEY = "published"
 BINDING_KEY_PREFIX = "_kombu.binding."
 
@@ -164,6 +166,10 @@ MAX_ACK_BATCH = 100
 PUBLISH_ID_LIFETIME = 3600
 # How many ids of confirmed publishes one publish removes at most.
 MAX_CONFIRMED_IDS = 500
+# Messages deleted in one script run, which blocks Redis for about 1 ms.
+DELETE_BATCH_LIMIT = 500
+# When the lists of a deleted queue go away if deleting its messages was interrupted, in seconds.
+DELETED_KEY_LIFETIME = 3600
 DEFAULT_MESSAGE_TTL = -1
 MIN_QUEUE_EXPIRES = 10_000
 # Fallback x-expires in seconds for queues declared without one. None keeps
@@ -238,6 +244,8 @@ _CONSUME_MESSAGE_LUA = (_PACKAGE_DIR / "transport_consume_message.lua").read_tex
 _ACK_MESSAGE_LUA = (_PACKAGE_DIR / "transport_ack_message.lua").read_text(encoding="utf-8")
 _CONVERT_BINDINGS_LUA = (_PACKAGE_DIR / "transport_convert_bindings.lua").read_text(encoding="utf-8")
 _RENEW_MESSAGES_LUA = (_PACKAGE_DIR / "transport_renew_messages.lua").read_text(encoding="utf-8")
+_DELETE_MESSAGES_LUA = (_PACKAGE_DIR / "transport_delete_messages.lua").read_text(encoding="utf-8")
+_DELETE_QUEUE_LUA = (_PACKAGE_DIR / "transport_delete_queue.lua").read_text(encoding="utf-8")
 _PUBLISH_MESSAGE_LUA = (_PACKAGE_DIR / "transport_publish_message.lua").read_text(encoding="utf-8")
 
 # ---------------------------------------------------------------------------
@@ -334,6 +342,7 @@ class Channel:
     # shadows the class default, so each channel keeps its own handle.
     _enqueue_script = _requeue_script = _consume_script = _ack_script = None
     _convert_bindings_script = _publish_script = None
+    _delete_messages_script = _delete_queue_script = None
     _renew_messages_script = None
     _renew_task: asyncio.Task | None = None
     _delivery_tag_counter = 0
@@ -348,7 +357,8 @@ class Channel:
         self.no_ack_consumers: set[str] | None = set()
 
         # Exchange / binding state
-        self._exchanges: dict[str, dict] = {}
+        # Shared, as one channel can publish to what another one declared.
+        self._exchanges = transport._exchanges
         # queue → {(exchange, member)} for the bindings this channel declared,
         # which are the only ones it may rescore on refresh or publish.
         self._binding_members: dict[str, set[tuple[str, str]]] = {}
@@ -464,6 +474,9 @@ class Channel:
 
     def _messages_renewed_key(self, queue: str) -> str:
         return self._prefixed(f"{MESSAGES_RENEWED_PREFIX}{queue}")
+
+    def _queue_consumers_key(self, queue: str) -> str:
+        return self._prefixed(f"{QUEUE_CONSUMERS_PREFIX}{queue}")
 
     def _binding_key(self, exchange: str) -> str:
         return self._prefixed(f"{BINDING_KEY_PREFIX}{exchange}")
@@ -625,6 +638,20 @@ class Channel:
                 _PUBLISH_MESSAGE_LUA,
             )
         return self._publish_script
+
+    async def _get_delete_messages_script(self):
+        if self._delete_messages_script is None:
+            self._delete_messages_script = self.client.register_script(
+                _DELETE_MESSAGES_LUA,
+            )
+        return self._delete_messages_script
+
+    async def _get_delete_queue_script(self):
+        if self._delete_queue_script is None:
+            self._delete_queue_script = self.client.register_script(
+                _DELETE_QUEUE_LUA,
+            )
+        return self._delete_queue_script
 
     async def _get_convert_bindings_script(self):
         if self._convert_bindings_script is None:
@@ -788,29 +815,27 @@ class Channel:
             await self.client.srem(self._binding_key(exchange), member)
 
     async def queue_purge(self, queue: str) -> int:
-        """Purge all messages from a queue, cleaning up message hashes."""
-        queue_key = self._queue_key(queue)
-        index_key = self._messages_index_key(queue)
-        size = await self.client.zcard(queue_key)
+        """Delete the messages that wait in a queue, the delayed ones as well.
 
-        # Collect delivery tags from both queue and index to clean up message hashes.
-        # Index may have tags not in queue (native delayed messages waiting for delivery).
-        tags: set[str] = set()
-        raw_queue_tags = await self.client.zrange(queue_key, 0, -1)
-        for t in raw_queue_tags:
-            tags.add(t.decode() if isinstance(t, bytes) else t)
-        raw_index_tags = await self.client.zrange(index_key, 0, -1)
-        for t in raw_index_tags:
-            tags.add(t.decode() if isinstance(t, bytes) else t)
+        Those that a consumer holds stay, as on RabbitMQ.
+        """
+        queue_key, index_key = self._queue_key(queue), self._messages_index_key(queue)
+        # In this order, as a delayed message can become ready meanwhile.
+        delayed = await self._delete_messages(index_key, queue_key, delayed_only=True)
+        return delayed + await self._delete_messages(queue_key, index_key)
 
-        async with self.client.pipeline(transaction=False) as pipe:
-            await pipe.delete(queue_key)
-            await pipe.delete(index_key)
-            for tag in tags:
-                await pipe.delete(self._message_key(tag))
-            await pipe.execute()
-
-        return size
+    async def _delete_messages(self, key: str, other: str, delayed_only: bool = False) -> int:
+        """Delete the messages in one of the two sorted sets of a queue, in short batches."""
+        script = await self._get_delete_messages_script()
+        deleted, cursor = 0, b"0" if delayed_only else b""
+        while True:
+            count, cursor = await script(
+                keys=[key, other],
+                args=[DELETE_BATCH_LIMIT, self._prefixed(MESSAGE_KEY_PREFIX), cursor],
+            )
+            deleted += count
+            if cursor == b"0":
+                return deleted
 
     async def queue_delete(
         self,
@@ -818,45 +843,98 @@ class Channel:
         if_unused: bool = False,
         if_empty: bool = False,
     ) -> int:
-        queue_key = self._queue_key(queue)
+        if if_empty and await self.client.zcard(self._queue_key(queue)):
+            return 0
+        self._fanout_queues.pop(queue, None)
+        self.active_fanout_queues.discard(queue)
+        bindings = set(self._binding_members.get(queue, ()))
+        # Other processes can have bound a lasting queue as well. A temporary one belongs to
+        # the program that declared it, which often deletes one per request.
+        if queue not in self._expires and queue not in self.auto_delete_queues:
+            bindings |= await self._find_bindings(queue)
+        return await self._remove_queue(queue, bindings)
 
-        if if_empty:
-            size = await self.client.zcard(queue_key)
-            if size > 0:
-                return 0
+    async def _find_bindings(self, queue: str) -> set[tuple[str, str]]:
+        """Look for a queue in the binding tables of all exchanges."""
+        prefix = self._binding_key("")
+        found = set()
+        async for key in self.client.scan_iter(match=re.sub(r"([*?\[\]\\])", r"\\\1", prefix) + "*", count=1000):
+            exchange = key.decode()[len(prefix) :]
+            found |= {(exchange, member) for bound, _, member in await self._load_bindings(exchange) if bound == queue}
+        return found
 
-        size = await self.client.zcard(queue_key)
-        index_key = self._messages_index_key(queue)
+    async def _remove_queue(self, queue: str, bindings: set[tuple[str, str]], leaving: str = "") -> int:
+        """Delete a queue with its bindings and messages, and return how many were waiting.
 
-        # Collect delivery tags from both queue and index to clean up message hashes
-        tags: set[str] = set()
-        raw_queue_tags = await self.client.zrange(queue_key, 0, -1)
-        for t in raw_queue_tags:
-            tags.add(t.decode() if isinstance(t, bytes) else t)
-        raw_index_tags = await self.client.zrange(index_key, 0, -1)
-        for t in raw_index_tags:
-            tags.add(t.decode() if isinstance(t, bytes) else t)
-
-        async with self.client.pipeline(transaction=False) as pipe:
-            await pipe.delete(queue_key)
-            await pipe.delete(index_key)
-            for tag in tags:
-                await pipe.delete(self._message_key(tag))
-            await pipe.execute()
+        With ``leaving``, the id of a channel that consumed it, only if no other channel
+        still consumes it, and -1 if one does.
+        """
+        aside = [self._prefixed(f"deleted:{uuid.uuid4()}:{part}") for part in ("queue", "index")]
+        script = await self._get_delete_queue_script()
+        size = await script(
+            keys=[
+                self._queue_key(queue),
+                self._messages_index_key(queue),
+                self._messages_renewed_key(queue),
+                self._queue_consumers_key(queue),
+                *aside,
+                *(self._binding_key(exchange) for exchange, _ in bindings),
+            ],
+            args=[leaving, DELETED_KEY_LIFETIME, *(member for _, member in bindings)],
+        )
+        if size < 0:
+            return size
 
         self._expires.pop(queue, None)
         self._message_ttls.pop(queue, None)
         self._renewed.pop(queue, None)
         self.auto_delete_queues.discard(queue)
         self._binding_members.pop(queue, None)
-
+        await self._delete_messages(*aside)
+        await self._delete_messages(*reversed(aside))
         return size
 
     async def after_reply_message_received(self, queue: str) -> None:
-        # Unbound first: a late reply would bring the queue back, with nobody left to remove it.
-        for exchange, member in list(self._binding_members.get(queue, ())):
-            await self.queue_unbind(queue, exchange, member.split(BINDING_SEP, 1)[0])
         await self.queue_delete(queue)
+
+    # ---- auto-delete queues ------------------------------------------------
+
+    def _shares_auto_delete(self, queue: str) -> bool:
+        """Whether the last consumer of this queue has to delete it.
+
+        A fanout queue is a position in a stream, which nobody else can use.
+        """
+        return queue in self.auto_delete_queues and queue not in self._fanout_queues
+
+    async def _hold_queue(self, pipe: Any, queue: str, until: float) -> None:
+        """Note that this channel consumes an auto-delete queue, so that nobody else deletes it.
+
+        Each heartbeat renews it, so that the note of a process that died does not count for ever.
+        """
+        key = self._queue_consumers_key(queue)
+        lifetime = math.ceil(self._visibility_timeout + self._requeue_check_interval)
+        await pipe.zadd(key, {self._channel_id: until})
+        # GT declines on a key without a TTL, so that one gets it from NX.
+        await pipe.expire(key, lifetime, nx=True)
+        await pipe.expire(key, lifetime, gt=True)
+
+    async def _join_queue(self, queue: str) -> None:
+        """Start to consume an auto-delete queue."""
+        seconds, _ = await self.client.time()
+        async with self.client.pipeline(transaction=False) as pipe:
+            await self._hold_queue(pipe, queue, seconds + self._visibility_timeout + self._requeue_check_interval)
+            await pipe.execute()
+        # The last consumer can have left, and deleted the queue, since it was declared here.
+        for exchange, member in list(self._binding_members.get(queue, ())):
+            await self.queue_bind(queue, exchange, member.split(BINDING_SEP, 1)[0])
+
+    async def _leave_queue(self, queue: str) -> None:
+        """Stop to consume an auto-delete queue, and delete it if nobody else consumes it."""
+        try:
+            await self._remove_queue(queue, set(self._binding_members.get(queue, ())), leaving=self._channel_id)
+        except Exception:
+            # Reported rather than raised, as the rest of a shutdown still has to happen.
+            logger.warning("Could not delete auto-delete queue %r.", queue, exc_info=True)
 
     # ---- publish -----------------------------------------------------------
 
@@ -1169,6 +1247,8 @@ class Channel:
         if queue in self._fanout_queues:
             await self._remember_stream_position(self._fanout_queues[queue][0])
             self.active_fanout_queues.add(queue)
+        elif queue in self.auto_delete_queues:
+            await self._join_queue(queue)
 
         self._sweep_wanted.set()
         self._start_periodic_tasks()
@@ -1182,6 +1262,8 @@ class Channel:
             if not any(q == queue for q, _cb, _na in self._consumers.values()):
                 self.active_fanout_queues.discard(queue)
                 await self._restore_prefetch_buffer(queue)
+                if self._shares_auto_delete(queue):
+                    await self._leave_queue(queue)
         if self.no_ack_consumers is not None:
             self.no_ack_consumers.discard(consumer_tag)
 
@@ -1922,11 +2004,12 @@ class Channel:
         self._slot_freed.set()
 
     async def basic_recover(self, requeue: bool = True) -> None:
+        if not requeue:
+            raise NotImplementedError("Does not support recover(requeue=False)")
         await self._restore_prefetch_buffer()
-        if requeue:
-            for delivery_tag in list(self._delivered):
-                if delivery_tag not in self._fanout_tags:
-                    await self._requeue_by_tag(delivery_tag, leftmost=True)
+        for delivery_tag in list(self._delivered):
+            if delivery_tag not in self._fanout_tags:
+                await self._requeue_by_tag(delivery_tag, leftmost=True)
         self._delivered.clear()
         self._fanout_tags.clear()
         self._slot_freed.set()
@@ -2159,7 +2242,8 @@ class Channel:
         """
         held = [(queue, tag) for tag, (queue, _) in self._delivered.items() if tag not in self._fanout_tags]
         held += [(claimed[0], claimed[1]) for claimed in self._prefetch_buffer]
-        if not held:
+        auto_delete = [queue for queue in self._regular_queues() if self._shares_auto_delete(queue)]
+        if not held and not auto_delete:
             return
         # By the clock of the server, like every other deadline in the index.
         seconds, _ = await self.client.time()
@@ -2168,6 +2252,8 @@ class Channel:
             for queue, tag in held:
                 # XX = only update if member already exists
                 await pipe.zadd(self._messages_index_key(queue), {tag: queue_at}, xx=True)
+            for queue in auto_delete:
+                await self._hold_queue(pipe, queue, queue_at)
             await pipe.execute()
 
     async def _refresh_queue_expires(self) -> None:
@@ -2347,13 +2433,9 @@ class Channel:
         self._delivered.clear()
         self._fanout_tags.clear()
 
-        for queue in list(self.auto_delete_queues):
-            try:
-                await self.queue_delete(queue)
-            except Exception:
-                # The rest of the close still has to happen, so this is
-                # reported rather than raised. The queue keeps its own expiry.
-                logger.warning("Could not delete auto-delete queue %r.", queue, exc_info=True)
+        for queue in self._regular_queues():
+            if self._shares_auto_delete(queue):
+                await self._leave_queue(queue)
 
         self._consumers.clear()
 
@@ -2410,6 +2492,7 @@ class Transport(BaseTransport):
         self._client = None
         self._subclient = None
         self._channels: list[Channel] = []
+        self._exchanges: dict[str, dict] = {}
         self._connected = False
         self._db = _parse_db_from_url(url)
         #: Serialises connect against close and a second connect, so two callers
