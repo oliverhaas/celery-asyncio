@@ -940,7 +940,6 @@ api = '''
 celery.app.utils.Settings.maybe_warn_deprecated_settings: gone
 celery.backends.base.Backend.on_backend_retryable_error: gone
 celery.backends.base.DisabledBackend.get_task_meta_for: gone
-celery.beat.Scheduler.connection: gone
 celery.events.dispatcher.EventDispatcher.publisher: gone
 celery.events.state.PYPY: gone
 celery.events.state.State.{task_event,worker_event}: gone

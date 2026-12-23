@@ -228,6 +228,7 @@ def schedulers():
             "get_schedule, set_schedule": [scheduler.get_schedule() is scheduler.schedule, replaced(app)],
             "setup_schedule": beat.Scheduler(app, schedule={}, lazy=True).setup_schedule(),
             "Producer": scheduler.Producer.__name__,
+            "connection": type(scheduler.connection).__name__,
             "producer": type(scheduler.producer).__name__,
             "data": sorted(scheduler.data),
             "add": repr(scheduler.schedule["added"].schedule),

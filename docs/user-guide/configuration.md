@@ -556,6 +556,20 @@ An outage can also hide that a message did arrive, and a beat that is killed rig
 after a publish does not know about it at the next start. Such a run is sent a
 second time.
 
+### Other schedulers
+
+`celery beat -S` and `beat_scheduler` take a scheduler of another package, as in
+Celery. The scheduler of beat has the names that those of
+[django-celery-beat](https://pypi.org/project/django-celery-beat/) and
+[celery-redbeat](https://pypi.org/project/celery-redbeat/) use. Our tests do not run
+the packages themselves. Both require `celery` from PyPI, which would install over
+this distribution, so install them with `--no-deps` and add their other requirements
+yourself.
+
+A scheduler with a `tick()` of its own, such as RedBeat, marks an entry as run before
+it sends it. It waits for the broker at the start and after an outage, but the run at
+which it notices the outage is lost, as in Celery.
+
 ## Beat remote control
 
 | Setting | CLI flag | Default | Description |

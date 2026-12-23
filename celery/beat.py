@@ -32,6 +32,7 @@ from .app.base import publish_timeout
 from .exceptions import reraise
 from .schedules import crontab, maybe_schedule
 from .utils.collections import AttributeDict
+from .utils.eventloop import default_loop_runner
 from .utils.functional import is_numeric_value
 from .utils.imports import load_extension_class_names, symbol_by_name
 from .utils.log import get_logger
@@ -275,10 +276,6 @@ class Scheduler:
 
     #: How many tasks can be called before a sync is forced.
     sync_every_tasks = None
-
-    #: Subclasses written for Celery pass this to :meth:`apply_entry`. With :const:`None` the
-    #: publish finds its own connection.
-    producer = None
 
     #: Seconds that one publish may take before the run is put off.
     publish_timeout = 30.0
@@ -538,6 +535,7 @@ class Scheduler:
         except Exception as exc:
             if publishing and self._is_connection_error(exc):
                 self._unsent = True
+                self.__dict__.pop("producer", None)
             reraise(
                 SchedulingError,
                 SchedulingError(f"Couldn't apply scheduled task {entry.name}: {str(exc) or repr(exc)}"),
@@ -557,6 +555,27 @@ class Scheduler:
         # aiormq cancels a publish that waits for an answer when it gives up the connection.
         lost = (*self.app.async_connection.connection_errors, ConnectionError, TimeoutError, CancelledError)
         return isinstance(exc, lost)
+
+    @cached_property
+    def connection(self):
+        """A connection to the broker for schedulers that publish for themselves, not opened yet."""
+        return self.app.connection_for_write()
+
+    @cached_property
+    def producer(self):
+        """Always None, with which a publish finds its connection by itself.
+
+        A scheduler with a :meth:`tick` of its own passes this to :meth:`apply_async`. As in Celery
+        reading it waits for the broker, at first and after an outage, so that nothing counts as run.
+        """
+
+        def on_error(exc, interval):
+            error("beat: Connection error: %s. Trying again in %s seconds...", exc, interval)
+
+        if not self.app.conf.task_always_eager:
+            default_loop_runner().run(
+                self.app.async_connection.ensure_connection(on_error, self.app.conf.broker_connection_max_retries)
+            )
 
     def send_task(self, *args, **kwargs):
         return self.app.send_task(*args, **kwargs)

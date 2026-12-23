@@ -10,7 +10,7 @@ import time
 import warnings
 from datetime import UTC, datetime, timedelta
 from pickle import dumps, loads
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -80,6 +80,11 @@ class test_ScheduleEntry:
         next_entry = entry._next_instance(next_run_at)
         assert next_entry.last_run_at >= next_run_at
         assert next_entry.total_run_count == 1
+
+    def test_has_the_names_that_redbeat_uses(self):
+        entry = self.create_entry()
+        assert entry._default_now() >= entry.last_run_at
+        assert entry.next().total_run_count == 1
 
     def test_is_due(self):
         entry = self.create_entry(schedule=timedelta(seconds=10))
@@ -541,6 +546,39 @@ class test_Scheduler:
         assert time.monotonic() - started < 10
         assert scheduler.schedule["stuck"].total_run_count == 0
         assert self.app.async_connection is not connection
+
+    @pytest.mark.celery(broker_url="redis://")
+    def test_a_scheduler_with_a_tick_of_its_own_waits_for_the_broker(self, monkeypatch):
+        attempts = []
+
+        async def connect(connection):
+            attempts.append(connection)
+            if len(attempts) % 2:
+                raise ConnectionRefusedError("refused")
+            return connection
+
+        class ThirdParty(BrokenBrokerScheduler):
+            def tick(self):
+                for entry in self.schedule.values():
+                    if entry.is_due()[0]:
+                        try:
+                            self.apply_async(entry, producer=self.producer)
+                        except beat.SchedulingError:
+                            pass
+
+        monkeypatch.setattr("kombu.connection.Connection.connect", connect)
+        monkeypatch.setattr("kombu.connection.asyncio.sleep", AsyncMock())
+        scheduler = self.overdue(ThirdParty)
+        scheduler.tick()
+        assert len(attempts) == 2
+        assert sorted(scheduler.names_sent()) == ["daily", "weekly"]
+
+        scheduler.failure = ConnectionResetError("reset")
+        scheduler.add(name="hourly", task="hourly", schedule=always_due)
+        scheduler.tick()
+        scheduler.failure = None
+        scheduler.tick()
+        assert len(attempts) == 4
 
     def test_pending_tick(self):
         scheduler = mScheduler(app=self.app)
