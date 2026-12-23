@@ -549,26 +549,36 @@ each worker its own name with `-n`.
 `celery beat` marks an entry of the schedule as run when the broker has taken its
 message. While the broker is away the entry stays due, also in the schedule file,
 and beat tries it again within 10 seconds, so a daily task does not wait for the
-next day. However long the outage was, the entry then runs once. One publish may
-take 30 seconds. A broker that does not answer in that time counts as away.
+next day. However long the outage was, the entry then runs once.
 
-An outage can also hide that a message did arrive, and a beat that is killed right
-after a publish does not know about it at the next start. Such a run is sent a
-second time.
+Beat waits 30 seconds for the answer to one publish and then goes on with the other
+entries. Over Redis and PostgreSQL it gives up the connection and tries the entry again
+over a new one. Over RabbitMQ the message can still arrive as long as the heartbeat
+shows that the connection is alive: during a memory or disk alarm RabbitMQ accepts
+nothing, and takes what was sent when the alarm ends. So beat does not send the run
+again until the connection has ended, and each run has one message after an alarm. A
+RabbitMQ that falls silent for another reason holds up the schedule until the heartbeat
+fails, which takes six minutes with the default `broker_heartbeat` of 120 seconds. When
+the heartbeat is off, beat gives up the connection after 30 seconds here too, and each
+attempt during an alarm adds a copy of the message.
+
+A run can be sent twice when the connection is lost before the broker has confirmed the
+message, or when beat is stopped or killed before that, also during an alarm.
 
 ### Other schedulers
 
 `celery beat -S` and `beat_scheduler` take a scheduler of another package, as in
 Celery. The scheduler of beat has the names that those of
 [django-celery-beat](https://pypi.org/project/django-celery-beat/) and
-[celery-redbeat](https://pypi.org/project/celery-redbeat/) use. Our tests do not run
-the packages themselves. Both require `celery` from PyPI, which would install over
-this distribution, so install them with `--no-deps` and add their other requirements
-yourself.
+[celery-redbeat](https://pypi.org/project/celery-redbeat/) use. celery-redbeat 2.4.2 and
+django-celery-beat 2.9.0 were run by hand with this version, over Redis and RabbitMQ.
+The test suite does not run them. Both require `celery` from PyPI, which would install
+over this distribution, so install them with `--no-deps` and add their other
+requirements yourself.
 
-A scheduler with a `tick()` of its own, such as RedBeat, marks an entry as run before
-it sends it. It waits for the broker at the start and after an outage, but the run at
-which it notices the outage is lost, as in Celery.
+A scheduler with a `tick()` of its own, such as RedBeat, marks an entry as run before it
+sends it. It waits for the broker only at the start. Runs that fall due in a later
+outage are lost, as in Celery.
 
 ## Beat remote control
 

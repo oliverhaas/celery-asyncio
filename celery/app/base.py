@@ -15,7 +15,7 @@ import typing
 import warnings
 import weakref
 from collections import UserDict, defaultdict, deque
-from collections.abc import Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -123,6 +123,16 @@ _OMITTED = object()
 
 #: Seconds that a synchronous publish may take, which beat sets for what it sends. None for no limit.
 publish_timeout: ContextVar[float | None] = ContextVar("publish_timeout", default=None)
+
+
+class PublishPending(TimeoutError):
+    """The broker did not answer within :data:`publish_timeout`, but can still take the message."""
+
+    def __init__(self, reason: str, publish: concurrent.futures.Future, published: Callable[[], None]) -> None:
+        super().__init__(reason)
+        self.publish = publish
+        #: Sends `after_task_publish`, to call once `publish` has succeeded.
+        self.published = published
 
 
 def _resolve_exec_option(explicit, options, key):
@@ -575,6 +585,8 @@ class Celery:
         self._async_connections = weakref.WeakKeyDictionary()
         self._async_connection_guards = weakref.WeakKeyDictionary()
         self._async_connections_lock = threading.Lock()
+        #: Publishes of beat that go on on the background loop, see :class:`PublishPending`.
+        self._pending_publishes = set()
 
         self.clock = LamportClock()
         self.main = main
@@ -1344,18 +1356,26 @@ class Celery:
         elif (timeout := publish_timeout.get()) is None:
             runner.run(coro)
         else:
-            self._run_publish(coro, runner.loop, timeout)
+            self._run_publish(coro, runner.loop, timeout, published)
         published()
 
-    def _run_publish(self, publish, loop, timeout):
+    def _run_publish(self, publish, loop, timeout, published):
         """Run `publish` on `loop`, waiting for its end for at most `timeout` seconds."""
         future = asyncio.run_coroutine_threadsafe(publish, loop)
         concurrent.futures.wait([future], timeout)
         if future.done():
             return future.result()
+        reason = f"no answer within {timeout} seconds"
+        connection = self._async_connections.get(loop)
+        if connection is not None and getattr(connection.transport, "has_heartbeat", False):
+            # During a memory or disk alarm RabbitMQ reads nothing, and delivers all that was sent when
+            # the alarm ends. So sending it again would run the task once per attempt.
+            self._pending_publishes.add(future)
+            future.add_done_callback(self._pending_publishes.discard)
+            raise PublishPending(f"{reason}, the message is still on its way", future, published)
         future.cancel()
         self._abandon_async_connection(loop)
-        raise TimeoutError(f"no answer within {timeout} seconds")
+        raise TimeoutError(reason)
 
     def send_task(
         self,
@@ -1954,6 +1974,9 @@ class Celery:
         if connection is not None:
             # Not waited for: over AMQP it ends when the broker answers again or the heartbeat fails.
             asyncio.run_coroutine_threadsafe(connection.close(), loop)
+        for future in list(self._pending_publishes):
+            # Its retry would open the connection again.
+            future.cancel()
 
     async def ensure_async_connection(self):
         """Return this loop's broker connection, connected."""

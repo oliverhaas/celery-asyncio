@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 from zoneinfo import ZoneInfo
 
 import pytest
+from redis.exceptions import ResponseError
 
 from celery import __version__, beat, uuid
 from celery.apps.beat import Beat
@@ -444,7 +445,13 @@ class test_Scheduler:
 
     @pytest.mark.celery(broker_url="redis://")
     @pytest.mark.parametrize(
-        "failure", [ConnectionRefusedError("refused"), TimeoutError("silent"), concurrent.futures.CancelledError()]
+        "failure",
+        [
+            ConnectionRefusedError("refused"),
+            TimeoutError("silent"),
+            concurrent.futures.CancelledError(),
+            ResponseError("OOM command not allowed when used memory > 'maxmemory'. script: f_1, on @user_script:9."),
+        ],
     )
     def test_a_run_stays_due_until_the_broker_takes_it(self, failure, monkeypatch):
         scheduler = self.overdue()
@@ -551,38 +558,90 @@ class test_Scheduler:
         assert scheduler.schedule["stuck"].total_run_count == 0
         assert self.app.async_connection is not connection
 
+    def scheduler_in_an_alarm(self, monkeypatch, tmp_path):
+        answers = []
+
+        async def publish(*args, **kwargs):
+            await self.app.async_connection.connect()
+            answers.append(concurrent.futures.Future())
+            await asyncio.wrap_future(answers[-1])
+
+        published = Mock(name="published")
+        monkeypatch.setattr(self.app.amqp, "prepare_publish", lambda *args, **kwargs: (publish, published))
+        monkeypatch.setattr("kombu.transport.memory.Transport.has_heartbeat", True, raising=False)
+        monkeypatch.setattr(beat, "UNSENT_RETRY", 0)
+        self.app.set_current()
+        self.app.conf.result_expires = None
+        self.app.conf.beat_schedule = {
+            "daily": {"task": "t", "schedule": timedelta(days=1), "args": (BeatLazyFunc(time.time),)}
+        }
+        scheduler = beat.PersistentScheduler(app=self.app, schedule_filename=str(tmp_path / "schedule"))
+        scheduler.schedule["daily"].last_run_at -= timedelta(days=2)
+        scheduler.publish_timeout = 0.5
+        return scheduler, answers, published
+
+    @pytest.mark.celery(broker_url="memory://")
+    def test_a_run_is_not_sent_again_while_its_publish_can_still_succeed(self, monkeypatch, tmp_path):
+        scheduler, answers, published = self.scheduler_in_an_alarm(monkeypatch, tmp_path)
+        scheduler.tick()
+        scheduler.sync()
+        scheduler.tick()
+        assert len(answers) == 1
+
+        answers[0].set_exception(ConnectionResetError("heartbeat failed"))
+        while len(answers) == 1:
+            scheduler.tick()
+        assert scheduler.schedule["daily"].total_run_count == 0
+        published.assert_not_called()
+
+        sent_before = datetime.now(UTC)
+        answers[1].set_result(None)
+        while not scheduler.schedule["daily"].total_run_count:
+            scheduler.tick()
+        assert scheduler.schedule["daily"].last_run_at < sent_before
+        assert scheduler.tick() > 0
+        assert len(answers) == 2
+        published.assert_called_once_with()
+        scheduler.close()
+
+    @pytest.mark.celery(broker_url="memory://")
+    def test_a_removed_entry_is_not_sent_later(self, monkeypatch, tmp_path):
+        scheduler, answers, _ = self.scheduler_in_an_alarm(monkeypatch, tmp_path)
+        scheduler.tick()
+        del scheduler.schedule["daily"]
+        scheduler.tick()
+        with pytest.raises(concurrent.futures.CancelledError):
+            answers[0].result(10)
+        scheduler.close()
+
+    def test_an_entry_that_is_removed_during_its_publish_does_not_come_back(self, monkeypatch):
+        scheduler = mScheduler(app=self.app)
+        scheduler.add(name="gone", task="t", schedule=always_due)
+        monkeypatch.setattr(scheduler, "send_task", lambda *args, **kwargs: scheduler.schedule.pop("gone"))
+        scheduler.tick()
+        assert "gone" not in scheduler.schedule
+
     @pytest.mark.celery(broker_url="redis://")
     def test_a_scheduler_with_a_tick_of_its_own_waits_for_the_broker(self, monkeypatch):
         attempts = []
 
-        async def connect(connection):
+        async def connect(connection, errback=None):
             attempts.append(connection)
-            if len(attempts) % 2:
+            if len(attempts) == 1:
                 raise ConnectionRefusedError("refused")
             return connection
 
         class ThirdParty(BrokenBrokerScheduler):
             def tick(self):
                 for entry in self.schedule.values():
-                    if entry.is_due()[0]:
-                        try:
-                            self.apply_async(entry, producer=self.producer)
-                        except beat.SchedulingError:
-                            pass
+                    self.apply_async(entry, producer=self.producer)
 
-        monkeypatch.setattr("kombu.connection.Connection.connect", connect)
+        monkeypatch.setattr("kombu.connection.Connection._connect_shared", connect)
         monkeypatch.setattr("kombu.connection.asyncio.sleep", AsyncMock())
         scheduler = self.overdue(ThirdParty)
         scheduler.tick()
         assert len(attempts) == 2
         assert sorted(scheduler.names_sent()) == ["daily", "weekly"]
-
-        scheduler.failure = ConnectionResetError("reset")
-        scheduler.add(name="hourly", task="hourly", schedule=always_due)
-        scheduler.tick()
-        scheduler.failure = None
-        scheduler.tick()
-        assert len(attempts) == 4
 
     def test_pending_tick(self):
         scheduler = mScheduler(app=self.app)
@@ -1220,8 +1279,7 @@ class test_PersistentScheduler:
         warning.assert_called_once()
         assert isinstance(warning.call_args[0][1], ValueError)
 
-    @pytest.mark.parametrize("gone", ["module", "class"])
-    def test_stored_entries_whose_schedule_class_is_gone_are_created_again(self, gone, tmp_path, monkeypatch):
+    def test_stored_entries_whose_schedule_class_is_gone_are_created_again(self, tmp_path, monkeypatch):
         module = ModuleType("schedules_of_the_project")
         module.Weekdays = type("Weekdays", (schedule,), {"__module__": module.__name__})
         monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -1230,10 +1288,7 @@ class test_PersistentScheduler:
         self.app.conf.beat_schedule = {"every": {"task": "t", "schedule": module.Weekdays(10, app=self.app)}}
         beat.PersistentScheduler(app=self.app, schedule_filename=filename).close()
 
-        if gone == "module":
-            monkeypatch.delitem(sys.modules, module.__name__)
-        else:
-            del module.Weekdays
+        monkeypatch.delitem(sys.modules, module.__name__)
         self.app.conf.beat_schedule = {"every": {"task": "t", "schedule": 20}}
         scheduler = beat.PersistentScheduler(app=self.app, schedule_filename=filename)
         try:

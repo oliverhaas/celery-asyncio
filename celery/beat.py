@@ -28,7 +28,7 @@ from kombu.utils.functional import maybe_evaluate, reprcall
 from kombu.utils.objects import cached_property
 
 from . import __version__, platforms, signals
-from .app.base import publish_timeout
+from .app.base import PublishPending, publish_timeout
 from .exceptions import reraise
 from .schedules import crontab, maybe_schedule
 from .utils.collections import AttributeDict
@@ -97,6 +97,10 @@ class BeatLazyFunc:
 
     def delay(self):
         return self._func(*self._func_params["args"], **self._func_params["kwargs"])
+
+    def __eq__(self, other):
+        # An entry that is read from the schedule file again has not changed.
+        return isinstance(other, BeatLazyFunc) and vars(self) == vars(other)
 
 
 _editable_fields = attrgetter("task", "args", "kwargs", "options", "schedule")
@@ -283,8 +287,8 @@ class Scheduler:
     #: Seconds that one publish may take before the run is put off.
     publish_timeout = 30.0
 
-    #: True while :meth:`tick` sends an entry, which it marks as run afterwards.
-    _sending = False
+    #: When :meth:`tick` began to send an entry, which it marks as run afterwards.
+    _sending = None
     #: True if the broker did not take the message that was sent last.
     _unsent = False
 
@@ -304,6 +308,8 @@ class Scheduler:
         # longer uses it: see the note on `apply_entry`.
         self.Producer = Producer or app.amqp.Producer
         self._heap = None
+        #: Entries whose publish has no answer yet: ``{name: (entry, sent_at, PublishPending)}``.
+        self._pending = {}
         self.old_schedulers = None
         self.sync_every_tasks = app.conf.beat_sync_every if sync_every_tasks is None else sync_every_tasks
         if not lazy:
@@ -411,6 +417,7 @@ class Scheduler:
 
         if self._heap is None or not self.schedules_equal(self.old_schedulers, self.schedule):
             self.old_schedulers = copy.copy(self.schedule)
+            self._drop_pending()
             self.populate_heap()
 
         H = self._heap
@@ -433,11 +440,7 @@ class Scheduler:
         if is_due:
             verify = heappop(H)
             if verify is event:
-                next_entry = self._send_due(entry)
-                if next_entry is None:
-                    next_entry = entry
-                    if not is_numeric_value(next_time_to_run) or next_time_to_run > UNSENT_RETRY:
-                        next_time_to_run = UNSENT_RETRY
+                next_entry, next_time_to_run = self._send_due(entry, next_time_to_run)
                 heappush(H, event_t(self._when(next_entry, next_time_to_run), event[1], next_entry))
                 return 0
             else:
@@ -458,24 +461,35 @@ class Scheduler:
         # Something else is on top now, so go round again without sleeping.
         return 0 if H and H[0][2] is not entry else min(adjust(reschedule_delay), max_interval)
 
-    def _send_due(self, entry):
-        """Send `entry` and return the one for its next run, or None if the broker did not take it.
+    def _send_due(self, entry, next_time_to_run):
+        """Send `entry` and return what goes on the heap: the entry of the next run and its delay.
 
         It is marked as run only now, so that a run which an outage or a SIGTERM prevents stays
         due in the stored schedule too. A crash right after the publish sends it a second time.
         """
-        due_at = entry.default_now()
-        self._unsent, self._sending = False, True
-        try:
-            self.apply_entry(entry)
-        except Exception:
-            # Or it would stop beat again at the next start.
-            self.reserve(entry)
-            raise
-        finally:
-            self._sending = False
-        if self._unsent:
-            return None
+        put_off = min(next_time_to_run, UNSENT_RETRY) if is_numeric_value(next_time_to_run) else UNSENT_RETRY
+        _, due_at, pending = self._pending.get(entry.name, (None, None, None))
+        if pending is not None and not pending.publish.done():
+            return entry, put_off
+        self._pending.pop(entry.name, None)
+        if pending is not None and not pending.publish.cancelled() and pending.publish.exception() is None:
+            pending.published()
+            info("Scheduler: The broker has taken due task %s (%s)", entry.name, entry.task)
+            # Its next run can be due already.
+            next_time_to_run = 0
+        else:
+            self._unsent, self._sending = False, entry.default_now()
+            due_at = self._sending
+            try:
+                self.apply_entry(entry)
+            except Exception:
+                # Or it would stop beat again at the next start.
+                self.reserve(entry)
+                raise
+            finally:
+                self._sending = None
+            if self._unsent:
+                return entry, put_off
         next_entry = self.reserve(entry)
         ran_at = next_entry.last_run_at
         if ran_at is not None and maybe_make_aware(ran_at) > maybe_make_aware(due_at):
@@ -483,7 +497,20 @@ class Scheduler:
             next_entry.last_run_at = due_at
         if self.should_sync():
             self._do_sync()
-        return next_entry
+        return next_entry, next_time_to_run
+
+    def _drop_pending(self):
+        """Give up the publishes of entries that were changed or removed."""
+        for name, (entry, _, pending) in list(self._pending.items()):
+            if not self._is_scheduled(entry):
+                # Its retry would send it again when the connection is lost.
+                pending.publish.cancel()
+                del self._pending[name]
+
+    def _is_scheduled(self, entry):
+        # Not by identity: a schedule file makes new entries after each sync.
+        stored = self.schedule.get(entry.name)
+        return stored is not None and stored == entry
 
     def schedules_equal(self, old_schedules, new_schedules):
         if old_schedules is new_schedules is None:
@@ -506,7 +533,10 @@ class Scheduler:
         )
 
     def reserve(self, entry):
-        new_entry = self.schedule[entry.name] = next(entry)
+        new_entry = next(entry)
+        # Another thread may have changed or removed it during the publish.
+        if self._is_scheduled(entry):
+            self.schedule[entry.name] = new_entry
         return new_entry
 
     def apply_async(self, entry, producer=None, advance=True, **kwargs):
@@ -538,7 +568,8 @@ class Scheduler:
         except Exception as exc:
             if publishing and self._is_connection_error(exc):
                 self._unsent = True
-                self.__dict__.pop("producer", None)
+                if self._sending and isinstance(exc, PublishPending):
+                    self._pending[entry.name] = entry, self._sending, exc
             reraise(
                 SchedulingError,
                 SchedulingError(f"Couldn't apply scheduled task {entry.name}: {str(exc) or repr(exc)}"),
@@ -555,6 +586,8 @@ class Scheduler:
             return False  # The error of a task that ran right here.
         if isinstance(exc, OperationalError):
             exc = exc.__cause__
+        if "command not allowed when used memory" in str(exc):
+            return True  # A Redis without free memory, which refuses the message as a full queue does.
         # aiormq cancels a publish that waits for an answer when it gives up the connection.
         lost = (*self.app.async_connection.connection_errors, ConnectionError, TimeoutError, CancelledError)
         return isinstance(exc, lost)
@@ -569,7 +602,7 @@ class Scheduler:
         """Always None, with which a publish finds its connection by itself.
 
         A scheduler with a :meth:`tick` of its own passes this to :meth:`apply_async`. As in Celery
-        reading it waits for the broker, at first and after an outage, so that nothing counts as run.
+        the first read waits for the broker, so that nothing counts as run before it is there.
         """
 
         def on_error(exc, interval):

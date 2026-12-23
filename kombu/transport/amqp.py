@@ -1473,6 +1473,12 @@ class Transport(BaseTransport):
         )
 
     @property
+    def has_heartbeat(self) -> bool:
+        """Whether the connection is open and ends by itself when the broker falls silent."""
+        underlay = self._connection.transport if self.is_connected and self._connection else None
+        return underlay is not None and getattr(underlay.connection, "heartbeat_timeout", 0) > 0
+
+    @property
     def _on_own_loop(self) -> bool:
         """Whether the caller runs on the loop the connection was opened on.
 
