@@ -98,9 +98,11 @@ These settings no longer apply:
 - `worker_autoscaler`, with the rest of autoscaling. The asyncio pool has no
   `grow()` or `shrink()`, so there was nothing for an autoscaler to drive
 - The prefork settings `worker_timer`, `worker_timer_precision`,
-  `worker_pool_putlocks`, `worker_lost_wait`, `worker_proc_alive_timeout` and
-  `worker_eta_task_limit`, and `worker_agent`, which named a class nothing
-  loaded
+  `worker_pool_putlocks`, `worker_lost_wait` and `worker_proc_alive_timeout`,
+  and `worker_agent`, which named a class nothing loaded
+- `worker_eta_task_limit`, which limits how many tasks with a `countdown` or an
+  `eta` one worker holds until they are due. The worker here holds them without
+  a limit
 - `worker_detect_quorum_queues` and `worker_disable_prefetch`
 - The broker settings the URL carries: `broker_port`, `broker_user`,
   `broker_password`, `broker_vhost`, `broker_login_method`,
@@ -145,6 +147,27 @@ While Celery 5.x and celery-asyncio workers run side by side on RabbitMQ, start
 the 5.x ones with `--without-gossip`. A `Signature.election()` can otherwise
 crash them with an `IndexError`; with the option it only logs an error there.
 
+### Quorum queues and delayed tasks
+
+!!! warning "Move the clients before the workers"
+
+    A Celery 5.5 or later client sends a task with a `countdown` or an `eta`
+    for a quorum queue through the exchange `celery_delayed_27`, unless the
+    exchange of the queue is `direct`. The Celery 5.x workers declare that
+    exchange and bind their queues to it, and celery-asyncio workers do not.
+    When no 5.x worker ever bound the queue, RabbitMQ drops the task: that
+    send raises no error, no worker logs anything, and the result stays
+    `PENDING`. When the exchange does not exist either, a later send of the
+    client, also of another task, raises `NOT_FOUND`.
+
+Move the clients to celery-asyncio first, or keep a `direct` exchange, which is
+the default.
+
+In the other direction the task arrives, but celery-asyncio sends it to the
+queue at once, and the worker holds it until it is due. A Celery 5.7 worker
+does not raise its prefetch count for such tasks on a quorum queue. A few of
+them fill its prefetch, and the other tasks wait until the first one is due.
+
 ### Removed worker options
 
 - `-O` / `--optimization`: the `fair` profile only ever described the prefork
@@ -181,6 +204,27 @@ meta = app.backend.get_task_meta(result.id)
 
 The result backend supports native async operations (`aget_task_meta()`,
 `astore_result()`, etc.) using the async Redis client.
+
+## Behaviour that differs
+
+- A `task_prerun` receiver that raises `Reject`, `Ignore` or `Retry` stops the
+  task. Celery only logs the exception and runs the task
+- `on_failure` and `after_return` also run when `task_eager_propagates` or
+  `apply(throw=True)` raises the error of the task to the caller
+- A task with positional-only arguments refuses them as keywords when it is
+  sent. In Celery it fails in the worker
+- `acks_on_failure_or_timeout` in `task_annotations` applies to failures and to
+  timeouts. Celery 5.7 ignores it there
+- Beat goes on when the clock of the host is set back while it runs. The beat of
+  Celery sends nothing until the clock has caught up
+- `task_default_priority` also applies to `send_task()` with a name that the
+  sending process does not know
+- `strict_typing` can be set in the configuration too. In Celery it is only an
+  argument of the app
+- `EagerResult.get()` works inside a task. Celery raises a `RuntimeError` in a
+  worker
+- `crontab` refuses an expression of which it would drop a part, such as
+  `"10-20-30"`. Celery reads that as `"10-20"`
 
 ## Monitoring with Flower
 

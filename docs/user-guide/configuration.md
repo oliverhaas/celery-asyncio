@@ -170,6 +170,17 @@ The Valkey/Redis and PostgreSQL backends read `result_failure_expires` and
 `result_chord_expires`. Other backends ignore `result_failure_expires` and
 warn when they are built.
 
+### Your own backend class
+
+`override_backends` maps a URL scheme to the class that handles it:
+
+```python
+app.config_from_object({
+    "result_backend": "redis://localhost:6379/1",
+    "override_backends": {"redis": "mypackage.backends:MyRedisBackend"},
+})
+```
+
 ### Transport options
 
 `result_backend_transport_options` is passed through to the backend. The
@@ -245,6 +256,18 @@ acknowledged late; without `task_acks_late` the message is already gone by the
 time the task runs. The per-task attributes `acks_on_failure` and
 `acks_on_timeout` override the app setting.
 
+### Redelivery limit
+
+A message that comes back again and again, for example because its task ends the
+worker each time, is dropped after a number of deliveries. The task then has no
+result.
+
+| Broker | Default limit | Where to change it |
+|--------|---------------|--------------------|
+| RabbitMQ 4, quorum queue | 20 redeliveries | The queue argument `x-delivery-limit`, or a `delivery-limit` policy for a queue that exists. A dead letter exchange keeps the dropped messages |
+| Valkey, Redis, PostgreSQL | 20 deliveries | `delivery_limit` in `broker_transport_options`; `None` for no limit |
+| RabbitMQ, classic queue | none | |
+
 ### Worker loss
 
 A task that raises `SystemExit` or `KeyboardInterrupt` fails with
@@ -279,6 +302,11 @@ a prefetch count below what the pool can run at once leaves the rest of the
 pool idle. The count follows the pool's slots unless `-c` is set, so only a
 `-c` below `worker_loop_workers × worker_loop_concurrency + worker_sync_workers`
 can cause it.
+
+A task that waits for its `rate_limit` holds a slot too. A burst of them fills
+the prefetch count, and then tasks without a limit wait as well. Give
+rate-limited tasks a queue and a worker of their own. A task with a `rate_limit`
+and a `countdown` starts at the later of the two times.
 
 With `worker_enable_prefetch_count_reduction` on, a worker that reconnects
 while N tasks are still running comes back with the count lowered by one
@@ -351,6 +379,12 @@ compression configured can still read a compressed result. Roll the setting out
 to readers first if writers and readers run different versions.
 
 An unrecognised method raises `ImproperlyConfigured` when the backend is built.
+
+### Arguments in logs and events
+
+`task_repr_maxlevels` sets how many levels of nested arguments the logs and the
+events show. The default is 3, and anything deeper appears as `...`. 0 or `None`
+means no limit. The process that sends the task applies it.
 
 ## Task autodiscovery
 

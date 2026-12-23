@@ -65,6 +65,10 @@ def test_add(celery_worker, add):
 Without the `reload()` the worker answers with
 `Received unregistered task of type 'add'` and the result never arrives.
 
+A task of another `Celery()` app is sent to the broker of that app, so the
+fixture worker does not get it. Declare it with `@shared_task`, or define it on
+`celery_app`.
+
 For tasks that live in a module, name the module in `celery_includes` instead.
 The fixture imports it before the worker starts, so no `reload()` is needed:
 
@@ -97,6 +101,18 @@ run instead. They read the same `celery_config`, `celery_includes` and
 `celery_worker_parameters` fixtures, all of which are session-scoped already.
 Tasks have to be registered on `celery_session_app`, not on `celery_app`: the
 two are different instances.
+
+## Slow tasks
+
+The fixtures raise a `RuntimeError` when the worker has not stopped after 10
+seconds, for example because a task still runs. Give it more time with
+`celery_worker_parameters`:
+
+```python
+@pytest.fixture(scope="session")
+def celery_worker_parameters():
+    return {"shutdown_timeout": 30.0}
+```
 
 ## Available fixtures
 

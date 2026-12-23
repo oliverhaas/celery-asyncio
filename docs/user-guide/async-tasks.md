@@ -95,6 +95,21 @@ eta = datetime.now(tz=UTC) + timedelta(hours=1)
 async_task.apply_async(args=(42,), eta=eta)
 ```
 
+`celery beat` sends one task by its name, so an entry of `beat_schedule` cannot
+be a group, a chain or a chord. Send it from a task and schedule that task:
+
+```python
+from celery import group
+
+@app.task
+async def fetch_all():
+    await group(fetch_url.s(url) for url in URLS).aapply_async()
+
+app.conf.beat_schedule = {
+    "fetch-all": {"task": fetch_all.name, "schedule": 30.0},
+}
+```
+
 ## Priority
 
 Task priority is supported on both Valkey/Redis and AMQP transports:
