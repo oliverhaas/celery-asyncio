@@ -364,6 +364,9 @@ class Task:
     #: Defaults to the :setting:`task_soft_time_limit` setting.
     soft_time_limit = None
 
+    # The hard and the soft limit before control.time_limit() changed them. Clients still send these.
+    _sent_time_limits: tuple[float | None, float | None] | None = None
+
     #: The result store backend used for this task.
     backend = None
 

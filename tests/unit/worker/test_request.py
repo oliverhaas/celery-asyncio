@@ -39,6 +39,7 @@ from celery.exceptions import (
 )
 from celery.signals import before_task_publish, task_failure, task_retry, task_revoked
 from celery.worker import background
+from celery.worker import control
 from celery.worker import request as module
 from celery.worker import strategy
 from celery.worker.request import Request, create_request_cls
@@ -1840,7 +1841,7 @@ class test_Request(RequestCase):
 
 class test_create_request_class(RequestCase):
     def setup_method(self):
-        self.task = Mock(name="task")
+        self.task = Mock(name="task", _sent_time_limits=None)
         self.pool = Mock(name="pool")
         self.eventer = Mock(name="eventer")
         super().setup_method()
@@ -1944,6 +1945,32 @@ class test_create_request_class(RequestCase):
         assert job._apply_result
         weakref_ref.assert_called_with(self.pool.apply_async())
         assert job._apply_result is weakref_ref()
+
+    @pytest.mark.parametrize("prepared", [True, False], ids=["class of the strategy", "Request"])
+    @pytest.mark.parametrize(
+        ("sent", "applied"),
+        [([None, None], (30, 10)), ([60, 50], (30, 10)), ([60, 5], (30, 5)), ([20, 50], (20, 10))],
+        ids=["no limits", "limits of the task", "own soft limit", "own hard limit"],
+    )
+    def test_limits_set_by_a_command_apply_to_the_tasks_that_start_after_it(self, sent, applied, prepared):
+        @self.app.task(shared=False, time_limit=60, soft_time_limit=50)
+        def limited():
+            pass
+
+        self.task = limited
+        ref = Mock(name="weakref.ref")
+        job = self.xRequest(
+            limited.name,
+            id=uuid(),
+            timelimit=sent,
+            Request=self.create_request_cls(ref=ref, revoked_tasks=set()) if prepared else Request,
+        )
+
+        control.time_limit(Mock(app=self.app), limited.name, hard=30, soft=10)
+        job.execute_using_pool(self.pool)
+
+        options = self.pool.apply_async.call_args.kwargs
+        assert (options["timeout"], options["soft_timeout"]) == applied
 
     def test_execute_using_pool_with_use_fast_trace_task(self):
         self.app.use_fast_trace_task = True

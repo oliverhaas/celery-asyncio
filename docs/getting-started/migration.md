@@ -413,6 +413,11 @@ await result.aget(timeout=10)
 - A task that waits for its `rate_limit` does not keep a prefetch slot, so the
   tasks behind it run. `worker_eta_task_limit` counts it too, and
   `inspect reserved` and `query_task` show it
+- `control.time_limit()` applies to the tasks that start after it. In Celery the
+  worker says that it has set the limits, and goes on with the old ones
+- `control.add_consumer()` makes a queue that no worker has yet as sending a task
+  to it does, with `task_create_missing_queue_type`. In Celery it is always a
+  classic queue
 - `celery purge` has a space after `WARNING:`, and
   `beat.cron_starting_deadline=60` after `--` on the command line is read as a
   number. Celery raises a `KeyError`

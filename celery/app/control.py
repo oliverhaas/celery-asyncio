@@ -109,6 +109,15 @@ class Inspect:
                 return {node: reply for node, reply in by_node.items() if match(node, pattern, matcher)}
             return by_node
 
+    def _to(self, destination):
+        """Return the same object, or a copy that asks `destination`."""
+        if not destination:
+            return self
+        # copy() does not work on the classes that belong to an app.
+        inspect = object.__new__(type(self))
+        vars(inspect).update(vars(self), destination=destination)
+        return inspect
+
     def _request(self, command, **kwargs):
         return self._prepare(
             self.app.control.broadcast(
@@ -351,25 +360,11 @@ class Inspect:
         See Also:
             :meth:`broadcast` for supported keyword arguments.
         """
-        if destination:
-            old_destination = self.destination
-            self.destination = destination
-            try:
-                return self._request("ping")
-            finally:
-                self.destination = old_destination
-        return self._request("ping")
+        return self._to(destination)._request("ping")
 
     async def aping(self, destination=None):
         """Async version of :meth:`ping`."""
-        if destination:
-            old_destination = self.destination
-            self.destination = destination
-            try:
-                return await self._arequest("ping")
-            finally:
-                self.destination = old_destination
-        return await self._arequest("ping")
+        return await self._to(destination)._arequest("ping")
 
     def active_queues(self):
         """Return information about queues from which worker consumes tasks.
@@ -709,7 +704,7 @@ class Control:
         if result:
             for host in result:
                 for response in host.values():
-                    if isinstance(response["ok"], set):
+                    if isinstance(response.get("ok"), set):
                         task_ids.update(response["ok"])
 
         if task_ids:
@@ -736,7 +731,7 @@ class Control:
         if result:
             for host in result:
                 for response in host.values():
-                    if isinstance(response["ok"], set):
+                    if isinstance(response.get("ok"), set):
                         task_ids.update(response["ok"])
 
         if task_ids:
@@ -826,8 +821,10 @@ class Control:
         like automatic queues do).
 
         Note:
-            This command does not respect the default queue/exchange
-            options in the configuration.
+            The queue is made as one that a task is sent to: with
+            :setting:`task_create_missing_queue_type` and, when no exchange
+            is given, :setting:`task_create_missing_queue_exchange_type`.
+            With `options` the queue has only what they say.
 
         Arguments:
             queue (str): Name of queue to start consuming from.

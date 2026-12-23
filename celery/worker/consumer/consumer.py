@@ -142,11 +142,9 @@ Terminating it instead.
 """
 
 CANCEL_TASKS_BY_DEFAULT = """
-In Celery 5.1 we introduced an optional breaking change which
-on connection loss cancels all currently executed tasks with late acknowledgement enabled.
-These tasks cannot be acknowledged as the connection is gone, and the tasks are automatically redelivered
-back to the queue. You can enable this behavior using the worker_cancel_long_running_tasks_on_connection_loss
-setting. In Celery 5.1 it is set to False by default. The setting will be set to True by default in Celery 6.0.
+The connection to the broker is gone, so the running tasks with late acknowledgement cannot be acknowledged.
+The broker delivers them again, and they may run twice, because this worker lets them finish. To have them
+cancelled instead, set worker_cancel_long_running_tasks_on_connection_loss to True.
 """
 
 
@@ -682,7 +680,13 @@ class Consumer:
             # Re-select, don't just look up: a queue left out of `consume_from`
             # by an earlier cancel is dropped on reconnect (upstream 7f9a6e5d0).
             q = queues.select_add(queues[queue])
+        elif not (exchange or routing_key or options) and exchange_type in (None, "direct"):
+            # As the clients that send to it declare it, because RabbitMQ refuses a declaration that differs.
+            # "direct" is what control.add_consumer() sends when it got no type.
+            q = queues.select_add(queues.new_missing(queue))
         else:
+            if not options:
+                options["queue_arguments"] = queues.new_missing(queue).queue_arguments
             exchange = queue if exchange is None else exchange
             exchange_type = "direct" if exchange_type is None else exchange_type
             q = queues.select_add(

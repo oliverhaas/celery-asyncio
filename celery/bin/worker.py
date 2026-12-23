@@ -73,7 +73,10 @@ class Concurrency(IntParamType):
     def convert(self, value, param, ctx):
         if isinstance(value, str) and value.strip().lower() == "auto":
             return "auto"
-        return super().convert(value, param, ctx)
+        value = super().convert(value, param, ctx)
+        if value < 0:
+            self.fail(f"{value} is not a number of tasks.", param, ctx)
+        return value
 
 
 CELERY_BEAT = CeleryBeat()
@@ -104,10 +107,8 @@ _DETACH_OPTIONS_WITH_VALUE = ("--uid", "--gid")
 
 
 def loop_concurrency_option(ctx, param, value):
-    """Return the option or else the setting. The pool refuses 0 too, but with a traceback."""
-    if value is None:
-        value = ctx.obj.app.conf.worker_loop_concurrency
-    if value < 1:
+    """Refuse 0, in the setting too, with a message: the pool refuses it with a traceback."""
+    if (ctx.obj.app.conf.worker_loop_concurrency if value is None else value) < 1:
         raise click.BadParameter("worker_loop_concurrency must be at least 1")
     return value
 
@@ -178,6 +179,11 @@ def detach(
             return EX_FAILURE
 
 
+def unset_if_empty(ctx, param, value):
+    """Let the worker read the setting: one given after ``--`` is not in the configuration yet."""
+    return value or None
+
+
 def exit_past_stuck_threads(pool, exitcode):
     """Exit now if threads that the pool gave up on are still running.
 
@@ -211,7 +217,7 @@ def exit_now(exitcode):
     cls=CeleryOption,
     type=HOSTNAME,
     help_group="Worker Options",
-    help="Set custom hostname (e.g., 'w1@%%h').  Expands: %%h (hostname), %%n (name) and %%d, (domain).",
+    help="Set custom hostname (e.g., 'w1@%h').  Expands: %h (hostname), %n (name) and %d, (domain).",
 )
 @click.option(
     "-D",
@@ -227,7 +233,7 @@ def exit_now(exitcode):
     "--statedb",
     cls=CeleryOption,
     type=click.Path(),
-    callback=lambda ctx, _, value: value or ctx.obj.app.conf.worker_state_db,
+    callback=unset_if_empty,
     help_group="Worker Options",
     help="Path to the state database. The extension '.db' may be appended to the filename.",
 )
@@ -244,7 +250,7 @@ def exit_now(exitcode):
     "--prefetch-multiplier",
     type=int,
     metavar="<prefetch multiplier>",
-    callback=lambda ctx, _, value: value or ctx.obj.app.conf.worker_prefetch_multiplier,
+    callback=unset_if_empty,
     cls=CeleryOption,
     help_group="Worker Options",
     help="Set custom prefetch multiplier value for this worker instance.",
@@ -254,7 +260,7 @@ def exit_now(exitcode):
     "--concurrency",
     type=CONCURRENCY,
     metavar="<concurrency>",
-    callback=lambda ctx, _, value: value or ctx.obj.app.conf.worker_concurrency,
+    callback=unset_if_empty,
     cls=CeleryOption,
     help_group="Pool Options",
     help="Concurrency the prefetch count is based on. The asyncio pool takes its size from --loop-workers, "
@@ -271,15 +277,15 @@ def exit_now(exitcode):
 )
 @click.option(
     "--loop-workers",
-    type=int,
+    type=click.IntRange(min=0),
     cls=CeleryOption,
-    callback=lambda ctx, _, value: value or ctx.obj.app.conf.worker_loop_workers,
+    callback=unset_if_empty,
     help_group="Pool Options",
     help="Number of event loop threads for async tasks.",
 )
 @click.option(
     "--loop-concurrency",
-    type=int,
+    type=click.IntRange(min=0),
     cls=CeleryOption,
     callback=loop_concurrency_option,
     help_group="Pool Options",
@@ -287,9 +293,9 @@ def exit_now(exitcode):
 )
 @click.option(
     "--sync-workers",
-    type=int,
+    type=click.IntRange(min=0),
     cls=CeleryOption,
-    callback=lambda ctx, _, value: value or ctx.obj.app.conf.worker_sync_workers,
+    callback=unset_if_empty,
     help_group="Pool Options",
     help="Number of threads for sync tasks.",
 )
@@ -349,7 +355,7 @@ def exit_now(exitcode):
     "-s",
     "--schedule-filename",
     "--schedule",
-    callback=lambda ctx, _, value: value or ctx.obj.app.conf.beat_schedule_filename,
+    callback=unset_if_empty,
     cls=CeleryOption,
     help_group="Embedded Beat Options",
 )
@@ -402,7 +408,7 @@ def worker(
                 sys.executable,
                 argv,
                 logfile=logfile,
-                pidfile=pidfile,
+                pidfile=node_format(pidfile, hostname),
                 uid=uid,
                 gid=gid,
                 umask=kwargs.get("umask"),
@@ -419,7 +425,7 @@ def worker(
             loglevel=loglevel,
             logfile=logfile,  # node format handled by celery.app.log.setup
             pidfile=node_format(pidfile, hostname),
-            statedb=node_format(statedb, hostname),
+            statedb=node_format(statedb or app.conf.worker_state_db, hostname),
             no_color=ctx.obj.no_color,
             quiet=ctx.obj.quiet,
             **kwargs,

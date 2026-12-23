@@ -143,11 +143,7 @@ def query_task(state, ids, **kwargs):
 
 def _find_requests_by_id(ids):
     with worker_state._lock:
-        for task_id in ids:
-            try:
-                yield worker_state.requests[task_id]
-            except KeyError:
-                pass
+        return [worker_state.requests[task_id] for task_id in ids if task_id in worker_state.requests]
 
 
 def _state_of_task(request):
@@ -380,6 +376,8 @@ def time_limit(state, task_name=None, hard=None, soft=None, **kwargs):
         logger.error("Change time limit attempt for unknown task %s", task_name, exc_info=True)
         return nok("unknown task")
 
+    if task._sent_time_limits is None:
+        task._sent_time_limits = (task.time_limit, task.soft_time_limit)
     task.soft_time_limit = soft
     task.time_limit = hard
 
@@ -430,8 +428,9 @@ def disable_events(state):
     dispatcher = state.consumer.event_dispatcher
     if dispatcher is None:
         return nok("event dispatcher unavailable")
-    if "task" in dispatcher.groups:
-        dispatcher.groups.discard("task")
+    if not dispatcher.groups or "task" in dispatcher.groups:
+        # No groups stand for all of them, which is how a worker with -E starts.
+        dispatcher.groups = dispatcher.groups - {"task"} or {"worker"}
         logger.info("Events of group {task} disabled by remote.")
         return ok("task events disabled")
     return ok("task events already disabled")

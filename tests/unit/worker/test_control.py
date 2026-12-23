@@ -241,13 +241,15 @@ class test_ControlPanel:
         evd.groups = {"task"}
         assert "already enabled" in panel.handle("enable_events")["ok"]
 
-    def test_disable_events(self):
+    @pytest.mark.parametrize("groups", [{"task"}, set()], ids=["enabled by a command", "enabled by -E"])
+    def test_disable_events(self, groups):
         consumer = Consumer(self.app)
         panel = self.create_panel(consumer=consumer)
         evd = consumer.event_dispatcher
         evd.enabled = True
-        evd.groups = {"task"}
+        evd.groups = groups
         panel.handle("disable_events")
+        assert evd.groups
         assert "task" not in evd.groups
         assert "already disabled" in panel.handle("disable_events")["ok"]
 

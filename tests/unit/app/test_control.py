@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -511,6 +512,12 @@ class test_Control:
             _options={"connection": None},
         )
 
+    def test_revoke_by_stamped_headers_returns_the_error_of_a_worker(self):
+        replies = [{"w1": {"error": "boom"}}]
+        self.app.control.broadcast.return_value = replies
+
+        assert self.app.control.revoke_by_stamped_headers({"foo": "bar"}, reply=True) == replies
+
     def test_revoke_from_result(self):
         self.app.control.revoke = Mock(name="revoke")
         self.app.AsyncResult("foozbazzbar").revoke()
@@ -612,6 +619,25 @@ class test_async_commands:
         # terminate is revoke with terminate=True, and says so on the wire.
         assert self.app.control.abroadcast.call_args.args[0] == ("revoke" if name == "terminate" else name)
         assert result == (None if name == "election" else self.reply)
+
+    async def test_a_ping_of_one_worker_leaves_the_other_requests_alone(self):
+        inspect = self.app.control.inspect()
+        asked = asyncio.Event()
+
+        async def answer_the_ping_last(command, *args, **kwargs):
+            if command == "ping":
+                await asked.wait()
+            return self.reply
+
+        self.app.control.abroadcast.side_effect = answer_the_ping_last
+        async with asyncio.timeout(20), asyncio.TaskGroup() as tg:
+            tg.create_task(inspect.aping(destination=["w1"]))
+            await asyncio.sleep(0)
+            await inspect.astats()
+            asked.set()
+
+        calls = self.app.control.abroadcast.call_args_list
+        assert {call.args[0]: call.kwargs["destination"] for call in calls} == {"ping": ["w1"], "stats": None}
 
     async def test_purge_twin_purges(self):
         consumer = Mock(name="TaskConsumer_instance")

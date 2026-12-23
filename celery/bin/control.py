@@ -42,7 +42,11 @@ def _consume_arguments(meta, method, args):
                     break
                 raise click.UsageError(f"Command {method!r} takes arguments: {meta.signature}") from None
             else:
-                yield name, typ(arg) if typ is not None else arg
+                try:
+                    value = typ(arg) if typ is not None else arg
+                except ValueError:
+                    raise click.UsageError(f"Invalid value for {name}: {arg!r}") from None
+                yield name, value
                 consumed = i + 1
     finally:
         args[:] = args[consumed:]

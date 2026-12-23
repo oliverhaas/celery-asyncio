@@ -3,6 +3,7 @@
 """The ``celery call`` program used to send tasks from the command-line."""
 
 import click
+from kombu.exceptions import SerializerNotInstalled
 
 from celery.bin.base import (
     ISO8601,
@@ -62,6 +63,8 @@ def call(ctx, name, args, kwargs, eta, countdown, expires, serializer, queue, ex
             eta=eta,
             expires=expires,
         ).id
+    except SerializerNotInstalled as exc:
+        raise click.BadParameter(str(exc), ctx, param_hint="--serializer") from exc
     except Exception as exc:
         handle_remote_command_error("call", exc)
     ctx.obj.echo(task_id)

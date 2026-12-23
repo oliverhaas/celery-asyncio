@@ -142,6 +142,27 @@ def test_the_concurrency_flag_takes_a_number_or_auto(argument, expected, cli_run
 
 
 @pytest.mark.usefixtures("logging_already_set_up")
+@pytest.mark.parametrize(
+    ("setting", "attribute"),
+    [
+        ("worker_concurrency", "concurrency"),
+        ("worker_prefetch_multiplier", "prefetch_multiplier"),
+        ("worker_loop_concurrency", "loop_concurrency"),
+        ("worker_sync_workers", "sync_workers"),
+    ],
+)
+def test_a_setting_after_the_options_reaches_the_worker(setting, attribute, cli_runner: CliRunner, restore_app_conf):
+    assert getattr(run_worker(cli_runner, ["--", f"{setting}=7"]), attribute) == 7
+
+
+@pytest.mark.parametrize("option", ["--concurrency", "--loop-workers", "--loop-concurrency", "--sync-workers"])
+def test_a_negative_size_is_a_usage_error(option, cli_runner: CliRunner):
+    res = cli_runner.invoke(celery, ["-A", "tests.unit.bin.proj.app", "worker", option, "-1"])
+
+    assert res.exit_code == 2, (res, res.output)
+
+
+@pytest.mark.usefixtures("logging_already_set_up")
 def test_the_worker_exits_past_stuck_threads(cli_runner: CliRunner, restore_app_conf):
     with patch("celery.bin.worker.exit_past_stuck_threads") as exit_past:
         worker = run_worker(cli_runner, [])
@@ -212,12 +233,17 @@ def test_detach_reexecutes_without_the_uid_and_gid_values(cli_runner: CliRunner)
         "1000",
         "--gid",
         "2000",
+        "--hostname",
+        "w1@example.com",
+        "--pidfile",
+        "%n.pid",
     ]
     with patch("celery.bin.worker.detach", return_value=0) as detach, patch.object(sys, "argv", command):
         res = cli_runner.invoke(celery, command[1:], catch_exceptions=False)
 
     assert res.exit_code == 0, (res, res.output)
-    assert detach.call_args.args[1] == ["-m", "celery", "-A", "tests.unit.bin.proj.app", "worker"]
+    assert detach.call_args.args[1][:5] == ["-m", "celery", "-A", "tests.unit.bin.proj.app", "worker"]
+    assert detach.call_args.kwargs["pidfile"] == "w1.pid"
     assert detach.call_args.kwargs["uid"] == "1000"
     assert detach.call_args.kwargs["gid"] == "2000"
 

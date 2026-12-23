@@ -220,6 +220,13 @@ def test_compile_arguments(command, argv, expected):
     assert _compile_arguments(command, list(argv)) == expected
 
 
+def test_an_argument_of_the_wrong_type_is_a_usage_error(cli_runner: CliRunner):
+    res = cli_runner.invoke(celery, [*_GLOBAL_OPTIONS, "control", "time_limit", "t.add", "ten"])
+
+    assert res.exit_code == 2, (res, res.output)
+    assert "Invalid value for soft: 'ten'" in res.output
+
+
 def test_compile_arguments_leaves_no_positional_behind():
     args = ["SIGTERM", "id1"]
     _compile_arguments("terminate", args)

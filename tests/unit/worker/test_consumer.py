@@ -1928,6 +1928,26 @@ class test_Consumer_TaskQueues(ConsumerTestCase):
             assert c.task_consumer.consuming_from(queue)
             assert list(c.app.amqp.queues.consume_from) == list(c.app.amqp.queues) == [queue.name]
 
+    @pytest.mark.parametrize(
+        ("arguments", "queue_arguments", "exchange_type"),
+        [
+            ({}, {"x-queue-type": "quorum"}, "topic"),
+            ({"exchange": "other", "routing_key": "key"}, {"x-queue-type": "quorum"}, "direct"),
+            ({"durable": False}, {}, "direct"),
+        ],
+        ids=["a name", "exchange and routing key", "options"],
+    )
+    async def test_add_task_queue_creates_a_queue_as_the_clients_do(self, arguments, queue_arguments, exchange_type):
+        self.app.conf.update(task_create_missing_queue_type="quorum", task_create_missing_queue_exchange_type="topic")
+        async with KombuConnection("memory://") as conn:
+            c = await self.consumer_on(conn, [])
+
+            await c.add_task_queue(self.extra, exchange_type="direct", **arguments)
+
+            queue = c.app.amqp.queues[self.extra]
+            assert queue.queue_arguments == queue_arguments
+            assert queue.exchange.type == exchange_type
+
     async def test_a_worker_that_drains_takes_no_new_queue(self, monkeypatch):
         monkeypatch.setattr(worker_state, "is_draining", True)
         received = []

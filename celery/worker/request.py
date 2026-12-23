@@ -396,6 +396,17 @@ class Request:
         # used similarly to reply_to
         return self._request_dict["correlation_id"]
 
+    def _limits_to_apply(self, task):
+        """Return the hard and the soft time limit of the message, or else of the task."""
+        if task._sent_time_limits is not None:
+            # A sender copies the limits of the task into the message, and control.time_limit() has replaced those.
+            self.time_limits = self._request_dict["timelimit"] = tuple(
+                None if limit == sent else limit
+                for limit, sent in zip(self.time_limits, task._sent_time_limits, strict=True)
+            )
+        hard, soft = self.time_limits
+        return hard or task.time_limit, soft or task.soft_time_limit
+
     def execute_using_pool(self, pool: BasePool, **kwargs):
         """Used by the worker to send this task to the pool.
 
@@ -411,7 +422,7 @@ class Request:
         if self.revoked():
             raise TaskRevokedError(task_id)
 
-        time_limit, soft_time_limit = self.time_limits
+        time_limit, soft_time_limit = self._limits_to_apply(task)
         trace = fast_trace_task if self._app.use_fast_trace_task else trace_task_ret
         result = pool.apply_async(
             trace,
@@ -420,8 +431,8 @@ class Request:
             timeout_callback=self.on_timeout,
             callback=self.on_success,
             error_callback=self.on_failure,
-            soft_timeout=soft_time_limit or task.soft_time_limit,
-            timeout=time_limit or task.time_limit,
+            soft_timeout=soft_time_limit,
+            timeout=time_limit,
             correlation_id=task_id,
         )
         # cannot create weakref to None
@@ -1000,8 +1011,6 @@ def create_request_cls(
     trace=None,
     app=current_app,
 ):
-    default_time_limit = task.time_limit
-    default_soft_time_limit = task.soft_time_limit
     apply_async = pool.apply_async
     acks_late = task.acks_late
     events = eventer and eventer.enabled
@@ -1015,7 +1024,7 @@ def create_request_cls(
             if self.revoked():
                 raise TaskRevokedError(task_id)
 
-            time_limit, soft_time_limit = self.time_limits
+            time_limit, soft_time_limit = self._limits_to_apply(task)
             result = apply_async(
                 trace,
                 args=(self.type, task_id, self.request_dict, self.body, self.content_type, self.content_encoding),
@@ -1023,8 +1032,8 @@ def create_request_cls(
                 timeout_callback=self.on_timeout,
                 callback=self.on_success,
                 error_callback=self.on_failure,
-                soft_timeout=soft_time_limit or default_soft_time_limit,
-                timeout=time_limit or default_time_limit,
+                soft_timeout=soft_time_limit,
+                timeout=time_limit,
                 correlation_id=task_id,
             )
             # cannot create weakref to None
