@@ -2,21 +2,26 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+from functools import wraps
 from urllib.parse import urlparse, urlunparse
 
 import pytest
 
+from celery import Task
+from celery.canvas import Signature, _chain, _chord, chunks, group, xmap
 from celery.contrib.pytest import (  # noqa: F401
     celery_app,
     celery_parameters,
     celery_session_app,
     celery_session_worker,
-    celery_worker_parameters,
     use_celery_app_trap,
 )
 from celery.contrib.testing.manager import Manager
-from tests.integration.tasks import get_redis_connection
+from celery.result import AsyncResult, EagerResult, ResultSet
+from celery.utils.eventloop import LoopRunner
+from tests.integration.tasks import ASYNC, get_redis_connection
 
 # We import the pytest plugin fixtures here since the plugin isn't
 # registered via entry_points (no `python setup.py develop`).
@@ -111,6 +116,37 @@ def check_for_logs(caplog, message: str, max_wait: float = 1.0, interval: float 
     return False
 
 
+@pytest.fixture(scope="session", autouse=True)
+def async_client():
+    """With TEST_ASYNC=1, send and wait with the async method wherever a test calls the sync one."""
+    if not ASYNC:
+        yield
+        return
+    client = LoopRunner("test-client")
+
+    def through_async(sync_method, async_method):
+        @wraps(sync_method)
+        def method(*args, **kwargs):
+            # The embedded worker shares the process, and what it calls has to stay as it is.
+            if threading.current_thread() is not threading.main_thread():
+                return sync_method(*args, **kwargs)
+            return client.run(async_method(*args, **kwargs))
+
+        return method
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            Task, "__call__", through_async(Task.__call__, lambda task, *args, **kwargs: task._acall(args, kwargs))
+        )
+        for cls in (Task, Signature, _chain, group, _chord, xmap, chunks):
+            mp.setattr(cls, "apply_async", through_async(cls.apply_async, cls.aapply_async))
+        for cls in (AsyncResult, EagerResult, ResultSet):
+            for name in ("get", "forget", "revoke"):
+                mp.setattr(cls, name, through_async(getattr(cls, name), getattr(cls, f"a{name}")))
+        yield
+    client.stop()
+
+
 @pytest.fixture(scope="session")
 def celery_config(request):
     config = {
@@ -138,6 +174,12 @@ def celery_enable_logging():
 @pytest.fixture(scope="session")
 def celery_worker_pool():
     return "asyncio"
+
+
+@pytest.fixture(scope="session")
+def celery_worker_parameters():
+    """Let four tasks of each kind overlap; the default of one sync thread runs the test tasks one by one."""
+    return {"loop_concurrency": 4, "sync_workers": 4, "concurrency": 8}
 
 
 @pytest.fixture(scope="session")

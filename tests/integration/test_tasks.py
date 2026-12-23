@@ -157,7 +157,6 @@ class test_tasks:
         with pytest.raises(celery.exceptions.TimeoutError):
             result.get(timeout=5)
 
-    @pytest.mark.skip(reason="asyncio pool processes too fast for queue backlog to form")
     @pytest.mark.timeout(60)
     @flaky
     def test_expired(self, manager):
@@ -226,7 +225,6 @@ class test_tasks:
         assert result.failed() is True
         assert result.successful() is False
 
-    @pytest.mark.skip(reason="asyncio pool processes too fast for queue backlog to form")
     @flaky
     def test_revoked(self, manager):
         """Testing revoking of task"""
@@ -278,9 +276,7 @@ class test_tasks:
             # not match the task's stamps, allowing those tasks to proceed successfully.
             worker_state.revoked_stamps.clear()
 
-    @pytest.mark.skip(reason="event loop lifecycle issue in sync wait_until_idle cleanup")
-    @pytest.mark.timeout(20)
-    @pytest.mark.flaky(reruns=2)
+    @pytest.mark.timeout(120)
     def test_revoked_by_headers_complex_canvas(self, manager, subtests):
         """Testing revoking of task using a stamped header"""
         try:
@@ -470,8 +466,6 @@ class test_tasks:
 
         assert result.status == "FAILURE"
 
-    # Requires investigation why it randomly succeeds/fails
-    @pytest.mark.skip(reason="Randomly fails")
     def test_task_accepted(self, manager, sleep=1):
         r1 = sleeping.delay(sleep)
         sleeping.delay(sleep)
@@ -600,21 +594,28 @@ class test_apply_tasks:
         assert grandchild_data["root_id"] == parent_data["task_id"]
 
 
-@pytest.mark.skip(reason="worker runs in separate thread; caplog cannot capture cross-thread log records")
 class test_trace_log_arguments:
     args = "CUSTOM ARGS"
     kwargs = "CUSTOM KWARGS"
 
-    def assert_trace_log(self, caplog, result, expected):
-        # wait for logs from worker
-        time.sleep(0.01)
+    @pytest.fixture(autouse=True)
+    def info_logs(self, caplog, celery_session_worker):
+        with caplog.at_level(logging.INFO):
+            celery_session_worker.consumer.update_strategies()
+            yield
+        celery_session_worker.consumer.update_strategies()
 
-        records = [
-            (r.name, r.levelno, r.msg, r.data["args"], r.data["kwargs"])
-            for r in caplog.records
-            if r.name in {"celery.worker.strategy", "celery.app.trace"}
-            if r.data["id"] == result.task_id
-        ]
+    def assert_trace_log(self, caplog, result, expected):
+        deadline = time.monotonic() + 5
+        records = []
+        while len(records) < len(expected) and time.monotonic() < deadline:
+            time.sleep(0.01)
+            records = [
+                (r.name, r.levelno, r.msg, r.data["args"], r.data["kwargs"])
+                for r in list(caplog.records)
+                if r.name in {"celery.worker.strategy", "celery.app.trace"}
+                if r.data["id"] == result.task_id
+            ]
         assert records == [(*e, self.args, self.kwargs) for e in expected]
 
     def call_task_with_reprs(self, task):
@@ -732,9 +733,6 @@ class test_task_replacement:
         assert assertion_result
 
     def test_replaced_task_nesting_level_1(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
-
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
 
@@ -757,9 +755,6 @@ class test_task_replacement:
         assert redis_messages == expected_messages
 
     def test_replaced_task_nesting_chain(self, manager):
-        if not manager.app.conf.result_backend.startswith("redis"):
-            raise pytest.skip("Requires redis result backend.")
-
         redis_connection = get_redis_connection()
         redis_connection.delete("redis-echo")
 

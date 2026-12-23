@@ -1,10 +1,14 @@
+import asyncio
+import inspect
 import os
 from collections.abc import Iterable
+from functools import partial, wraps
 from time import sleep
 
 from pydantic import BaseModel
 
-from celery import Signature, Task, chain, chord, group, shared_task
+import celery
+from celery import Signature, Task, chain, chord, group
 from celery.canvas import signature
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.utils.log import get_task_logger
@@ -32,6 +36,32 @@ def get_redis_connection():
 
 
 logger = get_task_logger(__name__)
+
+#: With TEST_ASYNC=1 every test task is an ``async def`` task and conftest sends and waits with the async API.
+ASYNC = os.environ.get("TEST_ASYNC") == "1"
+
+
+def async_version(fun):
+    """Return the twin of `fun` in async_tasks, or a coroutine function around it if it has none."""
+    from . import async_tasks
+
+    if twin := getattr(async_tasks, fun.__name__, None):
+        twin.__module__ = fun.__module__
+        return twin
+
+    @wraps(fun)
+    async def around(*args, **kwargs):
+        await asyncio.sleep(0)
+        return fun(*args, **kwargs)
+
+    around.__signature__ = inspect.signature(fun)
+    return around
+
+
+def shared_task(fun=None, /, **options):
+    if fun is None:
+        return partial(shared_task, **options)
+    return celery.shared_task(**options)(async_version(fun) if ASYNC else fun)
 
 
 @shared_task
@@ -398,6 +428,9 @@ class ClassBasedAutoRetryTask(Task):
         if self.request.retries:
             return self.request.retries
         raise ValueError()
+
+    if ASYNC:
+        run = async_version(run)
 
 
 # The signatures returned by these tasks wouldn't actually run because the

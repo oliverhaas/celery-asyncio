@@ -2792,7 +2792,8 @@ class test_chord:
         result = workflow.apply_async()
 
         with monkeypatch.context() as broker_down:
-            broker_down.setattr(manager.app.tasks[identity.name], "apply_async", Mock(side_effect=ConnectionError))
+            for name in ("apply_async", "aapply_async"):
+                broker_down.setattr(manager.app.tasks[identity.name], name, Mock(side_effect=ConnectionError))
             with pytest.raises(ConnectionError):
                 workflow.apply_async()
 
