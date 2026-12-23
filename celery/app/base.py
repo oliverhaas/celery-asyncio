@@ -1242,6 +1242,14 @@ class Celery:
             connection: Connection to publish on, when there is no producer.
             **options: Additional options for asend_task_message.
         """
+
+        async def publish(producer):
+            await self.amqp.asend_task_message(producer, name, message, **options)
+
+        await self._publish_with(publish, task_id, ignore_result, producer, connection)
+
+    async def _publish_with(self, publish, task_id, ignore_result, producer, connection):
+        """Call `publish` with `producer`, or else with one on `connection` or on this loop's own."""
         if producer is not None:
             # Entered by whoever opened it, and theirs to close.
             context = nullcontext(producer)
@@ -1252,7 +1260,7 @@ class Celery:
         async with context as producer:
             if not ignore_result:
                 self.backend.on_task_call(producer, task_id)
-            await self.amqp.asend_task_message(producer, name, message, **options)
+            await publish(producer)
 
     def _send_task_message(self, producer, name, message, task_id, ignore_result, connection=None, **options):
         """Send the prepared task message to the broker (sync wrapper).
@@ -1264,16 +1272,20 @@ class Celery:
             task_id: Task ID.
             ignore_result: Whether to ignore the result.
             connection: Connection to publish on, when there is no producer.
-            **options: Additional options for send_task_message.
+            **options: Additional options for asend_task_message.
         """
         # On the process-wide background loop rather than `async_to_sync`,
         # which would build a throwaway loop per call and so a throwaway
         # broker connection with it. See `celery.utils.eventloop`.
-        default_loop_runner().run(
-            self._asend_task_message(
-                name, message, task_id, ignore_result, producer=producer, connection=connection, **options
-            )
-        )
+        runner = default_loop_runner()
+        # Before the first signal: its receivers may already act on a task that is never sent.
+        runner.refuse_in_running_loop()
+        # The receivers of both signals run here, in the caller's thread, where
+        # its database transaction, its thread locals and a nested delay() work.
+        publish, published = self.amqp.prepare_publish(name, message, **options)
+        coro = self._publish_with(publish, task_id, ignore_result, producer, connection)
+        runner.run(coro)
+        published()
 
     def send_task(
         self,

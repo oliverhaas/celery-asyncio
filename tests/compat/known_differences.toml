@@ -721,16 +721,6 @@ the loader [the loader of an app] cmdline_config_parser, beat: raises KeyError -
 '''
 
 [[difference]]
-cause = "Receivers of the publish signals run in another thread"
-kind = "bug"
-reason = "Database connections and other thread locals of the caller are missing there, current_app is another app, and a receiver cannot send a task (S7 of the compatibility report)."
-behaviour = '''
-receivers of the publish signals [after_task_publish] can send a task: AsyncResult -> str
-receivers of the publish signals [before_task_publish] current_app: compat -> default
-receivers of the publish signals [{after_task_publish,before_task_publish}] in the thread of the caller: True -> False
-'''
-
-[[difference]]
 cause = "Receivers of the signals of a worker cannot send tasks"
 kind = "bug"
 reason = "delay() raises a RuntimeError on the event loop of the worker, and send() of the signal only logs it (S8 of the compatibility report)."

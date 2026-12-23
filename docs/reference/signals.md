@@ -10,6 +10,13 @@ A `task_prerun` receiver can stop the task: when it raises `Ignore`, `Reject` or
 A `task.retry()` there fails the task when it has no retries left. Any other
 error is logged, and the task runs.
 
+The receivers of `before_task_publish` and `after_task_publish` run in the
+thread that sends the task, so `delay()` in a request or in a sync task gives
+them its database transaction and its thread locals. They run once for each
+task, however often the publish is retried, and `after_task_publish` runs when
+the broker has the message. With `adelay()` and the other async forms they run
+in the event loop: they must not block, and cannot call `delay()` themselves.
+
 ::: celery.signals
     options:
       members:

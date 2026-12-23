@@ -136,15 +136,22 @@ class LoopRunner:
         dunder invoked by third-party code, uses `run_from_any_thread`.
         """
 
-        if current_loop() is not None:
+        try:
+            self.refuse_in_running_loop()
+        except RuntimeError:
             coro.close()
+            raise
+        return self.run_from_any_thread(coro)
+
+    def refuse_in_running_loop(self) -> None:
+        """Raise the RuntimeError of :meth:`run` if a loop runs in this thread."""
+
+        if current_loop() is not None:
             raise RuntimeError(
                 "Cannot block on the background loop from inside a running event loop. "
                 "Await the async form instead, for example asend_task() rather than send_task(), "
                 "or adelay()/aapply_async() rather than delay()/apply_async()."
             )
-
-        return self.run_from_any_thread(coro)
 
     def run_from_any_thread(self, coro: Coroutine[Any, Any, _R]) -> _R:
         """Run `coro` on the background loop, blocking the caller either way.

@@ -600,8 +600,8 @@ class AMQP:
             raise ValueError(f"{what} is out of range: {s!r}")
         return s
 
-    def _create_async_task_sender(self):
-        """Build the coroutine function that publishes a task message."""
+    def _create_publish_preparer(self):
+        """Build the function behind :attr:`prepare_publish`."""
         amqp = self
         default_retry = self.app.conf.task_publish_retry
         default_policy = self.app.conf.task_publish_retry_policy
@@ -618,8 +618,7 @@ class AMQP:
         default_serializer = self.app.conf.task_serializer
         default_compressor = self.app.conf.task_compression
 
-        async def asend_task_message(
-            producer,
+        def prepare_publish(
             name,
             message,
             exchange=None,
@@ -636,7 +635,7 @@ class AMQP:
             exchange_type=None,
             **kwargs,
         ):
-            """Publish one task message.
+            """Return how to publish one task message, after sending `before_task_publish`.
 
             Anything left in `kwargs` becomes a message property, so every
             option that steers the publish rather than describing the message
@@ -711,52 +710,70 @@ class AMQP:
                     retry_policy=_rp,
                 )
 
-            # Declared by the publish, so the retry policy covers them too.
-            declarations = [entity for entity in declare or () if hasattr(entity, "declare")]
-            # RabbitMQ knows its exchanges, and refuses a declaration that differs from the one it has.
-            if exchange and getattr(producer.connection, "driver_type", None) != "amqp":
-                exname = exchange.name if isinstance(exchange, Exchange) else exchange
-                if not any(_is_bound_to(entity, exname) for entity in declarations):
-                    # Without a server that does, the transport has to be told the type. The queue of
-                    # a retry is not known here, that of a Broadcast is not the one to declare.
-                    declarations += [q.exchange for q in (queue, *queues.values()) if _is_bound_to(q, exname)][:1]
+            async def publish(producer):
+                # Declared by the publish, so the retry policy covers them too.
+                declarations = [entity for entity in declare or () if hasattr(entity, "declare")]
+                # RabbitMQ knows its exchanges, and refuses a declaration that differs from the one it has.
+                if exchange and getattr(producer.connection, "driver_type", None) != "amqp":
+                    exname = exchange.name if isinstance(exchange, Exchange) else exchange
+                    if not any(_is_bound_to(entity, exname) for entity in declarations):
+                        # Without a server that does, the transport has to be told the type. The queue of
+                        # a retry is not known here, that of a Broadcast is not the one to declare.
+                        declarations += [q.exchange for q in (queue, *queues.values()) if _is_bound_to(q, exname)][:1]
 
-            await producer.publish(
-                body,
-                exchange=exchange,
-                routing_key=routing_key,
-                serializer=serializer or default_serializer,
-                compression=compression or default_compressor,
-                retry=retry,
-                retry_policy=_rp,
-                delivery_mode=delivery_mode,
-                headers=headers2,
-                declare=declarations,
-                **properties,
-            )
-
-            if after_receivers:
-                send_after_publish(sender=name, body=body, headers=headers2, exchange=exchange, routing_key=routing_key)
-            if sent_event:
-                evd = event_dispatcher or amqp._event_dispatcher
-                exname = exchange
-                if isinstance(exname, Exchange):
-                    exname = exname.name
-                sent_event.update(
-                    {
-                        "queue": qname,
-                        "exchange": exname,
-                        "routing_key": routing_key,
-                    }
+                await producer.publish(
+                    body,
+                    exchange=exchange,
+                    routing_key=routing_key,
+                    serializer=serializer or default_serializer,
+                    compression=compression or default_compressor,
+                    retry=retry,
+                    retry_policy=_rp,
+                    delivery_mode=delivery_mode,
+                    headers=headers2,
+                    declare=declarations,
+                    **properties,
                 )
-                evd.publish("task-sent", sent_event, producer, retry=retry, retry_policy=_rp)
+                if sent_event:
+                    evd = event_dispatcher or amqp._event_dispatcher
+                    exname = exchange
+                    if isinstance(exname, Exchange):
+                        exname = exname.name
+                    sent_event.update(
+                        {
+                            "queue": qname,
+                            "exchange": exname,
+                            "routing_key": routing_key,
+                        }
+                    )
+                    evd.publish("task-sent", sent_event, producer, retry=retry, retry_policy=_rp)
 
-        return asend_task_message
+            def published():
+                if after_receivers:
+                    send_after_publish(
+                        sender=name, body=body, headers=headers2, exchange=exchange, routing_key=routing_key
+                    )
+
+            return publish, published
+
+        return prepare_publish
 
     @cached_property
-    def asend_task_message(self):
-        """Async version of send_task_message."""
-        return self._create_async_task_sender()
+    def prepare_publish(self):
+        """Prepare the publish of a task message in the thread of the caller.
+
+        Takes the arguments of :meth:`asend_task_message` but the producer, and
+        returns two functions: ``await publish(producer)``, for the event loop
+        that has the connection, and ``published()``, to call after it. Both
+        publish signals are sent by the thread that calls the synchronous parts.
+        """
+        return self._create_publish_preparer()
+
+    async def asend_task_message(self, producer, name, message, **options):
+        """Publish one task message."""
+        publish, published = self.prepare_publish(name, message, **options)
+        await publish(producer)
+        published()
 
     @cached_property
     def default_queue(self):

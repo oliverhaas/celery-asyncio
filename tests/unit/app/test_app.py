@@ -4,6 +4,7 @@ import importlib
 import inspect
 import os
 import ssl
+import threading
 import typing
 import uuid
 import warnings
@@ -31,6 +32,7 @@ from celery.backends.base import Backend
 from celery.exceptions import DuplicateTaskNameWarning, ImproperlyConfigured
 from celery.loaders.base import unconfigured
 from celery.platforms import pyimplementation
+from celery.signals import after_task_publish, before_task_publish
 from celery.utils.collections import DictAttribute
 from celery.utils.objects import Bunch
 from celery.utils.promises import promise
@@ -1564,7 +1566,7 @@ class test_App:
             assert main_backend is thread_backend
 
     def test_send_task_without_ignore_result_leaves_it_to_the_task(self):
-        with patch.object(self.app.amqp, "asend_task_message") as send:
+        with patch.object(self.app, "_send_task_message") as send:
             result = self.app.send_task("foo")
         assert send.call_args.args[2].headers["ignore_result"] is None
         assert not result.ignored
@@ -1575,7 +1577,7 @@ class test_App:
         assert send.call_args.args[2].headers["ignore_result"] is None
 
     def test_send_task_passes_an_explicit_ignore_result(self):
-        with patch.object(self.app.amqp, "asend_task_message") as send:
+        with patch.object(self.app, "_send_task_message") as send:
             result = self.app.send_task("foo", ignore_result=True)
         assert send.call_args.args[2].headers["ignore_result"] is True
         assert result.ignored
@@ -1992,24 +1994,20 @@ class test_broker_connection_reuse:
     def test_send_task_publishes_with_the_producer_it_is_given(self):
         app = self._app("t.reuse.producer")
         given = app.amqp.Producer(app.connection_for_write())
-        published = []
 
-        with patch.object(app.amqp, "asend_task_message") as send:
-            send.side_effect = lambda producer, *a, **kw: published.append(producer)
+        with patch.object(given, "publish") as publish:
             app.send_task("t.reuse.producer", producer=given)
 
-        assert published == [given]
+        publish.assert_awaited_once()
 
     def test_a_group_publishes_with_the_producer_it_is_given(self):
         app = self._app("t.reuse.group")
         given = app.amqp.Producer(app.connection_for_write())
-        published = []
 
-        with patch.object(app.amqp, "asend_task_message") as send:
-            send.side_effect = lambda producer, *a, **kw: published.append(producer)
+        with patch.object(given, "publish") as publish:
             group([app.signature("t.reuse.group")] * 2).apply_async(producer=given)
 
-        assert published == [given, given]
+        assert publish.await_count == 2
 
     async def test_an_async_group_publishes_with_the_producer_it_is_given(self):
         app = self._app("t.reuse.agroup")
@@ -2072,6 +2070,52 @@ class test_connection_options:
     def test_a_read_connection_uses_the_read_url(self):
         app = self._app("amqp://h//", broker_read_url="amqp://reader//")
         assert app.connection_for_read().as_uri() == "amqp://reader//"
+
+
+class test_publish_signals:
+    def test_a_receiver_can_send_a_task_from_the_thread_of_the_caller(self):
+        app = Celery(set_as_current=False, broker="memory://")
+        threads = []
+
+        def record(sender, headers, **kwargs):
+            if sender == "t.outer":
+                threads.append(threading.current_thread())
+                headers["added"] = "yes"
+                app.send_task("t.nested", queue="signals")
+
+        before_task_publish.connect(record)
+        after_task_publish.connect(record)
+        try:
+            app.send_task("t.outer", queue="signals")
+        finally:
+            before_task_publish.disconnect(record)
+            after_task_publish.disconnect(record)
+
+        assert threads == [threading.current_thread()] * 2
+
+        async def read():
+            async with app.connection_for_read() as conn:
+                channel = await conn.default_channel()
+                return [(await channel.get("signals", no_ack=True)).headers for _ in range(3)]
+
+        headers = asyncio.run(read())
+        assert [h["task"] for h in headers] == ["t.nested", "t.outer", "t.nested"]
+        assert headers[1]["added"] == "yes"
+
+    async def test_nothing_is_announced_for_a_task_that_a_running_loop_refuses(self):
+        announced = []
+
+        def record(sender, **kwargs):
+            announced.append(sender)
+
+        before_task_publish.connect(record)
+        try:
+            with pytest.raises(RuntimeError, match="asend_task"):
+                self.app.send_task("t.refused")
+        finally:
+            before_task_publish.disconnect(record)
+
+        assert announced == []
 
 
 class test_defaults:
