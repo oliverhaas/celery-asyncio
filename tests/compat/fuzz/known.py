@@ -81,3 +81,70 @@ def _(case, path, classic, ours):
 @known("canvas", "an errback of a nested chord runs once, for the outer body")
 def _(case, path, classic, ours):
     return path[-1:] == ("link_error",) and isinstance(classic, list) and len(classic) > len(ours or ())
+
+
+def canvas_of(case):
+    """Return the canvas of a case with what its steps join to it."""
+    return ("chain", [case["canvas"], *(step[1] for step in case["steps"] if step[0] == "|")])
+
+
+def ends_in_group(data):
+    match data:
+        case ("chain", items):
+            return ends_in_group(items[-1])
+        case ("chord", _, body):
+            return ends_in_group(body)
+    return data[0] == "group"
+
+
+def has_step_after_chord_with_group(data):
+    """Whether a step follows a chord that ends in a group. A group after a group is such a chord."""
+    if data[0] not in {"chain", "group", "chord"}:
+        return False
+    after_group = after_chord = False
+    for item in data[1] if data[0] == "chain" else ():
+        if after_chord:
+            return True
+        after_chord = ends_in_group(item) and (after_group or item[0] != "group")
+        after_group = ends_in_group(item)
+    return any(map(has_step_after_chord_with_group, [*data[1], *data[2:]]))
+
+
+def both_have_ids(classic, ours):
+    return "<id " in str(classic) and "<id " in str(ours)
+
+
+@known("canvas", "a step after a chord that ends in a group runs once")
+def _(case, path, classic, ours):
+    return path != () and has_step_after_chord_with_group(canvas_of(case))
+
+
+@known("canvas", "only the last task of an eager chain has the id of the chain")
+def _(case, path, classic, ours):
+    def chained(data):
+        return isinstance(data, tuple) and data[:1] == ("chain",) and len(data[1]) > 1
+
+    eager = case["how"] == "run eagerly" and anywhere(canvas_of(case), chained)
+    return eager and (path == ("stored",) or both_have_ids(classic, ours))
+
+
+@known("canvas", "classic sends the inner parts of a canvas from JSON through the current app")
+def _(case, path, classic, ours):
+    lost = classic == "queue of another app" or (classic is None and path[-1:] == ("ignore_result",))
+    return ("json",) in case["steps"] and (lost or both_have_ids(classic, ours))
+
+
+@known("canvas", "the result of an inner group has the ids of its tasks, in classic those of no task")
+def _(case, path, classic, ours):
+    def waits_for_group(data):
+        match data:
+            case ("chord", *_):
+                return True
+            case ("chain", [*items, _]):
+                return any(item[0] == "group" for item in items)
+        return False
+
+    _, parts = canvas_of(case)
+    inner = parts if len(parts) > 1 else parts[0][1:]
+    new = classic is None and path[-1:] == ("task_id",)
+    return case["how"] == "send" and anywhere(inner, waits_for_group) and (new or both_have_ids(classic, ours))
