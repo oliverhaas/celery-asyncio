@@ -11,6 +11,7 @@ import pytest
 
 import tests.skip
 from celery import states, uuid
+from celery.app.task import Context
 from celery.backends import filesystem
 from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC, ChordUnlockClaim
 from celery.backends.filesystem import FilesystemBackend
@@ -209,6 +210,22 @@ class test_FilesystemBackend:
         assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.IN_PROGRESS
         tb.mark_chord_unlock_dispatched(group_id)
         assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.DISPATCHED
+
+    def test_the_outcome_of_a_header_task_with_ignore_result_goes_with_the_chord(self):
+        tb = self.app._backend_cache = FilesystemBackend(app=self.app, url=self.url)
+        body = self.app.signature("body")
+        body.delay = Mock(name="body.delay")
+        ignored, stored = uuid(), uuid()
+        for task_id, ignore_result, retval in (ignored, True, 1), (stored, False, 2):
+            request = Context(id=task_id, group="gid", chord=body, ignore_result=ignore_result)
+            tb.mark_as_done(task_id, retval, request=request, store_result=not ignore_result)
+        assert tb.get_state(ignored) == states.SUCCESS
+
+        self.app.tasks["celery.chord_unlock"]("gid", body, result=[(ignored, None), (stored, None)])
+
+        body.delay.assert_called_once_with([1, 2])
+        left = [tb.get_key_for_chord("gid", ".unlock"), tb.get_key_for_task(stored)]
+        assert sorted(os.listdir(tb.path)) == sorted(left)
 
     def test_a_chord_unlock_run_takes_over_the_claim_of_a_lost_run(self):
         tb = FilesystemBackend(app=self.app, url=self.url)

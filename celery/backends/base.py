@@ -1449,6 +1449,9 @@ class Backend:
     def mark_chord_unlock_dispatched(self, group_id):
         """Record that a chord_unlock run dispatched the body of the chord on `group_id` or failed it."""
 
+    def forget_ignored_header_results(self, group_id, header_result):
+        """Delete what header tasks with ``ignore_result`` stored only for the body of their chord."""
+
     def fallback_chord_unlock(self, header_result, body, countdown=1, **kwargs):
         kwargs["result"] = [r.as_tuple() for r in header_result]
         try:
@@ -2028,7 +2031,9 @@ class BaseKeyValueStoreBackend(Backend):
             return
         stored = self._with_store_retry(partial(self._get_task_meta_for, request.id))
         if stored["status"] not in states.READY_STATES:
-            # The body gets the stored results, so that of a task with ignore_result is needed too.
+            # The body gets the stored results, so that of a task with ignore_result is needed too, until then.
+            if getattr(request, "ignore_result", False):
+                self._set_with_state(self._get_key_for_ignored_result(gid, request.id), "1", state)
             self.store_result(request.id, result, state, request=request)
         if not self.implements_incr:
             return
@@ -2085,6 +2090,7 @@ class BaseKeyValueStoreBackend(Backend):
                     self.chord_error_from_stack(callback=callback, exc=chord_error)
             finally:
                 deps.delete()
+                self.forget_ignored_header_results(gid, deps)
                 if self.implements_add:
                     # The chord's claim stays: it stops a copy of a header task that returns later.
                     for task_id in dict.fromkeys(result.id for result in _chord_header_tasks(deps)):
@@ -2167,6 +2173,16 @@ class BaseKeyValueStoreBackend(Backend):
     def mark_chord_unlock_dispatched(self, group_id):
         if self.implements_add:
             self.set(self.get_key_for_chord(group_id, ".unlock"), CHORD_UNLOCK_DONE)
+
+    def forget_ignored_header_results(self, group_id, header_result):
+        for task_id in dict.fromkeys(result.id for result in _chord_header_tasks(header_result)):
+            key = self._get_key_for_ignored_result(group_id, task_id)
+            if self.get(key) is not None:
+                self.delete(self.get_key_for_task(task_id))
+                self.delete(key)
+
+    def _get_key_for_ignored_result(self, group_id, task_id):
+        return self.get_key_for_chord(group_id, f".{task_id}.ignored")
 
     def _claim_chord(self, group_id):
         """Return true for the one run that completes or fails the chord."""

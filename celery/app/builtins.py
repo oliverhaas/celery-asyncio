@@ -156,6 +156,8 @@ def add_unlock_chord_task(app):
                 app.backend.chord_error_from_stack(callback=callback, exc=chord_error)
         finally:
             _callback_publish_retry.reset(publish_token)
+            app.backend.forget_ignored_header_results(group_id, deps)
+            # Last: from here on the chord can be sent again.
             app.backend.mark_chord_unlock_dispatched(group_id)
 
     return unlock_chord

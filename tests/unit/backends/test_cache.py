@@ -216,6 +216,17 @@ class test_CacheBackend_chord_parts:
 
         assert self.body.delay.call_args_list == [call([1, 2]), call([1, 2])]
 
+    def test_the_outcome_of_a_header_task_with_ignore_result_goes_with_the_chord(self):
+        ignored = Context(id=self.ids[0], group=self.gid, group_index=0, chord=self.body, ignore_result=True)
+        self.tb.mark_as_done(self.ids[0], 1, request=ignored, store_result=False)
+        assert self.tb.get_state(self.ids[0]) == states.SUCCESS
+
+        self.header_returns(1, 2)
+
+        self.body.delay.assert_called_once_with([1, 2])
+        assert [self.tb.get_state(task_id) for task_id in self.ids] == [states.PENDING, states.SUCCESS]
+        assert not [key for key in self.tb.client.cache if b"chord" in key and self.ids[0].encode() in key]
+
     def test_an_expired_group_fails_the_chord_once(self):
         self.tb.delete_group(self.gid)
         with patch.object(self.tb, "chord_error_from_stack") as fail:
