@@ -429,8 +429,9 @@ Left unset, or set to `"auto"`, the concurrency is the pool's slots,
 | `task_soft_time_limit` | None | Soft time limit in seconds |
 | `task_time_limit` | None | Hard time limit in seconds |
 | `task_acks_late` | False | Acknowledge tasks after execution |
-| `worker_soft_shutdown_timeout` | 0.0 | Seconds to let active tasks finish before cancelling them on shutdown; 0 cancels straight away |
-| `worker_enable_soft_shutdown_on_idle` | False | Wait out `worker_soft_shutdown_timeout` even with no active tasks |
+| `worker_soft_shutdown_timeout` | 0.0 | Seconds a cold shutdown (`SIGQUIT`, a second `SIGINT`) lets the running tasks finish before it cancels them; 0 cancels straight away |
+| `worker_enable_soft_shutdown_on_idle` | False | Wait out `worker_soft_shutdown_timeout` even with no running tasks |
+| `worker_warm_shutdown_timeout` | None | Seconds a warm shutdown (`SIGTERM`, the first `SIGINT`) lets the running async tasks finish before it cancels them. `None` takes `worker_soft_shutdown_timeout`, `float("inf")` has no limit, as in classic Celery |
 | `worker_deduplicate_successful_tasks` | False | On a redelivered message, look the task id up in the result backend first and skip it if it already succeeded. Needs `task_acks_late` and a persistent backend |
 
 ## Acknowledgement

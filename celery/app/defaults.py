@@ -255,6 +255,7 @@ NAMESPACES = Namespace(
         __old__=OLD_NS_WORKER,
         cancel_long_running_tasks_on_connection_loss=Option(False, type="bool"),
         soft_shutdown_timeout=Option(0.0, type="float"),
+        warm_shutdown_timeout=Option(None, type="float"),
         enable_soft_shutdown_on_idle=Option(False, type="bool"),
         concurrency=Option(None, type="any"),  # a number, or "auto"
         consumer=Option("celery.worker.consumer:Consumer", type="string"),

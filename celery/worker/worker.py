@@ -11,6 +11,7 @@ import os
 import sys
 import time
 from datetime import UTC, datetime
+from typing import Any
 
 from celery import bootsteps, signals
 from celery import concurrency as _concurrency
@@ -52,6 +53,14 @@ Trying to deselect queue subset of {0!r}, but queue {1} isn't
 defined in the `task_queues` setting.
 """
 
+#: How often a shutdown looks whether the tasks it waits for are done (seconds).
+_SHUTDOWN_POLL_INTERVAL = 0.1
+
+
+def _active_count() -> int:
+    with state._lock:
+        return len(state.active_requests)
+
 
 class WorkController:
     """Unmanaged worker instance.
@@ -59,7 +68,7 @@ class WorkController:
     Uses native asyncio for all I/O operations.
     """
 
-    app = None
+    app: Any = None
 
     pidlock = None
     blueprint = None
@@ -68,6 +77,9 @@ class WorkController:
 
     #: contains the exit code if a :exc:`SystemExit` event is handled.
     exitcode = None
+
+    #: The task that gives the running tasks time before a cold shutdown.
+    soft_shutdown: asyncio.Task | None = None
 
     _worker_shutdown_sent = False
 
@@ -237,7 +249,7 @@ class WorkController:
             self.exitcode = exitcode
         if self.blueprint.state == RUN:
             await self.signal_consumer_close()
-            await self.wait_for_soft_shutdown()
+            await self.wait_for_warm_shutdown()
             await self._shutdown(warm=True)
         self._send_worker_shutdown()
 
@@ -410,43 +422,43 @@ class WorkController:
         self.sync_workers = either("worker_sync_workers", sync_workers)
 
     async def wait_for_soft_shutdown(self):
-        """Wait for active tasks to finish, up to worker_soft_shutdown_timeout.
+        """Give the running tasks ``worker_soft_shutdown_timeout`` seconds before a cold shutdown.
+
+        With ``worker_enable_soft_shutdown_on_idle`` the time is waited out whether tasks run or not.
+        """
+        conf = self.app.conf
+        timeout = conf.worker_soft_shutdown_timeout
+        on_idle = conf.worker_enable_soft_shutdown_on_idle
+        if timeout > 0 and (on_idle or _active_count()):
+            logger.warning("Initiating Soft Shutdown, terminating in %s seconds", timeout)
+            deadline = time.monotonic() + timeout
+            # A second signal does not wait any longer.
+            while (on_idle or _active_count()) and not state.should_terminate:
+                if (left := deadline - time.monotonic()) <= 0:
+                    break
+                await asyncio.sleep(min(left, _SHUTDOWN_POLL_INTERVAL))
+
+    async def wait_for_warm_shutdown(self):
+        """Wait for the running tasks, up to ``worker_warm_shutdown_timeout`` seconds.
 
         Then cancel the async tasks still running as a cold shutdown does: the pool's stop would store
         them revoked and acknowledge an acks_late task. The sync tasks are left to finish.
         """
-        app = self.app
-        with state._lock:
-            active = tuple(state.active_requests)
-        timeout = app.conf.worker_soft_shutdown_timeout
-
-        if app.conf.worker_enable_soft_shutdown_on_idle:
-            active = True
-
-        if timeout > 0 and active:
-            with state._lock:
-                active_count = len(state.active_requests)
-            logger.warning(
-                "Soft shutdown: waiting up to %s seconds for %d active task(s)",
-                timeout,
-                active_count,
-            )
-
+        if self.soft_shutdown is not None:
+            # A cold shutdown has a time of its own, and cancels the tasks itself.
+            await asyncio.wait({self.soft_shutdown})
+            return
+        timeout = self.app.conf.worker_warm_shutdown_timeout
+        if timeout is None:
+            timeout = self.app.conf.worker_soft_shutdown_timeout
+        if timeout > 0 and (active := _active_count()):
+            logger.warning("Warm shutdown: waiting up to %s seconds for %d active task(s)", timeout, active)
             deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                with state._lock:
-                    still_active = bool(state.active_requests)
-                if not still_active:
-                    break
-                await asyncio.sleep(0.5)
+            while _active_count() and (left := deadline - time.monotonic()) > 0:
+                await asyncio.sleep(min(left, _SHUTDOWN_POLL_INTERVAL))
 
-        with state._lock:
-            remaining = len(state.active_requests)
+        remaining = _active_count()
         if remaining and self.consumer is not None:
             if timeout > 0:
-                logger.warning(
-                    "Force-cancelling %d remaining task(s) after %ss timeout",
-                    remaining,
-                    timeout,
-                )
+                logger.warning("Force-cancelling %d remaining task(s) after %ss timeout", remaining, timeout)
             self.consumer.cancel_active_requests(interrupt_threads=False)

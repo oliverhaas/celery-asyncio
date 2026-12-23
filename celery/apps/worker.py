@@ -334,13 +334,17 @@ def _shutdown_handler(worker: Worker, sig="SIGTERM", how="Warm", callback=None, 
         global _restart_at_exit
 
         _restart_at_exit = False
+        flag, code = {"Warm": "should_stop", "Cold": "should_terminate"}[how], exitcode
         with in_sighandler():
             from celery.worker import state
 
             try:
                 if current_process()._name == "MainProcess":
-                    if callback:
-                        callback(worker)
+                    if callback and callback(worker) is True:
+                        # A soft shutdown begins as a warm one: the other flag would keep
+                        # the errors of the tasks it waits for out of the backend. The
+                        # exit code is the one of a cold shutdown, which reports no failure.
+                        flag, code = "should_stop", EX_OK
                     if verbose:
                         safe_say(f"worker: {how} shutdown (MainProcess)", sys.__stdout__)
                     signals.worker_shutting_down.send(
@@ -352,7 +356,7 @@ def _shutdown_handler(worker: Worker, sig="SIGTERM", how="Warm", callback=None, 
             finally:
                 # Queued behind the work the callback handed to the loop, so the
                 # worker does not start to shut down before that work is done.
-                call_soon(setattr, state, {"Warm": "should_stop", "Cold": "should_terminate"}[how], exitcode)
+                call_soon(setattr, state, flag, code)
 
     _handle_request.__name__ = str(f"worker_{how}")
     platforms.signals[sig] = _handle_request
@@ -402,16 +406,11 @@ def during_soft_shutdown(worker: Worker):
     if worker.consumer:
         call_soon(worker.consumer.cancel_active_requests)
 
-    # We get here if the worker was in the middle of the soft (cold) shutdown process,
-    # and the matching signal was received. This can typically happen when the worker is
-    # waiting for tasks to finish, and the user decides to still cancel the running tasks.
-    # We give the worker the last chance to gracefully terminate by letting the soft shutdown
-    # waiting time to finish, which is running in the MainProcess from the previous signal handler call.
     safe_say("Waiting gracefully for cold shutdown to complete...", sys.__stdout__)
 
 
-def on_cold_shutdown(worker: Worker):
-    """Escalate the next signal and queue :func:`cancel_running_tasks` on the event loop.
+def on_cold_shutdown(worker: Worker) -> bool:
+    """Escalate the next signal and cancel the running tasks, returning whether they get time to finish first.
 
     Called for SIGQUIT, a second SIGINT (Ctrl+C), and SIGTERM when REMAP_SIGTERM is "SIGQUIT".
     """
@@ -423,7 +422,23 @@ def on_cold_shutdown(worker: Worker):
     if REMAP_SIGTERM == "SIGQUIT":
         install_worker_term_hard_handler(worker, sig="SIGTERM", callback=during_soft_shutdown)
 
+    if current_loop() is not None and worker.app.conf.worker_soft_shutdown_timeout > 0:
+        call_soon(start_soft_shutdown, worker)
+        return True
     call_soon(cancel_running_tasks, worker)
+    return False
+
+
+def start_soft_shutdown(worker: Worker):
+    """Let the running tasks finish for a while, then cancel them."""
+
+    async def soft_shutdown():
+        await worker.wait_for_soft_shutdown()
+        cancel_running_tasks(worker)
+
+    if worker.pool:
+        worker.pool.flush()
+    worker.soft_shutdown = spawn(soft_shutdown(), name="celery-soft-shutdown")
 
 
 def cancel_running_tasks(worker: Worker):

@@ -398,61 +398,61 @@ class test_WorkController(ConsumerCase):
         worker.blueprint.state = TERMINATE
         await worker.terminate()
 
-    async def test_wait_for_soft_shutdown(self):
-        worker = self.worker
-        worker.app.conf.worker_soft_shutdown_timeout = 10
-        request = Mock(name="task", id="1234213")
+    @pytest.fixture
+    def active_request(self):
+        request = Mock(name="task", id="is-running")
         state.task_accepted(request)
-        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        yield request
+        state.task_ready(request)
 
-            async def clear_active(*args):
-                state.active_requests.discard(request)
+    @pytest.mark.parametrize(
+        ("wait", "setting"),
+        [
+            ("wait_for_soft_shutdown", "worker_soft_shutdown_timeout"),
+            ("wait_for_warm_shutdown", "worker_warm_shutdown_timeout"),
+            ("wait_for_warm_shutdown", "worker_soft_shutdown_timeout"),
+        ],
+    )
+    async def test_shutdown_waits_until_the_running_tasks_are_done(self, active_request, wait, setting):
+        self.app.conf[setting] = 30
+        self.worker.consumer = Mock(name="consumer")
+        waiting = asyncio.create_task(getattr(self.worker, wait)())
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
 
-            mock_sleep.side_effect = clear_active
-            await worker.wait_for_soft_shutdown()
-            mock_sleep.assert_called_with(0.5)
+        state.task_ready(active_request)
 
-    async def test_wait_for_soft_shutdown_no_tasks(self):
-        worker = self.worker
-        worker.app.conf.worker_soft_shutdown_timeout = 10
-        worker.app.conf.worker_enable_soft_shutdown_on_idle = True
-        state.active_requests.clear()
-        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await worker.wait_for_soft_shutdown()
-            # enters the if block (active=True) but while loop exits
-            # immediately since active_requests is empty
-            mock_sleep.assert_not_called()
+        await asyncio.wait_for(waiting, 5)
+        self.worker.consumer.cancel_active_requests.assert_not_called()
 
-    async def test_wait_for_soft_shutdown_no_wait(self):
-        worker = self.worker
-        request = Mock(name="task", id="1234213")
-        state.task_accepted(request)
-        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await worker.wait_for_soft_shutdown()
-            mock_sleep.assert_not_called()
+    @pytest.mark.parametrize(("on_idle", "waits"), [(False, False), (True, True)])
+    async def test_soft_shutdown_of_an_idle_worker(self, on_idle, waits):
+        self.app.conf.worker_soft_shutdown_timeout = 30
+        self.app.conf.worker_enable_soft_shutdown_on_idle = on_idle
+        waiting = asyncio.create_task(self.worker.wait_for_soft_shutdown())
+        await asyncio.sleep(0.05)
 
-    async def test_wait_for_soft_shutdown_no_wait_no_tasks(self):
-        worker = self.worker
-        worker.app.conf.worker_enable_soft_shutdown_on_idle = True
-        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-            await worker.wait_for_soft_shutdown()
-            mock_sleep.assert_not_called()
+        assert waiting.done() is not waits
 
-    @pytest.mark.parametrize("timeout", [0, 0.01])
-    async def test_wait_for_soft_shutdown_cancels_the_tasks_that_outlast_the_timeout(self, timeout):
-        worker = self.worker
-        worker.app.conf.worker_soft_shutdown_timeout = timeout
-        worker.consumer = Mock(name="consumer")
-        request = Mock(name="task", id="outlasts-the-timeout")
-        state.task_accepted(request)
-        try:
-            with patch("asyncio.sleep", new_callable=AsyncMock):
-                await worker.wait_for_soft_shutdown()
-        finally:
-            state.task_ready(request)
+        waiting.cancel()
 
-        worker.consumer.cancel_active_requests.assert_called_once_with(interrupt_threads=False)
-        request.cancel.assert_not_called()
+    @pytest.mark.parametrize(
+        "conf",
+        [
+            {},
+            {"worker_warm_shutdown_timeout": 0.01},
+            {"worker_warm_shutdown_timeout": 0, "worker_soft_shutdown_timeout": 30},
+        ],
+        ids=["no time", "time is over", "no time, but some for a cold shutdown"],
+    )
+    async def test_warm_shutdown_cancels_the_async_tasks_that_outlast_its_time(self, active_request, conf):
+        self.app.conf.update(conf)
+        self.worker.consumer = Mock(name="consumer")
+
+        await asyncio.wait_for(self.worker.wait_for_warm_shutdown(), 5)
+
+        self.worker.consumer.cancel_active_requests.assert_called_once_with(interrupt_threads=False)
+        active_request.cancel.assert_not_called()
 
 
 class test_WorkController_pool_sizing:

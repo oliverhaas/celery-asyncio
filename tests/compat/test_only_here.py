@@ -5,8 +5,9 @@ from celery import states
 from celery.events.event import Event
 from celery.events.state import State
 
-from .rows import worker_settings
+from .rows import attempt, settle, worker_settings
 from .rows.commands import outcome_of_line
+from .rows.settings import nothing
 
 SIZES = ("loop_workers", "loop_concurrency", "sync_workers")
 
@@ -33,6 +34,20 @@ def test_option_wins_over_the_setting(name):
     option = name.removeprefix("celery ")
     size = option.partition("--")[2].replace("-", "_")
     assert size_of_the_pool(size, f"{option} 7", **{f"worker_{size}": 8}) == 7
+
+
+@pytest.mark.parametrize("name", ["worker_warm_shutdown_timeout"])
+def test_setting_is_how_long_a_warm_shutdown_waits(name, monkeypatch):
+    waits = []
+    monkeypatch.setattr(worker_settings.worker.asyncio, "sleep", lambda seconds: waits.append(seconds) or nothing())
+    monkeypatch.setattr(worker_settings.state, "active_requests", ["a running task"])
+
+    def shut_down(app):
+        settle(worker_settings.create_worker(app).wait_for_warm_shutdown())
+        return bool(waits)
+
+    assert attempt(shut_down) is False
+    assert attempt(shut_down, **{name: 0.01}) is True
 
 
 @pytest.mark.parametrize("name", ["task-ignored"])

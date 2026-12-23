@@ -1,5 +1,6 @@
 """What the settings of the worker do."""
 
+import asyncio
 import io
 import logging
 import os
@@ -24,7 +25,7 @@ from celery.worker.consumer.tasks import Tasks
 from celery.worker.request import Request
 
 from ..surface import class_name
-from . import OURS, effect, outcome_of, row, settle, with_app
+from . import OURS, effect, make_app, outcome_of, row, settle, with_app
 from .settings import add, nothing, register
 
 HOSTNAME = "compat@example"
@@ -374,16 +375,26 @@ def shutdown_that_waits():
             return nothing() if OURS else None
 
         controller = Mock(
+            app=make_app(worker_soft_shutdown_timeout=1),
             blueprint=SimpleNamespace(state=RUN),
             signal_consumer_close=lambda call=call: call("close"),
             wait_for_soft_shutdown=lambda call=call: call("wait"),
+            wait_for_warm_shutdown=lambda call=call: call("wait for all tasks"),
             _shutdown=lambda warm, call=call: call("stop"),
         )
+
+        async def shut_down_cold(controller=controller):
+            worker_program.on_cold_shutdown(controller)
+            await asyncio.sleep(0)
+            await controller.soft_shutdown
+
         with pytest.MonkeyPatch.context() as patch:
-            for name in ("safe_say", "install_worker_term_hard_handler", *(["call_soon"] if OURS else [])):
+            for name in ("safe_say", "install_worker_term_hard_handler"):
                 patch.setattr(worker_program, name, Mock())
             if signal == "SIGTERM":
                 settle(worker.WorkController.stop(controller))
+            elif OURS:
+                settle(shut_down_cold())
             else:
                 worker_program.on_cold_shutdown(controller)
         outcome[signal] = "waits" if "wait" in calls else "does not wait"

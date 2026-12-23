@@ -739,14 +739,6 @@ what results can do [a result] then, on_ready again: 2 -> 4
 '''
 
 [[difference]]
-cause = "worker_enable_soft_shutdown_on_idle has no effect"
-kind = "bug"
-reason = "The configuration page describes it, but an idle worker does not wait."
-behaviour = '''
-worker_enable_soft_shutdown_on_idle, wait before a cold shutdown [True] idle: waits -> does not wait
-'''
-
-[[difference]]
 cause = "A failed chord raises the error of its task instead of ChordError"
 kind = "undecided"
 reason = "Decision 4 of the compatibility report. Our unit tests want it like this, but no page of the docs says so."
@@ -777,15 +769,6 @@ reason = "Classic falls back to amqp:// and to localhost. Here an app without a 
 behaviour = '''
 broker_host, connection to the broker [not set]: amqp://localhost:5672/ -> raises ImproperlyConfigured
 broker_url, connection to the broker [not set]: {'read': 'amqp://localhost:5672/', 'write': 'amqp://localhost:5672/'} -> raises ImproperlyConfigured
-'''
-
-[[difference]]
-cause = "The soft shutdown belongs to SIGTERM instead of SIGQUIT"
-kind = "undecided"
-reason = "worker_soft_shutdown_timeout limits the warm shutdown here and the cold one in classic Celery. The architecture page describes ours, the migration page is silent (L12 of the compatibility report)."
-behaviour = '''
-worker_soft_shutdown_timeout, shutdown that waits [SIGQUIT]: waits -> does not wait
-worker_soft_shutdown_timeout, shutdown that waits [SIGTERM]: does not wait -> waits
 '''
 
 [[difference]]

@@ -293,6 +293,39 @@ class test_shutdown_signals(WorkerCase):
         await next(task for task in asyncio.all_tasks() if task.get_name() == "celery-pool-stop")
         worker.consumer.pool.stop.assert_called_once_with()
 
+    async def shut_down_cold_with_a_running_task(self):
+        self.app.conf.worker_soft_shutdown_timeout = 30
+        worker = self.create_worker()
+        worker.consumer = Mock(name="consumer")
+        request = Mock(name="request", id="is-running")
+        state.task_accepted(request)
+        install_worker_term_hard_handler(worker)
+        self.raise_signal("SIGQUIT")
+        await asyncio.sleep(0.05)
+        return worker, request
+
+    async def test_the_soft_shutdown_lets_a_running_task_end_as_usual(self):
+        worker, request = await self.shut_down_cold_with_a_running_task()
+
+        assert (state.should_stop, state.should_terminate) == (EX_OK, None)
+        worker.consumer.cancel_active_requests.assert_not_called()
+
+        state.task_ready(request)
+        await asyncio.wait_for(worker.soft_shutdown, 5)
+
+        assert state.should_terminate
+        worker.consumer.cancel_active_requests.assert_called_once_with()
+
+    async def test_a_second_signal_ends_the_soft_shutdown(self):
+        worker, request = await self.shut_down_cold_with_a_running_task()
+
+        self.raise_signal("SIGQUIT")
+        await asyncio.wait_for(worker.soft_shutdown, 5)
+
+        state.task_ready(request)
+        assert state.should_terminate
+        worker.consumer.cancel_active_requests.assert_called_with()
+
     def test_the_second_sigint_shuts_down_cold(self):
         worker = self.create_worker()
         install_worker_int_handler(worker)

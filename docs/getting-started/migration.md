@@ -403,6 +403,13 @@ await result.aget(timeout=10)
   Redis and RabbitMQ
 - Without a broker URL, sending a task and starting a worker raise
   `ImproperlyConfigured`. Celery uses `amqp://guest@localhost//`
+- A warm shutdown cancels the running `async def` tasks after
+  `worker_warm_shutdown_timeout`, or `worker_soft_shutdown_timeout` when that is
+  not set, which is 0 seconds by default. Celery waits for every task, as
+  `worker_warm_shutdown_timeout = float("inf")` does here. Both wait for sync
+  tasks without a limit
+- A cold shutdown that waits `worker_soft_shutdown_timeout` goes on as soon as
+  the running tasks are done. Celery always waits the whole time
 - A task that waits for its `rate_limit` does not keep a prefetch slot, so the
   tasks behind it run. `worker_eta_task_limit` counts it too, and
   `inspect reserved` and `query_task` show it
