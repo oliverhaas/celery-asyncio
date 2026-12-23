@@ -27,7 +27,7 @@ from celery.platforms import detached, maybe_drop_privileges
     help_group="Beat Options",
     help="Path to the schedule database."
     "  Defaults to `celerybeat-schedule`."
-    "The extension '.db' may be appended to the filename.",
+    " The extension '.db' may be appended to the filename.",
 )
 @click.option(
     "-S",

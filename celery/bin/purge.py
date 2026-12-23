@@ -50,7 +50,7 @@ def purge(ctx, force, queues, exclude_queues, **kwargs):
         if not force:
             queue_names = ", ".join(sorted(names))
             click.confirm(
-                f"{ctx.obj.style('WARNING', fg='red')}:"
+                f"{ctx.obj.style('WARNING', fg='red')}: "
                 "This will remove all tasks from "
                 f"{queues_headline}: {queue_names}.\n"
                 "         There is no undo for this operation!\n\n"
