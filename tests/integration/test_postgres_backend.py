@@ -540,7 +540,8 @@ def test_chord_header_failure_fails_callback_without_dispatching(make_app):
         AsyncResult(body_id, app=app).get(timeout=5)
 
 
-def test_chord_reapply_frozen_chord_runs_again(make_app):
+@pytest.mark.parametrize("applied_twice", [False, True])
+def test_chord_reapply_frozen_chord_runs_again(make_app, applied_twice):
     app = make_app()
     backend = app.backend
     group_id = str(uuid.uuid4())
@@ -553,15 +554,19 @@ def test_chord_reapply_frozen_chord_runs_again(make_app):
     body_task.apply_async = lambda args=(), _kwargs=None, **_options: dispatched.append(args[0])
     callback = body_task.s()
 
-    for run_value in ("run-1", "run-2"):
-        backend.set_chord_size(group_id, 1)
-        backend.on_chord_part_return(
-            Context(id=str(uuid.uuid4()), group=group_id, group_index=0, chord=callback),
-            states.SUCCESS,
-            run_value,
-        )
+    def part_return(group_index, value):
+        request = Context(id=f"{group_id}-{group_index}", group=group_id, group_index=group_index, chord=callback)
+        backend.on_chord_part_return(request, states.SUCCESS, value)
 
-    assert dispatched == [["run-1"], ["run-2"]]
+    for run_value in ("run-1", "run-2"):
+        backend.apply_chord((group_id, []), callback)
+        part_return(0, f"{run_value}-early")
+        if applied_twice:
+            backend.apply_chord((group_id, []), callback)
+        backend.set_chord_size(group_id, 2)
+        part_return(1, run_value)
+
+    assert dispatched == [["run-1-early", "run-1"], ["run-2-early", "run-2"]]
 
 
 def test_cleanup_deletes_expired_rows_and_keeps_fresh_and_permanent(make_app, prefix):
@@ -676,6 +681,40 @@ def test_chord_staggered_header_tasks_refresh_sibling_part_expiry(make_app):
         )
 
     assert dispatched == [["a", "b", "c"]]
+
+
+def test_a_header_return_renews_only_the_parts_that_near_their_expiry(make_app, prefix):
+    backend = make_app(result_chord_expires=60).backend
+    group_id = str(uuid.uuid4())
+
+    def part_return(group_index):
+        request = Context(id=str(uuid.uuid4()), group=group_id, group_index=group_index, chord=None)
+        backend.on_chord_part_return(request, states.SUCCESS, group_index)
+
+    def parts():
+        with psycopg.connect(POSTGRES_URL) as conn:
+            rows = conn.execute(
+                f"SELECT group_index, xmin::text, extract(epoch FROM expires_at - now())"
+                f' FROM "{prefix}chord_part" WHERE group_id = %s ORDER BY group_index',
+                (group_id,),
+            ).fetchall()
+        return [xmin for _, xmin, _ in rows], [seconds for *_, seconds in rows]
+
+    backend.set_chord_size(group_id, 5)
+    part_return(0)
+    part_return(1)
+    written, _ = parts()
+    part_return(2)
+    assert parts()[0][:2] == written
+
+    with psycopg.connect(POSTGRES_URL) as conn:
+        conn.execute(
+            f"UPDATE \"{prefix}chord_part\" SET expires_at = now() + interval '50 seconds' WHERE group_index = 0"
+        )
+    part_return(3)
+    after, seconds = parts()
+    assert after[1] == written[1]
+    assert min(seconds) > 60
 
 
 def test_chord_claim_reads_parts_atomically_before_expiry(make_app, monkeypatch):

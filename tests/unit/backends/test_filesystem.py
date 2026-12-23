@@ -1,9 +1,10 @@
+import errno
 import os
 import pickle
 import sys
 import tempfile
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -174,7 +175,10 @@ class test_FilesystemBackend:
 
         assert outcomes == [ChordUnlockClaim.CLAIMED, ChordUnlockClaim.IN_PROGRESS]
 
-    def test_only_one_chord_unlock_run_finishes_a_chord(self):
+    @pytest.mark.parametrize("hard_links", [True, False])
+    def test_only_one_chord_unlock_run_finishes_a_chord(self, hard_links, monkeypatch):
+        if not hard_links:
+            monkeypatch.setattr(os, "link", Mock(side_effect=PermissionError(errno.EPERM, "not permitted")))
         tb = FilesystemBackend(app=self.app, url=self.url)
         group_id = uuid()
 
@@ -191,3 +195,33 @@ class test_FilesystemBackend:
         with patch("celery.backends.base.time.time", return_value=time.time() + tb.chord_unlock_claim_lease + 1):
             assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
             assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.IN_PROGRESS
+
+    def test_a_claim_without_a_time_yet_is_held_for_one_lease(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        group_id = uuid()
+        tb.set(tb.get_key_for_chord(group_id, ".unlock"), "")
+
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.IN_PROGRESS
+
+        with patch("celery.backends.base.time.time", return_value=time.time() + tb.chord_unlock_claim_lease + 1):
+            assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+
+    def test_a_chord_sent_again_starts_afresh_only_after_its_last_run_ended(self):
+        self.app.tasks["celery.chord_unlock"] = Mock()
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        group_id = uuid()
+        header = (group_id, [self.app.AsyncResult("header-task", backend=tb)])
+        body = self.app.signature("body", queue="q")
+        tb.mark_as_failure("header-task", KeyError("first run"))
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED
+
+        tb.apply_chord(header, body)
+
+        assert tb.get_state("header-task") == states.FAILURE
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.IN_PROGRESS
+
+        tb.mark_chord_unlock_dispatched(group_id)
+        tb.apply_chord(header, body)
+
+        assert tb.get_state("header-task") == states.PENDING
+        assert tb.try_claim_chord_unlock(group_id) == ChordUnlockClaim.CLAIMED

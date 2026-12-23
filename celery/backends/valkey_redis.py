@@ -60,7 +60,6 @@ except ImportError:
     pass
 
 _SSLConnection = tuple(_SSL_CONNECTION_CLASSES) or None
-from asgiref.sync import sync_to_async
 from kombu.utils.encoding import bytes_to_str
 from kombu.utils.functional import retry_over_time
 from kombu.utils.objects import cached_property
@@ -68,7 +67,7 @@ from kombu.utils.url import _parse_url, maybe_sanitize_url
 from kombu.utils.uuid import uuid
 
 from celery import states
-from celery.backends.base import _create_chord_error_with_cause, _store_retry
+from celery.backends.base import _store_retry
 from celery.canvas import maybe_signature
 from celery.exceptions import BackendStoreError, ChordError, ImproperlyConfigured, TimeoutError
 from celery.result import GroupResult, result_from_tuple
@@ -145,7 +144,7 @@ MAX_STORE_BATCH_SIZE = 1 << 20
 ASYNC_CLOSE_TIMEOUT = 1.0
 
 #: Shortest lease, in seconds, on the dispatch of a chord's body. The lease is
-#: twice result_chord_join_timeout, so the join fits in it.
+#: twice result_chord_join_timeout.
 CHORD_CLAIM_MIN_EXPIRES = 5
 #: Shortest time, in seconds, a dispatched chord stays marked done, so a late
 #: copy of one of its header tasks cannot dispatch the body again.
@@ -286,6 +285,16 @@ if #KEYS == 1 then
 end
 redis.call('DEL', unpack(KEYS, 2))
 redis.call('SET', KEYS[1], 'done', 'EX', ARGV[2])
+return 1
+"""
+
+    #: Deletes a chord's keys KEYS unless its size KEYS[1] is there, which goes when a run ends.
+    #: Returns 0 while an open run holds its dispatch claim KEYS[2], so is about to end, else 1.
+    _CHORD_RESET_LUA = """\
+if redis.call('EXISTS', KEYS[1]) == 1 then
+    return 1 - redis.call('EXISTS', KEYS[2])
+end
+redis.call('DEL', unpack(KEYS))
 return 1
 """
 
@@ -755,19 +764,6 @@ return 1
     def add_to_chord(self, group_id, result):
         self.client.incr(self.get_key_for_group(group_id, ".t"), 1)
 
-    def _unpack_chord_result(
-        self, decoded, EXCEPTION_STATES=states.EXCEPTION_STATES, PROPAGATE_STATES=states.PROPAGATE_STATES
-    ):
-        _, tid, state, retval, _group_index = decoded
-        if state in EXCEPTION_STATES:
-            retval = self.exception_to_python(retval)
-        if state in PROPAGATE_STATES:
-            chord_error = _create_chord_error_with_cause(
-                message=f"Dependency {tid} raised {retval!r}", original_exc=retval
-            )
-            raise chord_error
-        return retval
-
     def set_chord_size(self, group_id, chord_size):
         def store():
             # Reapplying a frozen chord reuses its group id, so the last run's dispatch claim goes.
@@ -777,6 +773,10 @@ return 1
         self._with_store_retry(store)
 
     def apply_chord(self, header_result_args, body, **kwargs):
+        # A frozen chord that is sent again reuses its group id, so what the last run left goes.
+        # An open run stays: the task that sent it may only have been redelivered.
+        keys = [self.get_key_for_group(header_result_args[0], suffix) for suffix in (".s", ".c", ".j", ".t")]
+        self._reset_chord(partial(self._chord_reset_script, keys=keys))
         # If any of the child results of this chord are complex (ie. group
         # results themselves), we need to save `header_result` to ensure that
         # the expected structure is retained when we finish the chord and pass
@@ -791,6 +791,10 @@ return 1
                     self.encode({"result": header_result.as_tuple()}),
                     expires=self.chord_expires,
                 )
+
+    @cached_property
+    def _chord_reset_script(self):
+        return self.client.register_script(self._CHORD_RESET_LUA)
 
     @cached_property
     def _transport_options(self):
@@ -846,24 +850,9 @@ return 1
                         # Another worker dispatches the body, or already has.
                         claim = None
                         return None
-                    header_result = self._with_store_retry(partial(GroupResult.restore, gid, app=app))
-                    if header_result is not None:
-                        # If we manage to restore a `GroupResult`, then it must
-                        # have been complex and saved by `apply_chord()` earlier.
-                        #
-                        # Before we can join the `GroupResult`, it needs to be
-                        # manually marked as ready to avoid blocking
-                        header_result.on_ready()
-                        # We'll `join()` it to get the results and ensure they are
-                        # structured as intended rather than the flattened version
-                        # we'd construct without any other information.
-                        resl = self._join_chord_header(header_result, partial(client.hvals, jkey))
-                    else:
-                        # Otherwise extract and decode the results we stashed
-                        # along the way and order them by group_index.
-                        decoded = [self.decode(v) for v in self._with_store_retry(partial(client.hvals, jkey))]
-                        decoded.sort(key=lambda d: d[4])
-                        resl = [self._unpack_chord_result(d) for d in decoded]
+                    header_result = GroupResult.restore(gid, app=app)
+                    parts = self._with_store_retry(partial(client.hvals, jkey))
+                    resl = self._unpack_chord_parts(parts, header_result)
                     if not self._with_store_retry(hold_claim):
                         logger.warning(
                             "Chord callback for %r not published: another worker took over its dispatch", gid
@@ -977,19 +966,9 @@ return 1
                         return None
                     # Try to restore a saved GroupResult (only exists for
                     # complex nested headers saved by apply_chord()).
-                    header_result = await self._awith_store_retry(partial(self.arestore_group, gid))
-                    if header_result is not None:
-                        header_result.on_ready()
-                        # join() is sync, offload to thread to avoid blocking the loop.
-                        resl = await sync_to_async(self._join_chord_header, thread_sensitive=False)(
-                            header_result, partial(self.client.hvals, jkey)
-                        )
-                    else:
-                        # Common fast path: read all values and order by group_index.
-                        raw_values = await self._awith_store_retry(partial(client.hvals, jkey))
-                        decoded = [self.decode(v) for v in raw_values]
-                        decoded.sort(key=lambda d: d[4])
-                        resl = [self._unpack_chord_result(d) for d in decoded]
+                    header_result = await self.arestore_group(gid)
+                    parts = await self._awith_store_retry(partial(client.hvals, jkey))
+                    resl = self._unpack_chord_parts(parts, header_result)
                     if not await self._awith_store_retry(hold_claim):
                         logger.warning(
                             "Chord callback for %r not published: another worker took over its dispatch", gid

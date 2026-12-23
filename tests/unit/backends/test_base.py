@@ -939,34 +939,29 @@ class test_BaseBackend_dict:
         stored = {c.args[0]: type(c.args[1]) for c in store_result.call_args_list}
         assert stored == {"body-id": KeyError, "after-id": KeyError}
 
-    def test_chord_error_from_stack_returns_a_chained_chord_part_once(self):
+    @pytest.mark.parametrize("failing", ["chord", "task"])
+    async def test_a_chain_that_fails_again_returns_its_chord_part_again(self, failing):
+        backend = self.app.backend
         member = signature("member", options={"task_id": "member-id", "chord": signature("outer"), "group_id": "gid"})
-        callback = signature("body", options={"task_id": "body-id", "chain": [member]})
+        errors = [ValueError("first"), ValueError("second")]
 
+        part_return = Mock()
         with (
-            patch.object(self.b, "store_result"),
-            patch.object(self.b, "get_state", side_effect=[states.PENDING, states.FAILURE]),
-            patch.object(self.b, "on_chord_part_return") as part_return,
+            patch.object(backend, "on_chord_part_return", part_return),
+            patch.object(backend, "aon_chord_part_return", AsyncMock(side_effect=part_return)),
         ):
-            self.b.chord_error_from_stack(callback, exc=ValueError("header failed"))
-            self.b.chord_error_from_stack(callback, exc=ValueError("header failed"))
+            for exc in errors:
+                if failing == "chord":
+                    callback = signature("body", options={"task_id": "body-id", "chain": [member]})
+                    backend.chord_error_from_stack(callback, exc=exc)
+                else:
+                    await backend.amark_as_failure("fail-id", exc, request=Context(chain=[member], errbacks=[]))
+                assert backend.get_result("member-id").args == exc.args
 
-        part_return.assert_called_once()
-        assert part_return.call_args.args[0].id == "member-id"
-
-    async def test_amark_as_failure_returns_a_chained_chord_part_once(self):
-        member = signature("member", options={"task_id": "member-id", "chord": signature("outer"), "group_id": "gid"})
-        request = Context(chain=[member], errbacks=[])
-
-        with (
-            patch.object(self.b, "astore_result"),
-            patch.object(self.b, "get_state", side_effect=[states.PENDING, states.FAILURE]),
-            patch.object(self.b, "aon_chord_part_return") as part_return,
-        ):
-            await self.b.amark_as_failure("fail-id", ValueError("boom"), request=request)
-            await self.b.amark_as_failure("fail-id", ValueError("boom"), request=request)
-
-        part_return.assert_awaited_once()
+        assert [(c.args[0].id, c.args[2]) for c in part_return.call_args_list] == [
+            ("member-id", errors[0]),
+            ("member-id", errors[1]),
+        ]
 
     @pytest.mark.parametrize("kind", ["task", "chain", "chain-group", "group"])
     def test_chord_error_from_stack_returns_the_parts_of_an_enclosing_chord(self, kind):
@@ -983,7 +978,6 @@ class test_BaseBackend_dict:
 
         with (
             patch.object(backend, "store_result"),
-            patch.object(backend, "get_state", return_value=states.PENDING),
             patch.object(backend, "on_chord_part_return") as part_return,
             patch.object(self.app.control, "revoke"),
         ):
@@ -999,7 +993,6 @@ class test_BaseBackend_dict:
 
         with (
             patch.object(self.b, f"{prefix}store_result") as store_result,
-            patch.object(self.b, "get_state", return_value=states.PENDING),
             patch.object(self.b, f"{prefix}on_chord_part_return") as part_return,
         ):
             failing = getattr(self.b, f"{prefix}mark_as_failure")("fail-id", ValueError("boom"), request=request)
@@ -1908,8 +1901,7 @@ class test_KeyValueStoreBackend:
         b.client = Mock()
         with patch("celery.backends.base.GroupResult") as GR:
             deps = GR.restore.return_value = Mock(name="DEPS")
-            deps.__len__ = Mock()
-            deps.__len__.return_value = 10
+            deps.results = [self.app.AsyncResult(uuid()) for _ in range(10)]
             b.incr = Mock()
             b.incr.return_value = 10
             b.expire = Mock()

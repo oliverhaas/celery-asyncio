@@ -64,6 +64,16 @@ def write_to_file_and_return_int(file_name, i):
 
 
 @shared_task
+def return_or_raise(file_name):
+    """Return the text of a file, or raise it when it is an error."""
+    with open(file_name) as file_handle:
+        text = file_handle.read()
+    if text.startswith("error"):
+        raise ValueError(text)
+    return text
+
+
+@shared_task
 def write_errback_to_file(request, exc, traceback, file_name):
     with open(file_name, mode="a") as file_handle:
         file_handle.write(f"{request.id}\n")

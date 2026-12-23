@@ -13,12 +13,10 @@ from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, LiteralString
 
-from asgiref.sync import sync_to_async
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
 from kombu.utils.uuid import uuid
 
 from celery import states
-from celery.backends.base import _create_chord_error_with_cause
 from celery.canvas import maybe_signature
 from celery.exceptions import ChordError, ImproperlyConfigured
 from celery.exceptions import TimeoutError as CeleryTimeoutError
@@ -1160,23 +1158,10 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     def _chord_done_expires(self) -> int:
         return max(self._chord_claim_expires() * 2, CHORD_DONE_MIN_EXPIRES)
 
-    def _unpack_chord_result(
-        self,
-        decoded: Any,
-        EXCEPTION_STATES: Any = states.EXCEPTION_STATES,
-        PROPAGATE_STATES: Any = states.PROPAGATE_STATES,
-    ) -> Any:
-        _, tid, state, retval, _group_index = decoded
-        if state in EXCEPTION_STATES:
-            retval = self.exception_to_python(retval)
-        if state in PROPAGATE_STATES:
-            raise _create_chord_error_with_cause(
-                message=f"Dependency {tid} raised {retval!r}",
-                original_exc=retval,
-            )
-        return retval
-
     def apply_chord(self, header_result_args: Any, body: Any, **kwargs: Any) -> None:
+        # A frozen chord that is sent again reuses its group id, and a chord that is done drops the parts
+        # of its header. An open run stays: the task that sent it may only have been redelivered.
+        self._reset_chord(partial(self._reset_finished_chord, header_result_args[0]))
         if not isinstance(header_result_args[1], _regen):
             header_result = self.app.GroupResult(*header_result_args)
             if any(isinstance(nr, GroupResult) for nr in header_result.results):
@@ -1185,6 +1170,11 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     self.encode({"result": header_result.as_tuple()}),
                     expires=self.chord_expires,
                 )
+
+    def _reset_finished_chord(self, group_id: Any) -> bool:
+        """Drop what an ended run left, and return False while an open one holds its dispatch claim."""
+        with self._get_sync_pool().connection() as conn:
+            return conn.execute(self._sql.chord_reset, {"gid": _id_to_str(group_id)}).fetchone() is None
 
     def set_chord_size(self, group_id: Any, chord_size: int) -> None:
         self._with_store_retry(partial(self._set_chord_size_sync, group_id, chord_size))
@@ -1456,14 +1446,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         join_failed = finished = False
         callback = maybe_signature(request.chord, app=app)
         try:
-            header_result = self._with_store_retry(partial(GroupResult.restore, gid_str, app=app))
-            if header_result is not None:
-                header_result.on_ready()
-                resl = self._join_chord_header(header_result, lambda: raw_parts or ())
-            else:
-                decoded = [self.decode(raw) for raw in raw_parts or ()]
-                decoded.sort(key=lambda d: d[4])
-                resl = [self._unpack_chord_result(d) for d in decoded]
+            header_result = GroupResult.restore(gid_str, app=app)
+            resl = self._unpack_chord_parts(raw_parts or (), header_result)
 
             if not self._with_store_retry(partial(self._extend_chord_claim_sync, gid_str, claim)):
                 logger.warning("Chord callback for %r not published: another worker took over its dispatch", gid_str)
@@ -1526,16 +1510,8 @@ class PostgresBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         join_failed = finished = False
         callback = maybe_signature(request.chord, app=app)
         try:
-            header_result = await self._awith_store_retry(partial(self.arestore_group, gid_str))
-            if header_result is not None:
-                header_result.on_ready()
-                resl = await sync_to_async(self._join_chord_header, thread_sensitive=False)(
-                    header_result, lambda: raw_parts or ()
-                )
-            else:
-                decoded = [self.decode(raw) for raw in raw_parts or ()]
-                decoded.sort(key=lambda d: d[4])
-                resl = [self._unpack_chord_result(d) for d in decoded]
+            header_result = await self.arestore_group(gid_str)
+            resl = self._unpack_chord_parts(raw_parts or (), header_result)
 
             if not await self._awith_store_retry(partial(self._extend_chord_claim_async, gid_str, claim)):
                 logger.warning("Chord callback for %r not published: another worker took over its dispatch", gid_str)
@@ -1948,17 +1924,21 @@ class _Statements:
             "INSERT INTO {chord_part} (group_id, part_key, group_index, payload, expires_at)"
             " VALUES (%(gid)s, %(part_key)s, %(group_index)s, %(payload)s,"
             "  CASE WHEN %(expires)s::double precision > 0"
-            "   THEN now() + %(expires)s * interval '1 second' END)"
+            "   THEN now() + 2 * %(expires)s * interval '1 second' END)"
             " ON CONFLICT (group_id, part_key) DO UPDATE"
             " SET group_index = EXCLUDED.group_index,"
             "  payload = EXCLUDED.payload,"
             "  expires_at = EXCLUDED.expires_at"
         )
+        # A part gets twice the lifetime of its chord, so it outlives the chord and is renewed
+        # once per lifetime. To renew every part at each return is quadratic in the header.
         self.chord_touch_parts = q(
             "UPDATE {chord_part}"
             " SET expires_at = CASE WHEN %(expires)s::double precision > 0"
-            "  THEN now() + %(expires)s * interval '1 second' END"
-            " WHERE group_id = %(gid)s AND (expires_at IS NULL OR expires_at > now())"
+            "  THEN now() + 2 * %(expires)s * interval '1 second' END"
+            " WHERE group_id = %(gid)s AND CASE WHEN %(expires)s::double precision > 0"
+            "  THEN expires_at IS NULL OR (expires_at > now() AND expires_at < now() + %(expires)s * interval '1 second')"
+            "  ELSE expires_at > now() END"
         )
         self.chord_expire_parts = q(
             "UPDATE {chord_part} SET expires_at = now() + %(done_ttl)s * interval '1 second' WHERE group_id = %(gid)s"
@@ -2015,6 +1995,14 @@ class _Statements:
             " RETURNING group_id"
         )
         self.chord_delete_parts = q("DELETE FROM {chord_part} WHERE group_id = %(gid)s")
+        self.chord_reset = q(
+            "WITH over AS ("
+            " DELETE FROM {chord} WHERE group_id = %(gid)s AND (done OR expires_at <= now())"
+            " RETURNING group_id), parts AS ("
+            " DELETE FROM {chord_part} USING over WHERE {chord_part}.group_id = over.group_id)"
+            " SELECT group_id FROM {chord}"
+            " WHERE group_id = %(gid)s AND NOT done AND claim_token IS NOT NULL AND claim_expires_at > now()"
+        )
 
 
 def _id_to_str(value: Any) -> str:

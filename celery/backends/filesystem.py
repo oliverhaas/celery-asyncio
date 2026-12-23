@@ -113,8 +113,16 @@ class FilesystemBackend(KeyValueStoreBackend):
             os.link(staging, filename)
         except FileExistsError:
             return False
+        except OSError:
+            # No hard links here: an exclusive create decides, and a reader can see the file empty.
+            try:
+                self.open(filename, "xb").close()
+            except FileExistsError:
+                return False
+            os.replace(staging, filename)
         finally:
-            self.unlink(staging)
+            with suppress(FileNotFoundError):
+                self.unlink(staging)
         return True
 
     def mget(self, keys):
@@ -122,7 +130,8 @@ class FilesystemBackend(KeyValueStoreBackend):
             yield self.get(key)
 
     def delete(self, key):
-        self.unlink(self._filename(key))
+        with suppress(FileNotFoundError):
+            self.unlink(self._filename(key))
 
     def cleanup(self):
         """Delete expired meta-data."""

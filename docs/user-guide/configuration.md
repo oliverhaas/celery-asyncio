@@ -162,9 +162,11 @@ shorter, than other results.
 
 A chord whose bookkeeping expires before its next header task finishes never
 runs its body, so set `result_chord_expires` longer than the slowest header
-task. With 0 the bookkeeping of a chord that never completes, for example after
-a lost header task, is never removed. The group key keeps at least
-`result_expires`, as it can also hold a `GroupResult` saved with `save()`.
+task. On Valkey/Redis and PostgreSQL the stored results of the header tasks can
+expire earlier, as the bookkeeping holds what they returned. With 0 the
+bookkeeping of a chord that never completes, for example after a lost header
+task, is never removed. The group key keeps at least `result_expires`, as it can
+also hold a `GroupResult` saved with `save()`.
 
 The Valkey/Redis and PostgreSQL backends read `result_failure_expires` and
 `result_chord_expires`. Other backends ignore `result_failure_expires` and

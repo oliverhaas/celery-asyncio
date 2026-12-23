@@ -76,6 +76,9 @@ _store_retry: ContextVar[tuple[float, float | None] | None] = ContextVar("store_
 #: The longest sleep between store tries while :data:`_store_retry` is set.
 _STORE_RETRY_MAX_SLEEP = 1.0
 
+#: Seconds that a chord which is sent again waits for the end of its last run.
+_CHORD_END_TIMEOUT = 1.0
+
 E_NO_BACKEND = """
 No result backend is configured.
 Please see the documentation for more information.
@@ -215,6 +218,18 @@ def _steps_in_group_or_chain(step):
         # starts, so its members must not return to that chord.
         tasks = [task for task in tasks[:-1] if task.get("subtask_type") != "group"] + tasks[-1:]
     return tasks
+
+
+def _chord_header_tasks(header_result):
+    """Yield the result of every task that returns to the chord.
+
+    A header chain that ends in a group is that group's result, and each of its tasks returns.
+    """
+    for result in header_result.results:
+        if isinstance(result, ResultSet):
+            yield from _chord_header_tasks(result)
+        else:
+            yield result
 
 
 def _is_request_ignore_result(request):
@@ -408,12 +423,6 @@ class Backend:
             if nested_steps is not None:
                 chain_elems.extend(nested_steps)
                 continue
-            # Only chord members read their state, so a plain chain needs no result backend.
-            already_failed = (
-                chain_elem_ctx.options.get("chord")
-                and chain_elem_ctx.id is not None
-                and self.get_state(chain_elem_ctx.id) in states.PROPAGATE_STATES
-            )
             # If the state should be propagated, we'll do so for all
             # elements of the chain. This is only truly important so
             # that the last chain element which controls completion of
@@ -431,8 +440,8 @@ class Backend:
                 )
             # If the chain element is a member of a chord, we also need
             # to call `on_chord_part_return()` as well to avoid stalls.
-            # An element that already failed has returned its part.
-            if chain_elem_ctx.options.get("chord") and not already_failed:
+            # The backends count a part that returns twice only once.
+            if chain_elem_ctx.options.get("chord"):
                 self.on_chord_part_return(chain_elem_ctx, state, exc)
             # A chord step completes only when its body does, so the result
             # that later steps and any enclosing chord wait on is the body,
@@ -1223,12 +1232,6 @@ class Backend:
                 if nested_steps is not None:
                     chain_elems.extend(nested_steps)
                     continue
-                already_failed = (
-                    chain_elem_ctx.options.get("chord")
-                    and chain_elem_ctx.id is not None
-                    and await sync_to_async(self.get_state, thread_sensitive=False)(chain_elem_ctx.id)
-                    in states.PROPAGATE_STATES
-                )
                 if store_result and state in states.PROPAGATE_STATES and chain_elem_ctx.id is not None:
                     await self.astore_result(
                         chain_elem_ctx.id,
@@ -1237,8 +1240,7 @@ class Backend:
                         traceback=traceback,
                         request=chain_elem_ctx,
                     )
-                # An element that already failed has returned its part -- see _fail_chain().
-                if chain_elem_ctx.options.get("chord") and not already_failed:
+                if chain_elem_ctx.options.get("chord"):
                     await self.aon_chord_part_return(chain_elem_ctx, state, exc)
                 # Descend into a chord step's body -- see mark_as_failure().
                 if getattr(chain_elem_ctx, "subtask_type", None) == "chord":
@@ -1294,20 +1296,36 @@ class Backend:
         """
         return await sync_to_async(self.on_chord_part_return, thread_sensitive=False)(request, state, result, **kwargs)
 
-    def _join_chord_header(self, header_result, get_parts):
-        """Join the saved header of a chord whose encoded parts ``get_parts()`` returns."""
-        join = header_result.join_native if header_result.supports_native_join else header_result.join
+    def _unpack_chord_parts(self, parts, header_result):
+        """Return what the header tasks returned, from the encoded parts of the chord.
 
-        def safe_to_retry(exc):
-            # A failed header task's own error, which the join raises too, can look like a lost connection.
-            return self.exception_safe_to_retry(exc) and not any(
-                self.decode(part)[2] in states.PROPAGATE_STATES for part in self._with_store_retry(get_parts)
-            )
+        A saved ``header_result`` gives a header with groups in it its shape. The stored results can
+        expire before the chord completes, so they are not read.
+        """
+        parts = sorted((self.decode(part) for part in parts), key=lambda part: part[4])
+        if header_result is None:
+            return [self._unpack_chord_result(part) for part in parts]
+        part_of = {str(part[1]): part for part in parts}
 
-        with allow_join_result():
-            return self._with_store_retry(
-                partial(join, timeout=self.app.conf.result_chord_join_timeout, propagate=True), safe_to_retry
-            )
+        def unpack(results):
+            return [
+                unpack(result.results)
+                if isinstance(result, ResultSet)
+                else self._unpack_chord_result(part_of[str(result.id)])
+                for result in results
+            ]
+
+        return unpack(header_result.results)
+
+    def _unpack_chord_result(
+        self, decoded, EXCEPTION_STATES=states.EXCEPTION_STATES, PROPAGATE_STATES=states.PROPAGATE_STATES
+    ):
+        _, tid, state, retval, _group_index = decoded
+        if state in EXCEPTION_STATES:
+            retval = self.exception_to_python(retval)
+        if state in PROPAGATE_STATES:
+            raise _create_chord_error_with_cause(message=f"Dependency {tid} raised {retval!r}", original_exc=retval)
+        return retval
 
     def set_chord_size(self, group_id, chord_size):
         pass
@@ -1384,6 +1402,15 @@ class Backend:
         self.ensure_chords_allowed()
         header_result = self.app.GroupResult(*header_result_args)
         self.fallback_chord_unlock(header_result, body, **kwargs)
+
+    def _reset_chord(self, reset):
+        """Call ``reset()``, which returns False while the last run of the chord is about to end.
+
+        A caller can see the result of that run, and send the chord again, before the run has ended.
+        """
+        deadline = time.monotonic() + _CHORD_END_TIMEOUT
+        while not self._with_store_retry(reset) and time.monotonic() < deadline:
+            time.sleep(0.01)
 
     def current_task_children(self, request=None):
         request = request or getattr(get_current_task(), "request", None)
@@ -1772,53 +1799,46 @@ class BaseKeyValueStoreBackend(Backend):
         self.ensure_chords_allowed()
         header_result = self.app.GroupResult(*header_result_args)
         header_result.save(backend=self)
+        # Every header task carries the body, and so learns the size without restoring the header.
+        if body is not None:
+            body["chord_size"] = len(list(_chord_header_tasks(header_result)))
 
     def on_chord_part_return(self, request, state, result, **kwargs):
         if not self.implements_incr:
-            return None
+            return
         app = self.app
         gid = request.group
         if not gid:
-            return None
+            return
         key = self.get_key_for_chord(gid)
-        try:
-            deps = GroupResult.restore(gid, backend=self)
-        except Exception as exc:
-            callback = maybe_signature(request.chord, app=app)
-            logger.exception("Chord %r raised: %r", gid, exc)
-            return self.chord_error_from_stack(
-                callback,
-                ChordError(f"Cannot restore group: {exc!r}"),
-            )
-        if deps is None:
-            # A copy of a header task that returns after the chord completed finds
-            # it claimed. Otherwise the group expired: fail the chord, once.
-            if self.implements_add and not self._claim_chord(gid):
-                return None
-            try:
-                raise ValueError(gid)
-            except ValueError as exc:
-                callback = maybe_signature(request.chord, app=app)
-                logger.exception("Chord callback %r raised: %r", gid, exc)
-                return self.chord_error_from_stack(
-                    callback,
-                    ChordError(f"GroupResult {gid} no longer exists"),
-                )
+        # Restoring the header loads all of it, so with a size only the part that reaches it does.
+        size = request.chord.get("chord_size")
+        restore_last = size is not None and self.implements_add
+        deps = None
+        if restore_last:
+            if self.get(self._get_key_for_chord_done(gid)) is not None:
+                return  # A copy of a header task that returns after the chord completed.
+        else:
+            deps = self._restore_chord_header(request)
+            if deps is None:
+                return
         if self.implements_add:
             self.set(self._get_key_for_chord_part(gid, request.id), 1)
         val = self.incr(key)
-        # Set the chord size to the value defined in the request, or fall back
-        # to the number of dependencies we can see from the restored result
-        size = request.chord.get("chord_size")
+        if restore_last and val >= size:
+            deps = self._restore_chord_header(request)
+            if deps is None:
+                return
         if size is None:
-            size = len(deps)
+            # Sent by an older version.
+            size = len(list(_chord_header_tasks(deps)))
         if val > size and not self.implements_add:  # pragma: no cover
             logger.warning("Chord counter incremented too many times for %r", gid)
         elif val >= size:
             # A header task that the broker delivers again counts again, so the
             # count can reach the size before every header task returned.
             if self.implements_add and not self._complete_chord_once(request, deps):
-                return None
+                return
             callback = maybe_signature(request.chord, app=app)
             j = deps.join_native if deps.supports_native_join else deps.join
             try:
@@ -1845,10 +1865,37 @@ class BaseKeyValueStoreBackend(Backend):
                 self.delete(key)
                 if self.implements_add:
                     # The chord's claim stays: it stops a copy of a header task that returns later.
-                    for task_id in dict.fromkeys(result.id for result in deps.results):
+                    for task_id in dict.fromkeys(result.id for result in _chord_header_tasks(deps)):
                         self.delete(self._get_key_for_chord_part(gid, task_id))
         else:
             self.expire(key, self.expires)
+
+    def _restore_chord_header(self, request):
+        """Return the saved header of a chord, or None after failing the chord without one."""
+        gid = request.group
+        try:
+            deps = GroupResult.restore(gid, backend=self)
+        except Exception as exc:
+            callback = maybe_signature(request.chord, app=self.app)
+            logger.exception("Chord %r raised: %r", gid, exc)
+            self.chord_error_from_stack(
+                callback,
+                ChordError(f"Cannot restore group: {exc!r}"),
+            )
+            return None
+        # A copy of a header task that returns after the chord completed finds
+        # it claimed. Otherwise the group expired: fail the chord, once.
+        if deps is None and (not self.implements_add or self._claim_chord(gid)):
+            try:
+                raise ValueError(gid)
+            except ValueError as exc:
+                callback = maybe_signature(request.chord, app=self.app)
+                logger.exception("Chord callback %r raised: %r", gid, exc)
+                self.chord_error_from_stack(
+                    callback,
+                    ChordError(f"GroupResult {gid} no longer exists"),
+                )
+        return deps
 
     def try_claim_chord_unlock(self, group_id):
         if not self.implements_add:
@@ -1859,6 +1906,10 @@ class BaseKeyValueStoreBackend(Backend):
         claim = bytes_to_str(self.get(key) or "")
         if claim == CHORD_UNLOCK_DONE:
             return ChordUnlockClaim.DISPATCHED
+        if not claim:
+            # Another run is just adding it, or was lost while it did: its lease starts now.
+            self.set(key, str(time.time()))
+            return ChordUnlockClaim.IN_PROGRESS
         try:
             claimed_at = float(claim)
         except ValueError:
@@ -1871,13 +1922,26 @@ class BaseKeyValueStoreBackend(Backend):
         self.set(key, str(time.time()))
         return ChordUnlockClaim.CLAIMED
 
+    def fallback_chord_unlock(self, header_result, body, **kwargs):
+        if self.implements_add:
+            # A frozen chord that is sent again reuses its ids, so the claim and the header results of
+            # the last run go. An open run stays: the task that sent it may only have been redelivered.
+            key = self.get_key_for_chord(header_result.id, ".unlock")
+            if bytes_to_str(self.get(key) or "") == CHORD_UNLOCK_DONE:
+                header_result.forget()
+                self.delete(key)
+        super().fallback_chord_unlock(header_result, body, **kwargs)
+
     def mark_chord_unlock_dispatched(self, group_id):
         if self.implements_add:
             self.set(self.get_key_for_chord(group_id, ".unlock"), CHORD_UNLOCK_DONE)
 
     def _claim_chord(self, group_id):
         """Return true for the one run that completes or fails the chord."""
-        return self.add(self.get_key_for_chord(group_id, ".done"), 1)
+        return self.add(self._get_key_for_chord_done(group_id), 1)
+
+    def _get_key_for_chord_done(self, group_id):
+        return self.get_key_for_chord(group_id, ".done")
 
     def _get_key_for_chord_part(self, group_id, task_id):
         return self.get_key_for_chord(group_id, f".{task_id}")
@@ -1888,7 +1952,7 @@ class BaseKeyValueStoreBackend(Backend):
         A header task that returned without a stored result lost it: that fails the chord, once.
         """
         gid = request.group
-        missing = self._missing_results([result.id for result in deps.results])
+        missing = self._missing_results([result.id for result in _chord_header_tasks(deps)])
         if missing and all(self.get(self._get_key_for_chord_part(gid, task_id)) is not None for task_id in missing):
             # A header task stores its result before its key, so one that returned between the two reads shows now.
             missing = self._missing_results(missing)

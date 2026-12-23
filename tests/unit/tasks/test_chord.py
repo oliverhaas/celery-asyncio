@@ -4,6 +4,7 @@ from unittest.mock import Mock, PropertyMock, patch, sentinel
 import pytest
 
 from celery import canvas, group, result, uuid
+from celery.app.amqp import _callback_publish_retry
 from celery.canvas import Signature
 from celery.backends.base import CHORD_UNLOCK_DONE
 from celery.exceptions import ChordError, MaxRetriesExceededError, Reject, Retry
@@ -164,6 +165,31 @@ class test_unlock_chord_task(ChordCase):
             cb.type.apply_async.assert_called_once()
             retry.assert_not_called()
         assert backend.get(backend.get_key_for_chord("gid-lost", ".unlock")) == CHORD_UNLOCK_DONE
+
+    def test_a_claim_that_raises_does_not_keep_the_body_back(self):
+        class AlwaysReady(TSR):
+            is_ready = True
+            value = [2, 4]
+
+        with patch.object(self.app.backend, "try_claim_chord_unlock", side_effect=OSError("read-only")):
+            with self._chord_context(AlwaysReady) as (cb, retry, fail):
+                cb.type.apply_async.assert_called_once()
+                retry.assert_not_called()
+                fail.assert_not_called()
+
+    def test_the_body_publish_is_bounded_like_that_of_a_link(self):
+        class AlwaysReady(TSR):
+            is_ready = True
+            value = [2, 4]
+
+        bounded = []
+
+        def setup(callback):
+            callback.apply_async.side_effect = lambda *a, **kw: bounded.append(_callback_publish_retry.get())
+
+        with self._chord_context(AlwaysReady, setup):
+            assert bounded == [True]
+            assert not _callback_publish_retry.get()
 
     def test_callback_fails(self):
 

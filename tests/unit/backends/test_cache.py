@@ -7,6 +7,7 @@ from celery.app.task import Context
 from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC
 from celery.backends.cache import CacheBackend, backends
 from celery.exceptions import ImproperlyConfigured
+from celery.result import GroupResult
 
 
 class SomeClass:
@@ -79,8 +80,6 @@ class test_CacheBackend:
         tb = CacheBackend(backend="memory://", app=self.app)
 
         deps = Mock()
-        deps.__len__ = Mock()
-        deps.__len__.return_value = 2
         restore.return_value = deps
         task = Mock()
         task.name = "foobarbaz"
@@ -165,6 +164,22 @@ class test_CacheBackend_chord_parts:
             self.header_returns(1, 2)
         fail.assert_not_called()
         self.body.delay.assert_called_once_with([1, 2])
+
+    @pytest.mark.parametrize("size_is_sent", [True, False])
+    def test_a_group_at_the_end_of_a_header_chain(self, size_is_sent):
+        self.ids.append(uuid())
+        nested = self.app.GroupResult(uuid(), [self.app.AsyncResult(task_id) for task_id in self.ids[:2]])
+        self.tb.apply_chord((self.gid, [nested, self.app.AsyncResult(self.ids[2])]), self.body)
+        if not size_is_sent:
+            del self.body["chord_size"]
+
+        with patch.object(GroupResult, "restore", wraps=GroupResult.restore) as restore:
+            for index in range(3):
+                self.body.delay.assert_not_called()
+                self.header_returns(index, index)
+
+        self.body.delay.assert_called_once_with([[0, 1], 2])
+        assert restore.call_count == (1 if size_is_sent else 3)
 
     def test_a_header_task_run_again_after_the_chord_completed_is_ignored(self):
         with patch.object(self.tb, "chord_error_from_stack") as fail:

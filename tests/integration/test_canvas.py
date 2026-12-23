@@ -2,7 +2,8 @@ import collections
 import tempfile
 import uuid
 from datetime import UTC, datetime, timedelta
-from time import sleep
+from time import monotonic, sleep
+from unittest.mock import Mock
 
 import pytest
 
@@ -48,6 +49,7 @@ from .tasks import (
     replace_with_stamped_task,
     retry_once,
     return_exception,
+    return_or_raise,
     return_priority,
     second_order_replace1,
     tsum,
@@ -2732,6 +2734,69 @@ class test_chord:
         result.get(timeout=TIMEOUT, follow_parents=False, propagate=False)
         assert result.failed()
         assert calls.read_text().splitlines() == [result.id]
+
+    def test_frozen_nested_chord_sent_until_it_succeeds(self, manager, tmp_path, monkeypatch):
+        backend = manager.app.backend
+        try:
+            backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        outcome, calls = tmp_path / "outcome", tmp_path / "errback-calls"
+        inner = chord([return_or_raise.si(str(outcome)), identity.si(3)], identity.s())
+        outer = chord([identity.si(1), delayed_sum.si([2], pause_time=0.8), inner], identity.s())
+        result = outer.on_error(write_errback_to_file.s(file_name=str(calls))).freeze()
+        set_chord_size, chord_error_from_stack = backend.set_chord_size, type(backend).chord_error_from_stack
+
+        def set_chord_size_after_the_first_parts(*args):
+            sleep(0.2)
+            set_chord_size(*args)
+
+        def show_the_error_before_the_outer_chord_ends(self, callback, *args):
+            chord_error_from_stack(self, callback, *args)
+            if callback.id == result.id:
+                sleep(0.4)
+
+        monkeypatch.setattr(backend, "set_chord_size", set_chord_size_after_the_first_parts)
+        monkeypatch.setattr(type(backend), "chord_error_from_stack", show_the_error_before_the_outer_chord_ends)
+
+        def send(text):
+            outcome.write_text(text)
+            outer.apply_async()
+
+        def wait_for_result(state, text):
+            deadline = monotonic() + TIMEOUT
+            while (meta := backend.get_task_meta(result.id, cache=False))["status"] != state or text not in str(
+                meta["result"]
+            ):
+                assert monotonic() < deadline, meta
+                sleep(0.05)
+            return meta["result"]
+
+        for failures, error in enumerate(["error 1", "error 2"], start=1):
+            send(error)
+            wait_for_result("FAILURE", error)
+            assert calls.read_text().splitlines() == [result.id] * failures
+        send("ok")
+        assert wait_for_result("SUCCESS", "ok") == [1, 2, ["ok", 3]]
+        assert len(calls.read_text().splitlines()) == 2
+
+    def test_a_second_send_that_fails_leaves_the_running_chord_alone(self, manager, monkeypatch):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        workflow = chord([identity.si(1), delayed_sum.si([2], pause_time=2)], identity.s())
+        workflow.freeze()
+        result = workflow.apply_async()
+
+        with monkeypatch.context() as broker_down:
+            broker_down.setattr(manager.app.tasks[identity.name], "apply_async", Mock(side_effect=ConnectionError))
+            with pytest.raises(ConnectionError):
+                workflow.apply_async()
+
+        assert result.get(timeout=TIMEOUT) == [1, 2]
 
     def test_enabling_flag_allow_error_cb_on_chord_header(self, manager, subtests):
         """

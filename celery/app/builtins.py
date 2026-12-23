@@ -47,6 +47,7 @@ def add_unlock_chord_task(app):
     Will joins chord by creating a task chain polling the header
     for completion.
     """
+    from celery.app.amqp import _callback_publish_retry
     from celery.backends.base import ChordUnlockClaim, _create_chord_error_with_cause
     from celery.canvas import maybe_signature
     from celery.exceptions import Retry
@@ -118,12 +119,19 @@ def add_unlock_chord_task(app):
             raise
 
         # A copy of this run that the broker delivers again must not finish the chord twice.
-        claim = app.backend.try_claim_chord_unlock(group_id)
+        try:
+            claim = app.backend.try_claim_chord_unlock(group_id)
+        except Exception as exc:
+            # A second body run is better than none.
+            logger.exception("Chord %r: chord_unlock goes on without its claim: %r", group_id, exc)
+            claim = ChordUnlockClaim.CLAIMED
         if claim == ChordUnlockClaim.DISPATCHED:
             logger.info("Chord %r: an earlier chord_unlock run finished it", group_id)
             return
         if claim == ChordUnlockClaim.IN_PROGRESS:
             raise self.retry(countdown=interval, max_retries=max_retries, **retry_options)
+        # A refused publish of the body or its errbacks ends like that of a link, also without max_retries.
+        publish_token = _callback_publish_retry.set(True)
         try:
             with allow_join_result():
                 ret = j(
@@ -147,6 +155,7 @@ def add_unlock_chord_task(app):
                 chord_error = _create_chord_error_with_cause(message=f"Callback error: {exc!r}", original_exc=exc)
                 app.backend.chord_error_from_stack(callback=callback, exc=chord_error)
         finally:
+            _callback_publish_retry.reset(publish_token)
             app.backend.mark_chord_unlock_dispatched(group_id)
 
     return unlock_chord

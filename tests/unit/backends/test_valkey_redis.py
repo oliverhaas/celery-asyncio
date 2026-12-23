@@ -10,7 +10,7 @@ import types
 from contextlib import contextmanager
 from datetime import timedelta
 from pickle import dumps, loads
-from unittest.mock import ANY, DEFAULT, AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import pytest
 from kombu.utils.encoding import ensure_bytes
@@ -117,6 +117,8 @@ class Redis(conftest.MockCallbacks):
             return self.extend_chord_claim
         if script == RedisBackend._CHORD_RELEASE_LUA:
             return self.release_chord_claim
+        if script == RedisBackend._CHORD_RESET_LUA:
+            return self.reset_finished_chord
 
         # The other script the backend registers on this client stores results:
         # for each key, SET unless the status stored there is one of the
@@ -161,6 +163,13 @@ class Redis(conftest.MockCallbacks):
             self.expiry[claim_key] = expires
             return 1
         return 0
+
+    def reset_finished_chord(self, keys):
+        if keys[0] in self.keyspace:
+            return int(keys[1] not in self.keyspace)
+        for key in keys:
+            self.keyspace.pop(key, None)
+        return 1
 
     def release_chord_claim(self, keys, args):
         claim_key, *chord_keys = keys
@@ -1275,7 +1284,21 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
             fail.assert_called_once()
             callback.delay.assert_not_called()
             assert self.b.get_key_for_group("gid1", ".s") not in keyspace
-            assert keyspace[self.b.get_key_for_group("gid1", ".c")] == "done"
+            assert keyspace.pop(self.b.get_key_for_group("gid1", ".c")) == "done"
+
+            self.b.apply_chord(("gid1", []), callback)
+            self.b.set_chord_size("gid1", 2)
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 11)
+            callback.delay.assert_not_called()
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 21)
+            callback.delay.assert_called_once_with([11, 21])
+
+    def test_on_chord_part_return__chord_applied_again_while_it_runs(self):
+        with self.chord_context(2) as (tasks, _request, callback):
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            self.b.apply_chord(("gid1", []), callback)
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
+            callback.delay.assert_called_once_with([10, 20])
 
     def test_on_chord_part_return__chord_applied_again(self):
         # Reapplying a frozen chord reuses its group id.
@@ -1298,11 +1321,6 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
 
 
 class test_RedisBackend_chords_complex(basetest_RedisBackend):
-    @pytest.fixture(autouse=True)
-    def complex_header_result(self):
-        with patch("celery.result.GroupResult.restore") as p:
-            yield p
-
     @pytest.mark.parametrize(
         ["results", "assert_save_called"],
         [
@@ -1344,56 +1362,6 @@ class test_RedisBackend_chords_complex(basetest_RedisBackend):
             assert self.b.decode(self.b.client.keyspace[gkey]) == {"result": [["gid11", None], []]}
         else:
             assert gkey not in self.b.client.keyspace
-
-    def test_on_chord_part_return_timeout(self, complex_header_result):
-        tasks = [self.create_task(i) for i in range(10)]
-        random.shuffle(tasks)
-        try:
-            self.app.conf.result_chord_join_timeout += 1.0
-            for task, result_val in zip(tasks, itertools.cycle((42,))):
-                self.b.on_chord_part_return(
-                    task.request,
-                    states.SUCCESS,
-                    result_val,
-                )
-        finally:
-            self.app.conf.result_chord_join_timeout -= 1.0
-
-        join_func = complex_header_result.return_value.join_native
-        join_func.assert_called_once_with(timeout=4.0, propagate=True)
-
-    @pytest.mark.parametrize("supports_native_join", [True, False])
-    def test_on_chord_part_return(
-        self,
-        complex_header_result,
-        supports_native_join,
-    ):
-        mock_result_obj = complex_header_result.return_value
-        mock_result_obj.supports_native_join = supports_native_join
-
-        tasks = [self.create_task(i) for i in range(10)]
-        random.shuffle(tasks)
-
-        with self.chord_context(10) as (tasks, request, callback):
-            for task, result_val in zip(tasks, itertools.cycle((42,))):
-                self.b.on_chord_part_return(
-                    task.request,
-                    states.SUCCESS,
-                    result_val,
-                )
-                # Confirm that `hset` was called even though we won't end up
-                # using the data stashed in the hash
-                assert self.b.client.hset.call_count == 1
-                self.b.client.hset.reset_mock()
-        self.b.client.hvals.assert_not_called()
-        # Confirm that the `GroupResult.restore` mock was called
-        complex_header_result.assert_called_once_with(request.group, app=self.b.app)
-        # Confirm that the callback was called with the `join()`ed group result
-        if supports_native_join:
-            expected_join = mock_result_obj.join_native
-        else:
-            expected_join = mock_result_obj.join
-        callback.delay.assert_called_once_with(expected_join())
 
 
 class _AsyncPipeline:
@@ -2295,20 +2263,25 @@ class test_RedisBackend_aon_chord_part_return:
         request.id = request.group = request.group_index = None
         assert await self.b.aon_chord_part_return(request, states.SUCCESS, 10) is None
 
-    async def test_saved_group_header_is_restored_and_joined(self):
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_header_with_a_group_completes_after_its_stored_results_expired(self, is_async):
         self.app._backend_cache = self.b
-        callback_sig = Mock(name="callback")
-        callback_sig.adelay = AsyncMock()
-        gid = "gid-async-saved"
-        self.b.set_chord_size(gid, 1)
-        await self.b.asave_group(gid, self.app.GroupResult(gid, [self.app.AsyncResult("tid0")]))
-        self.b.store_result("tid0", 7, states.SUCCESS)
+        gid = uuid()
+        callback_sig = Mock(name="callback", adelay=AsyncMock())
+        nested = self.app.GroupResult(uuid(), [self.app.AsyncResult("tid0"), self.app.AsyncResult("tid1")])
+        self.b.apply_chord((gid, [nested, self.app.AsyncResult("tid2")]), callback_sig)
+        self.b.set_chord_size(gid, 3)
 
         with patch("celery.backends.valkey_redis.maybe_signature", return_value=callback_sig):
-            request = self._make_request("tid0", gid, 0, callback_sig)
-            await self.b.aon_chord_part_return(request, states.SUCCESS, 7)
+            for index in (2, 0, 1):
+                request = self._make_request(f"tid{index}", gid, index, callback_sig)
+                if is_async:
+                    await self.b.aon_chord_part_return(request, states.SUCCESS, index)
+                else:
+                    self.b.on_chord_part_return(request, states.SUCCESS, index)
 
-        callback_sig.adelay.assert_called_once_with([7])
+        publish = callback_sig.adelay if is_async else callback_sig.delay
+        publish.assert_called_once_with([[0, 1], 2])
 
     @contextmanager
     def _chord(self, gid, size):
@@ -2448,33 +2421,6 @@ class test_RedisBackend_aon_chord_part_return:
         assert client.keyspace[self.b.get_key_for_group("gid-lossy", ".c")] == "done"
         assert self.b.get_key_for_group("gid-lossy", ".j") not in client.keyspace
         assert "lost its dispatch claim" not in caplog.text
-
-    @pytest.mark.parametrize(("failing", "retries"), [("backend", 1), ("header task", 0)])
-    def test_only_a_connection_error_of_the_backend_repeats_the_join_of_a_saved_header(self, failing, retries):
-        self.app._backend_cache = self.b
-        error = self.b.connection_errors[0]("connection lost")
-        state, result = (states.FAILURE, error) if failing == "header task" else (states.SUCCESS, 7)
-        callback_sig = Mock(name="callback")
-        self.b.set_chord_size("gid-join", 1)
-        self.b.save_group("gid-join", self.app.GroupResult("gid-join", [self.app.AsyncResult("tid0")]))
-        self.b.store_result("tid0", result, state)
-        if failing == "backend":
-            self.b.client.mget = Mock(wraps=self.b.client.mget, side_effect=[error, DEFAULT])
-
-        token = _store_retry.set((10.0, None))
-        try:
-            with (
-                patch("celery.backends.valkey_redis.maybe_signature", return_value=callback_sig),
-                patch.object(self.b, "chord_error_from_stack") as fail,
-                patch.object(self.b, "_sleep") as sleep,
-            ):
-                self.b.on_chord_part_return(self._make_request("tid0", "gid-join", 0, callback_sig), state, result)
-        finally:
-            _store_retry.reset(token)
-
-        assert sleep.call_count == retries
-        assert fail.called == (failing == "header task")
-        assert callback_sig.delay.call_args_list == ([call([7])] if failing == "backend" else [])
 
     async def test_chord_applied_again(self):
         with self._chord("gid-again", 1) as ((request,), callback_sig):
