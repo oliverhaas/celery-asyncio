@@ -20,13 +20,12 @@ aio_pika = pytest.importorskip("aio_pika")
 from aiormq import exceptions as aiormq_exc
 from aiormq import spec as aiormq_spec
 
-
 from kombu.compression import compress
 from kombu.connection import Connection
 from kombu.entity import Exchange, Queue
 from kombu.exceptions import ContentDisallowed, DecodeError
 from kombu.message import Message
-from kombu.transport.amqp import Channel, Transport, _get_exchange_type
+from kombu.transport.amqp import Channel, Transport
 
 # ---------------------------------------------------------------------------
 # Mock helpers
@@ -209,28 +208,6 @@ def channel(aio_channel):
 
 
 # ---------------------------------------------------------------------------
-# _get_exchange_type helper
-# ---------------------------------------------------------------------------
-
-
-class TestExchangeTypeHelper:
-    def test_direct(self):
-        assert _get_exchange_type("direct") == aio_pika.ExchangeType.DIRECT
-
-    def test_fanout(self):
-        assert _get_exchange_type("fanout") == aio_pika.ExchangeType.FANOUT
-
-    def test_topic(self):
-        assert _get_exchange_type("topic") == aio_pika.ExchangeType.TOPIC
-
-    def test_headers(self):
-        assert _get_exchange_type("headers") == aio_pika.ExchangeType.HEADERS
-
-    def test_unknown_defaults_to_direct(self):
-        assert _get_exchange_type("nonexistent") == aio_pika.ExchangeType.DIRECT
-
-
-# ---------------------------------------------------------------------------
 # Channel tests
 # ---------------------------------------------------------------------------
 
@@ -240,8 +217,6 @@ class TestChannelInit:
         assert channel._closed is False
         assert channel._consumers == {}
         assert channel.no_ack_consumers == set()
-        assert channel._declared_exchanges == {}
-        assert channel._declared_queues == {}
         assert channel._delivery_tag_map == {}
         assert channel._message_queue.empty()
 
@@ -270,7 +245,7 @@ class TestChannelClose:
     async def test_close_cancels_consumers(self, aio_channel):
         ch = Channel(aio_channel)
         aio_queue = _make_aio_queue("q1")
-        ch._declared_queues["q1"] = aio_queue
+        ch._aio_channel.get_queue.return_value = aio_queue
         await ch.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         await ch.close()
@@ -299,7 +274,7 @@ class TestChannelClose:
         aio_queue = _make_aio_queue("q1")
         aio_queue.cancel = AsyncMock(side_effect=aiormq_exc.ChannelInvalidStateError("gone"))
         ch = Channel(aio_channel)
-        ch._declared_queues["q1"] = aio_queue
+        ch._aio_channel.get_queue.return_value = aio_queue
         await ch.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         await ch.close()
@@ -331,10 +306,13 @@ class TestChannelExchange:
             type=aio_pika.ExchangeType.DIRECT,
             durable=True,
             auto_delete=False,
-            passive=False,
             arguments=None,
         )
-        assert "my_exchange" in channel._declared_exchanges
+
+    async def test_declare_exchange_leaves_the_type_to_the_broker(self, channel, aio_channel):
+        await channel.declare_exchange(Exchange("later", type="x-delayed-message"))
+
+        assert aio_channel.declare_exchange.await_args.kwargs["type"] == "x-delayed-message"
 
     async def test_declare_exchange_with_arguments(self, channel, aio_channel):
         ex = Exchange("my_ex", type="headers", arguments={"x-match": "all"})
@@ -345,15 +323,13 @@ class TestChannelExchange:
         _, kwargs = aio_channel.declare_exchange.call_args
         assert kwargs["arguments"] == {"x-match": "all"}
 
-    async def test_declare_exchange_cached(self, channel, aio_channel):
-        ex = Exchange("cached_ex", type="direct")
-        aio_channel.declare_exchange.return_value = _make_aio_exchange("cached_ex")
+    async def test_declare_exchange_asks_the_broker_each_time(self, channel, aio_channel):
+        ex = Exchange("temporary", type="direct", auto_delete=True)
 
         await channel.declare_exchange(ex)
         await channel.declare_exchange(ex)
 
-        # Only one actual declare call
-        assert aio_channel.declare_exchange.await_count == 1
+        assert aio_channel.declare_exchange.await_count == 2
 
     async def test_declare_exchange_skips_empty_name(self, channel, aio_channel):
         ex = Exchange("", type="direct")
@@ -363,16 +339,9 @@ class TestChannelExchange:
         aio_channel.declare_exchange.assert_not_awaited()
 
     async def test_exchange_delete(self, channel, aio_channel):
-        channel._declared_exchanges["doomed"] = _make_aio_exchange("doomed")
-
         await channel.exchange_delete("doomed")
 
         aio_channel.exchange_delete.assert_awaited_once_with("doomed")
-        assert "doomed" not in channel._declared_exchanges
-
-    async def test_exchange_delete_not_in_cache(self, channel, aio_channel):
-        await channel.exchange_delete("uncached")
-        aio_channel.exchange_delete.assert_awaited_once_with("uncached")
 
 
 class TestChannelQueue:
@@ -391,7 +360,6 @@ class TestChannelQueue:
             auto_delete=False,
             arguments=None,
         )
-        assert "my_queue" in channel._declared_queues
 
     async def test_declare_queue_server_generated_name(self, channel, aio_channel):
         q = Queue("")  # empty name => server-generated
@@ -425,25 +393,11 @@ class TestChannelQueue:
 
     async def test_queue_bind(self, channel, aio_channel):
         aio_q = _make_aio_queue("q1")
-        aio_ex = _make_aio_exchange("ex1")
-        channel._declared_queues["q1"] = aio_q
-        channel._declared_exchanges["ex1"] = aio_ex
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.queue_bind("q1", "ex1", routing_key="rk1")
 
-        aio_q.bind.assert_awaited_once_with(aio_ex, routing_key="rk1", arguments=None)
-
-    async def test_queue_bind_fetches_undeclared_exchange(self, channel, aio_channel):
-        aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
-        fetched_ex = _make_aio_exchange("remote_ex")
-        aio_channel.get_exchange.return_value = fetched_ex
-
-        await channel.queue_bind("q1", "remote_ex", routing_key="rk")
-
-        aio_channel.get_exchange.assert_awaited_once_with("remote_ex", ensure=False)
-        assert channel._declared_exchanges["remote_ex"] is fetched_ex
-        aio_q.bind.assert_awaited_once()
+        aio_q.bind.assert_awaited_once_with("ex1", routing_key="rk1", arguments=None)
 
     async def test_queue_bind_default_exchange_skipped(self, channel):
         await channel.queue_bind("q1", "", routing_key="rk")
@@ -451,7 +405,6 @@ class TestChannelQueue:
     async def test_queue_bind_asks_the_broker_about_an_undeclared_queue(self, channel, aio_channel):
         aio_q = _make_aio_queue("elsewhere")
         aio_channel.get_queue = AsyncMock(return_value=aio_q)
-        aio_channel.get_exchange = AsyncMock(return_value=_make_aio_exchange("ex1"))
 
         await channel.queue_bind("elsewhere", "ex1", routing_key="rk")
 
@@ -460,42 +413,28 @@ class TestChannelQueue:
 
     async def test_queue_bind_with_arguments(self, channel):
         aio_q = _make_aio_queue("q1")
-        aio_ex = _make_aio_exchange("ex1")
-        channel._declared_queues["q1"] = aio_q
-        channel._declared_exchanges["ex1"] = aio_ex
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.queue_bind("q1", "ex1", routing_key="rk", arguments={"x-match": "any"})
 
         aio_q.bind.assert_awaited_once_with(
-            aio_ex,
+            "ex1",
             routing_key="rk",
             arguments={"x-match": "any"},
         )
 
     async def test_queue_unbind(self, channel):
         aio_q = _make_aio_queue("q1")
-        aio_ex = _make_aio_exchange("ex1")
-        channel._declared_queues["q1"] = aio_q
-        channel._declared_exchanges["ex1"] = aio_ex
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.queue_unbind("q1", "ex1", routing_key="rk1")
 
-        aio_q.unbind.assert_awaited_once_with(aio_ex, routing_key="rk1", arguments=None)
-
-    async def test_queue_unbind_asks_the_broker_about_what_it_has_not_declared(self, channel, aio_channel):
-        aio_q = _make_aio_queue("q1")
-        aio_ex = _make_aio_exchange("ex1")
-        aio_channel.get_queue = AsyncMock(return_value=aio_q)
-        aio_channel.get_exchange = AsyncMock(return_value=aio_ex)
-
-        await channel.queue_unbind("q1", "ex1", routing_key="rk")
-
-        aio_q.unbind.assert_awaited_once_with(aio_ex, routing_key="rk", arguments=None)
+        aio_q.unbind.assert_awaited_once_with("ex1", routing_key="rk1", arguments=None)
 
     async def test_queue_purge(self, channel):
         aio_q = _make_aio_queue("q1")
         aio_q.purge.return_value = SimpleNamespace(message_count=5)
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         count = await channel.queue_purge("q1")
 
@@ -514,23 +453,22 @@ class TestChannelQueue:
     async def test_queue_purge_result_without_message_count(self, channel):
         aio_q = _make_aio_queue("q1")
         aio_q.purge.return_value = object()  # no message_count attr
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         count = await channel.queue_purge("q1")
         assert count == 0
 
     async def test_queue_delete(self, channel, aio_channel):
-        channel._declared_queues["q1"] = _make_aio_queue("q1")
+        channel._aio_channel.get_queue.return_value = _make_aio_queue("q1")
         aio_channel.queue_delete.return_value = SimpleNamespace(message_count=3)
 
         count = await channel.queue_delete("q1", if_unused=True, if_empty=True)
 
         assert count == 3
         aio_channel.queue_delete.assert_awaited_once_with("q1", if_unused=True, if_empty=True)
-        assert "q1" not in channel._declared_queues
 
     async def test_queue_delete_defaults(self, channel, aio_channel):
-        channel._declared_queues["q1"] = _make_aio_queue("q1")
+        channel._aio_channel.get_queue.return_value = _make_aio_queue("q1")
         aio_channel.queue_delete.return_value = SimpleNamespace(message_count=0)
 
         await channel.queue_delete("q1")
@@ -538,7 +476,7 @@ class TestChannelQueue:
         aio_channel.queue_delete.assert_awaited_once_with("q1", if_unused=False, if_empty=False)
 
     async def test_queue_delete_result_without_message_count(self, channel, aio_channel):
-        channel._declared_queues["q1"] = _make_aio_queue("q1")
+        channel._aio_channel.get_queue.return_value = _make_aio_queue("q1")
         aio_channel.queue_delete.return_value = object()
 
         count = await channel.queue_delete("q1")
@@ -563,7 +501,7 @@ class TestChannelPublish:
 
     async def test_publish_named_exchange(self, channel, aio_channel):
         aio_ex = _make_aio_exchange("my_ex")
-        channel._declared_exchanges["my_ex"] = aio_ex
+        aio_channel.get_exchange.return_value = aio_ex
 
         envelope = (
             b'{"body": "data", "content-type": "text/plain",'
@@ -577,16 +515,17 @@ class TestChannelPublish:
         assert aio_msg.body == b"data"
         assert aio_msg.content_type == "text/plain"
 
-    async def test_publish_fetches_unknown_exchange(self, channel, aio_channel):
+    async def test_publish_asks_once_for_an_exchange_it_has_not_declared(self, channel, aio_channel):
         fetched_ex = _make_aio_exchange("remote_ex")
         aio_channel.get_exchange.return_value = fetched_ex
 
         envelope = b'{"body": "x", "content-type": "application/json", "content-encoding": "utf-8", "properties": {}, "headers": {}}'
 
         await channel.publish(envelope, exchange="remote_ex", routing_key="rk")
+        await channel.publish(envelope, exchange="remote_ex", routing_key="rk")
 
-        aio_channel.get_exchange.assert_awaited_once_with("remote_ex", ensure=False)
-        fetched_ex.publish.assert_awaited_once()
+        assert [call.kwargs["ensure"] for call in aio_channel.get_exchange.await_args_list] == [True, False, False]
+        assert fetched_ex.publish.await_count == 2
 
     async def test_publish_binary_body_travels_as_bytes(self, channel, aio_channel):
         raw = pickle.dumps({"task": "add", "args": (1, 2)})
@@ -789,7 +728,7 @@ class TestChannelGet:
         incoming = _make_incoming_message(body=b'{"key": "val"}', delivery_tag=42)
         aio_q = _make_aio_queue("q1")
         aio_q.get.return_value = incoming
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         msg = await channel.get("q1", no_ack=False)
 
@@ -805,7 +744,7 @@ class TestChannelGet:
         incoming = _make_incoming_message(delivery_tag=7)
         aio_q = _make_aio_queue("q1")
         aio_q.get.return_value = incoming
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         msg = await channel.get("q1", no_ack=True)
 
@@ -816,7 +755,7 @@ class TestChannelGet:
     async def test_get_empty_queue(self, channel):
         aio_q = _make_aio_queue("q1")
         aio_q.get.return_value = None
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         msg = await channel.get("q1")
 
@@ -845,7 +784,7 @@ class TestChannelGet:
         )
         aio_q = _make_aio_queue("q1")
         aio_q.get.return_value = incoming
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         msg = await channel.get("q1", no_ack=True, accept={"application/json"})
 
@@ -857,7 +796,7 @@ class TestChannelGet:
 class TestChannelConsume:
     async def test_basic_consume(self, channel):
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
         callback = MagicMock()
 
         tag = await channel.basic_consume("q1", callback, consumer_tag="my-tag", no_ack=False)
@@ -872,7 +811,7 @@ class TestChannelConsume:
 
     async def test_basic_consume_no_ack(self, channel):
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.basic_consume("q1", MagicMock(), consumer_tag="noack-tag", no_ack=True)
 
@@ -880,7 +819,7 @@ class TestChannelConsume:
 
     async def test_basic_consume_auto_tag(self, channel):
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         tag = await channel.basic_consume("q1", MagicMock())
 
@@ -889,7 +828,7 @@ class TestChannelConsume:
 
     async def test_basic_consume_registers_aio_consumer(self, channel):
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
@@ -899,7 +838,7 @@ class TestChannelConsume:
 
     async def test_basic_cancel(self, channel):
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         await channel.basic_cancel("tag1")
@@ -932,7 +871,7 @@ class TestChannelConsume:
     async def test_basic_cancel_reports_a_failed_cancel(self, channel):
         aio_q = _make_aio_queue("q1")
         aio_q.cancel = AsyncMock(side_effect=aiormq_exc.ChannelNotFoundEntity("no such consumer"))
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         with pytest.raises(aiormq_exc.ChannelNotFoundEntity):
@@ -981,7 +920,7 @@ class TestChannelDrainEvents:
         with caplog.at_level("DEBUG", logger="kombu.transport.amqp"):
             channel._on_aio_channel_closed(None, RuntimeError("boom"))
 
-        assert channel._interrupted.is_set()
+        assert channel._wakeup.is_set()
         assert [r.levelname for r in caplog.records] == ["WARNING"]
         assert "closed by the broker" in caplog.text
 
@@ -989,7 +928,7 @@ class TestChannelDrainEvents:
         with caplog.at_level("DEBUG", logger="kombu.transport.amqp"):
             channel._on_aio_channel_closed(None, asyncio.CancelledError())
 
-        assert channel._interrupted.is_set()
+        assert channel._wakeup.is_set()
         assert [r.levelname for r in caplog.records] == ["DEBUG"]
 
     async def test_drain_events_no_consumers(self, channel):
@@ -1050,7 +989,7 @@ class TestChannelDrainEvents:
     async def test_on_incoming_buffers_message(self, channel):
         """Test the internal callback that aio-pika invokes."""
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1", no_ack=False)
 
@@ -1080,7 +1019,7 @@ class TestChannelDrainEvents:
     async def test_a_delivery_is_requeued_unless_it_cannot_be_read(self, channel, caplog, failing, requeue):
         """aiormq never looks at the delivery task, so nothing here may be lost."""
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
         internal_callback = aio_q.consume.call_args[1]["callback"]
 
@@ -1097,7 +1036,7 @@ class TestChannelDrainEvents:
 
     async def test_a_delivery_a_no_ack_consumer_cannot_accept_is_only_reported(self, channel, caplog):
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1", no_ack=True)
         internal_callback = aio_q.consume.call_args[1]["callback"]
 
@@ -1113,7 +1052,7 @@ class TestChannelDrainEvents:
     async def test_on_incoming_includes_consumer_tag(self, channel):
         """Internal callback passes consumer_tag to _convert_message."""
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.basic_consume("q1", MagicMock(), consumer_tag="my-ctag", no_ack=False)
 
@@ -1127,7 +1066,7 @@ class TestChannelDrainEvents:
     async def test_on_incoming_includes_redelivered(self, channel):
         """Internal callback preserves redelivered flag."""
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1", no_ack=True)
 
@@ -1141,7 +1080,7 @@ class TestChannelDrainEvents:
     async def test_on_incoming_no_ack_not_tracked(self, channel):
         """no_ack messages should not be added to _delivery_tag_map."""
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1", no_ack=True)
 
@@ -1199,6 +1138,22 @@ class TestChannelDrainEvents:
 
         assert [message.body for message in received] == [body]
         assert caplog.messages == []
+
+    async def test_a_cancelled_drain_loses_no_message(self, channel):
+        received = []
+        channel._aio_channel.get_queue.return_value = aio_queue = _make_aio_queue("q1")
+        await channel.basic_consume("q1", lambda body, message: received.append(body))
+        for turns in range(1, 6):
+            drain = asyncio.ensure_future(channel.drain_events())
+            await asyncio.sleep(0)
+            await aio_queue.consume.await_args.kwargs["callback"](_make_incoming_message(b"1", delivery_tag=turns))
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            drain.cancel()
+            await asyncio.wait([drain])
+            await channel.drain_events(timeout=0)
+
+        assert received == [1] * 5
 
     async def test_drain_events_multiple_sequential(self, channel):
         """Multiple sequential drain_events calls deliver messages in order."""
@@ -1311,7 +1266,7 @@ class TestChannelAckReject:
     async def test_basic_qos_leaves_a_no_ack_consumer_registered(self, channel, aio_channel):
         """Cancelling one would delete the auto-delete queue under it."""
         aio_q = _make_aio_queue("mailbox")
-        channel._declared_queues["mailbox"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
         await channel.basic_consume("mailbox", MagicMock(), consumer_tag="tag1", no_ack=True)
         aio_q.consume.reset_mock()
 
@@ -1323,7 +1278,7 @@ class TestChannelAckReject:
 
     async def test_basic_qos_leaves_consumers_alone_when_nothing_changes(self, channel, aio_channel):
         aio_q = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
         channel._prefetch_count = 3
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
         aio_q.consume.reset_mock()
@@ -1584,17 +1539,15 @@ class TestConsumerRouting:
 
 class TestChannelRecovery:
     async def test_a_channel_the_broker_closed_is_reopened(self, channel, aio_channel):
-        aio_queue = _make_aio_queue("q1")
-        aio_channel.declare_queue = AsyncMock(return_value=aio_queue)
+        aio_channel.declare_queue.return_value = aio_channel.get_queue.return_value = aio_queue = _make_aio_queue("q1")
         await channel.declare_queue(Queue("q1", durable=True))
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
         aio_queue.consume.reset_mock()
 
         aio_channel.is_closed = True
         aio_channel.close_callbacks.fire(aio_channel, aiormq_exc.ChannelClosed(404, "gone"))
-        aio_channel.is_closed = True
 
-        await channel.declare_exchange(Exchange("ex1", type="direct"))
+        await channel.get("q1")
 
         aio_channel.reopen.assert_awaited_once()
         assert aio_channel.declare_queue.await_count == 2
@@ -1629,18 +1582,15 @@ class TestChannelRecovery:
 
     async def test_a_lost_connection_is_reported_once_and_then_repaired(self):
         transport = Transport(url="amqp://localhost/")
-        old_aio_channel = _make_aio_channel()
+        declaring = _make_aio_channel()
+        declaring.declare_queue.return_value = _make_aio_queue("q1")
         new_aio_channel = _make_aio_channel()
-        transport.new_aio_channel = AsyncMock(return_value=new_aio_channel)
+        new_aio_channel.get_queue.return_value = restored_queue = _make_aio_queue("q1")
+        transport.new_aio_channel = AsyncMock(side_effect=[declaring, new_aio_channel, declaring])
 
-        channel = Channel(old_aio_channel, transport=transport)
-        aio_queue = _make_aio_queue("q1")
-        old_aio_channel.declare_queue = AsyncMock(return_value=aio_queue)
+        channel = Channel(_make_aio_channel(), transport=transport)
         await channel.declare_queue(Queue("q1", durable=True))
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
-
-        restored_queue = _make_aio_queue("q1")
-        new_aio_channel.declare_queue = AsyncMock(return_value=restored_queue)
         channel.on_connection_closed(ConnectionResetError("broker went away"))
 
         with pytest.raises(Transport.connection_errors):
@@ -1649,20 +1599,20 @@ class TestChannelRecovery:
         await channel.drain_events(timeout=0)
 
         assert channel._aio_channel is new_aio_channel
-        assert channel._declared_queues["q1"] is restored_queue
+        assert declaring.declare_queue.await_count == 2
         restored_queue.consume.assert_awaited_once()
 
     async def test_a_reconnect_does_not_declare_a_finished_reply_queue_again(self):
         new_aio_channel = _make_aio_channel()
+        new_aio_channel.declare_queue = AsyncMock(side_effect=lambda **kwargs: _make_aio_queue(kwargs["name"]))
         transport = Transport(url="amqp://localhost/")
         transport.new_aio_channel = AsyncMock(return_value=new_aio_channel)
-        old_aio_channel = _make_aio_channel()
-        old_aio_channel.declare_queue = AsyncMock(side_effect=lambda **kwargs: _make_aio_queue(kwargs["name"]))
-        channel = Channel(old_aio_channel, transport=transport)
+        channel = Channel(_make_aio_channel(), transport=transport)
         for name in ("tasks", "reply"):
             await channel.declare_queue(Queue(name, exclusive=name == "reply"))
 
         await channel.after_reply_message_received("reply")
+        new_aio_channel.declare_queue.reset_mock()
         channel.on_connection_closed(ConnectionResetError("broker went away"))
         with pytest.raises(Transport.connection_errors):
             await channel.drain_events(timeout=0)
@@ -1697,7 +1647,7 @@ class TestChannelRecovery:
         self, channel, aio_channel, caplog, lost
     ):
         aio_queue = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_queue
+        channel._aio_channel.get_queue.return_value = aio_queue
         await channel.basic_consume("q1", MagicMock())
         await aio_queue.consume.await_args.kwargs["callback"](_make_incoming_message(delivery_tag=1))
         (tag,) = channel._delivery_tag_map
@@ -1708,12 +1658,11 @@ class TestChannelRecovery:
 
         assert ("cannot be settled" in caplog.text) is lost
 
-    async def test_drain_events_hears_of_a_loss_that_a_publisher_repaired(self, channel, aio_channel):
-        channel._declared_queues["q1"] = _make_aio_queue("q1")
+    async def test_drain_events_hears_of_a_loss_that_another_caller_repaired(self, channel, aio_channel):
         aio_channel.get_queue.return_value = _make_aio_queue("q1")
         await channel.basic_consume("q1", MagicMock())
         aio_channel.is_closed = True
-        await channel.publish(json.dumps({"body": "x"}).encode(), exchange="", routing_key="q1")
+        await channel.get("q1")
 
         with pytest.raises(Transport.connection_errors):
             await channel.drain_events(timeout=0)
@@ -1721,7 +1670,7 @@ class TestChannelRecovery:
 
     async def test_two_callers_at_once_restore_the_consumers_once(self, channel, aio_channel):
         aio_queue = _make_aio_queue("q1")
-        channel._declared_queues["q1"] = aio_queue
+        aio_channel.get_queue.return_value = aio_queue
         await channel.basic_consume("q1", MagicMock())
         aio_queue.consume.reset_mock()
         aio_channel.is_closed = True
@@ -1731,9 +1680,8 @@ class TestChannelRecovery:
             aio_channel.is_closed = False
 
         aio_channel.reopen.side_effect = reopen
-        aio_channel.get_queue.return_value = aio_queue
 
-        await asyncio.gather(channel.queue_purge("q1"), channel.queue_purge("q1"))
+        await asyncio.gather(channel.get("q1"), channel.get("q1"))
 
         aio_channel.reopen.assert_awaited_once()
         aio_queue.consume.assert_awaited_once()
@@ -1746,7 +1694,7 @@ class TestChannelRecovery:
         transport.new_aio_channel = AsyncMock(return_value=new_aio_channel)
         aio_channel = _make_aio_channel()
         channel = Channel(aio_channel, transport=transport)
-        channel._declared_queues["q1"] = _make_aio_queue("q1")
+        channel._aio_channel.get_queue.return_value = _make_aio_queue("q1")
         await channel.basic_consume("q1", MagicMock(), consumer_tag="tag1")
 
         cancel = aio_channel.get_underlay_channel.return_value.cancel
@@ -1769,10 +1717,7 @@ class TestChannelRecovery:
             await channel.drain_events(timeout=0)
 
     async def test_bindings_are_restored_with_the_queue(self, channel, aio_channel):
-        aio_queue = _make_aio_queue("q1")
-        aio_channel.declare_queue = AsyncMock(return_value=aio_queue)
-        aio_exchange = _make_aio_exchange("ex1")
-        aio_channel.get_exchange = AsyncMock(return_value=aio_exchange)
+        aio_channel.declare_queue.return_value = aio_channel.get_queue.return_value = aio_queue = _make_aio_queue("q1")
         await channel.declare_queue(Queue("q1", durable=True))
         await channel.queue_bind("q1", "ex1", routing_key="rk")
         aio_queue.bind.reset_mock()
@@ -1780,12 +1725,10 @@ class TestChannelRecovery:
         aio_channel.is_closed = True
         await channel.drain_events(timeout=0)
 
-        aio_queue.bind.assert_awaited_once_with(aio_exchange, routing_key="rk", arguments=None)
+        aio_queue.bind.assert_awaited_once_with("ex1", routing_key="rk", arguments=None)
 
     async def test_an_unbound_queue_is_not_bound_again_after_a_reopen(self, channel, aio_channel):
-        aio_queue = _make_aio_queue("q1")
-        aio_channel.declare_queue = AsyncMock(return_value=aio_queue)
-        aio_channel.get_exchange = AsyncMock(return_value=_make_aio_exchange("ex1"))
+        aio_channel.declare_queue.return_value = aio_channel.get_queue.return_value = aio_queue = _make_aio_queue("q1")
         await channel.declare_queue(Queue("q1", durable=True))
         await channel.queue_bind("q1", "ex1", routing_key="rk")
         await channel.queue_unbind("q1", "ex1", routing_key="rk")
@@ -1794,20 +1737,8 @@ class TestChannelRecovery:
         aio_channel.is_closed = True
         await channel.drain_events(timeout=0)
 
+        assert aio_channel.declare_queue.await_count == 2
         aio_queue.bind.assert_not_awaited()
-
-    async def test_binding_a_queue_reopens_a_channel_the_broker_closed(self, channel, aio_channel):
-        aio_queue = _make_aio_queue("q1")
-        aio_channel.declare_queue = AsyncMock(return_value=aio_queue)
-        aio_exchange = _make_aio_exchange("ex1")
-        aio_channel.get_exchange = AsyncMock(return_value=aio_exchange)
-        await channel.declare_queue(Queue("q1", durable=True))
-
-        aio_channel.is_closed = True
-        await channel.queue_bind("q1", "ex1", routing_key="rk")
-
-        aio_channel.reopen.assert_awaited_once()
-        aio_queue.bind.assert_awaited_once_with(aio_exchange, routing_key="rk", arguments=None)
 
     async def test_a_server_named_queue_is_redeclared_under_its_given_name(self, channel, aio_channel):
         aio_channel.declare_queue = AsyncMock(return_value=_make_aio_queue("amq.gen-abc"))
@@ -2025,7 +1956,6 @@ class TestTransport:
         assert isinstance(ch, Channel)
         assert ch._aio_channel is mock_aio_ch
         assert ch in t._channels
-        mock_conn.channel.assert_awaited_once_with(publisher_confirms=True)
 
     @patch("kombu.transport.amqp.aio_pika")
     async def test_create_channel_with_prefetch(self, mock_aio_pika):
@@ -2040,23 +1970,25 @@ class TestTransport:
         t = Transport(url="amqp://localhost/", prefetch_count=10)
         await t.connect()
         channel = await t.create_channel()
+        await channel.basic_consume("q1", MagicMock())
 
         mock_aio_ch.set_qos.assert_awaited_once_with(prefetch_count=10)
         assert channel._message_queue.maxsize == 10
 
+    @pytest.mark.parametrize("options", [{}, {"publisher_confirms": True}, {"publisher_confirms": False}])
     @patch("kombu.transport.amqp.aio_pika")
-    async def test_create_channel_no_publisher_confirms(self, mock_aio_pika):
+    async def test_publishes_are_confirmed_as_the_option_says(self, mock_aio_pika, options):
         mock_conn = _make_aio_connection()
         mock_aio_pika.connect = AsyncMock(return_value=mock_conn)
         mock_aio_pika.Message = aio_pika.Message
         mock_aio_pika.DeliveryMode = aio_pika.DeliveryMode
         mock_aio_pika.ExchangeType = aio_pika.ExchangeType
 
-        t = Transport(url="amqp://localhost/", publisher_confirms=False)
-        await t.connect()
-        await t.create_channel()
+        channel = await Transport(url="amqp://localhost/", **options).create_channel()
+        mock_conn.channel.reset_mock()
+        await channel.publish(json.dumps({"body": "x"}).encode(), exchange="", routing_key="q1")
 
-        mock_conn.channel.assert_awaited_once_with(publisher_confirms=False)
+        mock_conn.channel.assert_awaited_once_with(publisher_confirms=options.get("publisher_confirms", True))
 
     def test_is_connected_false_by_default(self):
         t = Transport(url="amqp://localhost/")
@@ -2142,9 +2074,10 @@ class TestTransport:
 
         t = Transport(url="amqp://localhost/")
         await t.connect()
-        await t.create_channel()
+        channel = await t.create_channel()
+        await channel.basic_consume("q1", MagicMock())
 
-        mock_aio_ch.set_qos.assert_not_awaited()
+        mock_aio_ch.set_qos.assert_awaited_once_with(prefetch_count=0)
 
     def test_exchange_types_attribute(self):
         assert Transport.exchange_types == {"direct", "fanout", "topic", "headers"}
@@ -2308,7 +2241,7 @@ class TestEndToEnd:
         """Simulate full publish → consume → ack flow with mocked aio-pika."""
         # Set up queue
         aio_q = _make_aio_queue("tasks")
-        channel._declared_queues["tasks"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         # Register consumer
         received = []
@@ -2346,7 +2279,7 @@ class TestEndToEnd:
     async def test_publish_reject_requeue(self, channel):
         """Simulate publish → consume → reject(requeue=True)."""
         aio_q = _make_aio_queue("tasks")
-        channel._declared_queues["tasks"] = aio_q
+        channel._aio_channel.get_queue.return_value = aio_q
 
         rejected = []
 
@@ -2370,8 +2303,8 @@ class TestEndToEnd:
         """Messages are routed to the correct consumer by queue name."""
         q1 = _make_aio_queue("q1")
         q2 = _make_aio_queue("q2")
-        channel._declared_queues["q1"] = q1
-        channel._declared_queues["q2"] = q2
+        channel._aio_channel.get_queue.return_value = q1
+        channel._aio_channel.get_queue.return_value = q2
 
         received_q1 = []
         received_q2 = []

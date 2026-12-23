@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kombu.exceptions import ChannelError, ConnectionError
+from kombu.exceptions import ChannelError, ConnectionError, UnroutableError
 from kombu.log import get_logger
 from kombu.utils.encoding import safe_repr
 from kombu.utils.json import dumps as json_dumps
@@ -383,6 +383,10 @@ class Transport(ABC):
 
     #: The transport option that limits how long a connect takes, None without one.
     connect_timeout_option: str | None = None
+
+    #: Subset of :attr:`channel_errors` for an operation the broker refuses
+    #: each time, such as a declare that does not fit the existing queue.
+    refused_errors: tuple[type[Exception], ...] = (UnroutableError,)
 
     #: Type of driver (e.g., 'redis', 'memory', 'amqp')
     driver_type: str = "N/A"

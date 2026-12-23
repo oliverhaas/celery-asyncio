@@ -726,6 +726,15 @@ class Connection:
         """
         return self._transport_cls.resource_locked_errors
 
+    @property
+    def refused_errors(self) -> tuple[type[Exception], ...]:
+        """Tuple of exceptions meaning the broker refused this very operation.
+
+        A subset of :attr:`channel_errors`. The broker works, so to connect
+        again or to repeat the operation gets the same answer.
+        """
+        return self._transport_cls.refused_errors
+
     def as_uri(self, include_password: bool = False, mask: str = "**") -> str:
         """Return the connection URI, with password masked by default.
 

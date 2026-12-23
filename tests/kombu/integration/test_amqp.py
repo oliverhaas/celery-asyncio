@@ -344,6 +344,88 @@ class TestEntityOptions:
         assert message.properties["delivery_mode"] == expected
 
 
+class TestRefusal:
+    """The broker closes a channel over what it refuses. That is the affair of one caller only."""
+
+    @pytest.fixture
+    async def bound(self, connection):
+        """A queue with a binding, declared on the channel that the connection shares."""
+        name = f"kombu-it-{uuid.uuid4().hex}"
+        channel = await connection.default_channel()
+        yield await self.declare(channel, name)
+        await channel.queue_delete(name)
+        await channel.exchange_delete(name)
+
+    @staticmethod
+    async def declare(channel, name, **options):
+        queue = Queue(name, exchange=Exchange(name, **options), routing_key="k")
+        await queue.declare(channel)
+        return queue
+
+    @staticmethod
+    async def arrived(connection, queue):
+        channel = await connection.channel()
+        bodies = []
+        while message := await channel.get(queue.name, no_ack=True):
+            bodies.append(message.payload)
+        return bodies
+
+    @pytest.mark.parametrize(
+        ("refused", "error"),
+        [
+            pytest.param(lambda name: {"declare": [Queue(name, durable=False)]}, "inequivalent arg", id="declare"),
+            pytest.param(lambda name: {"exchange": f"{name}-missing"}, "no exchange", id="exchange"),
+            pytest.param(lambda name: {"body": "x" * 17_000_000}, "larger than", id="size"),
+            pytest.param(lambda name: {"expiration": -5}, "PRECONDITION_FAILED", id="expiration"),
+        ],
+    )
+    async def test_only_the_refused_publish_fails_and_the_others_arrive_once(self, connection, bound, refused, error):
+        retries = []
+        policy = {"interval_start": 0.01, "errback": lambda exc, interval: retries.append(exc)}
+        async with connection.Producer(auto_declare=False) as producer:
+
+            async def publish(i):
+                target = {"routing_key": bound.name} if i % 2 else {"exchange": bound.exchange, "routing_key": "k"}
+                options = {"body": i, **target, **(refused(bound.name) if i == 30 else {})}
+                await producer.publish(**options, retry=True, retry_policy=policy)
+
+            results = await asyncio.gather(*map(publish, range(60)), return_exceptions=True)
+
+        assert error in str(results.pop(30))
+        assert results == [None] * 59
+        assert retries == []
+        assert sorted(await self.arrived(connection, bound)) == [i for i in range(60) if i != 30]
+
+    async def test_an_exchange_deleted_by_somebody_else_comes_back_with_its_bindings(self, connection, bound):
+        async with connection.Producer(auto_declare=False) as producer, Connection(AMQP_URL) as other:
+            await producer.publish(1, exchange=bound.exchange, routing_key="k")
+            await (await other.default_channel()).exchange_delete(bound.exchange.name)
+            await producer.publish(2, exchange=bound.exchange, routing_key="k")
+
+        assert await self.arrived(connection, bound) == [1, 2]
+
+    async def test_an_auto_delete_exchange_can_be_declared_again(self, connection, channel):
+        name = f"kombu-it-{uuid.uuid4().hex}"
+        for i in range(2):
+            queue = await self.declare(channel, name, auto_delete=True)
+            await channel.publish(envelope(i), exchange=name, routing_key="k")
+            assert await self.arrived(connection, queue) == [i]
+            await channel.queue_delete(name)
+
+    async def test_a_consumer_on_a_missing_queue_leaves_the_others_in_place(self, connection, channel, queue):
+        received = []
+        await channel.basic_consume(queue, callback=lambda body, message: received.append(body), no_ack=True)
+
+        with pytest.raises(connection.channel_errors):
+            await channel.basic_consume(f"{queue}-missing", callback=received.append)
+        with pytest.raises(connection.connection_errors):
+            await channel.drain_events(timeout=5)
+        await channel.publish(envelope(1), exchange="", routing_key=queue)
+
+        assert await channel.drain_events(timeout=5)
+        assert received == [1]
+
+
 class TestQueue:
     async def test_purge_reports_what_it_dropped(self, channel, queue):
         for _ in range(3):
@@ -604,8 +686,7 @@ class TestChannelLoss:
         await channel.basic_consume(name, callback=lambda body, message: held.append((body, message)))
         await self.drain(channel, lambda: len(held) == 2)
 
-        with pytest.raises(connection.channel_errors):
-            await channel.declare_queue(Queue(name, durable=False))
+        await (await channel._aio_channel.get_underlay_channel()).basic_ack(delivery_tag=999)
         with pytest.raises(connection.connection_errors):
             await channel.drain_events(timeout=5)
         old = [message for _body, message in held]
@@ -621,6 +702,21 @@ class TestChannelLoss:
         await self.drain(channel, lambda: len(held) == 3)
         assert held[2][0] == 2
         await channel.queue_delete(name)
+
+    async def test_what_a_closed_connection_held_is_back_in_its_queue(self, channel):
+        names = [await channel.declare_queue(Queue(f"kombu-it-{uuid.uuid4().hex}")) for _ in range(4)]
+        async with Connection(AMQP_URL) as other:
+            for name in names:
+                await channel.publish(envelope(), exchange="", routing_key=name)
+                holder, no_ack = await other.channel(), await other.channel()
+                assert await holder.get(name) is not None
+                await no_ack.basic_consume(name, callback=print, no_ack=True)
+
+        await asyncio.sleep(0.2)
+        left = [await channel.get(name, no_ack=True) for name in names]
+        for name in names:
+            await channel.queue_delete(name)
+        assert None not in left
 
 
 RABBITMQ_CONTAINER = os.environ.get("KOMBU_TEST_RABBITMQ_CONTAINER", "audit-rabbitmq")

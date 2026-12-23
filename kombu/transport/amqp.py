@@ -32,6 +32,7 @@ import ssl
 import time
 import uuid
 import weakref
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -59,7 +60,7 @@ from kombu.utils.json import loads as json_loads
 from kombu.utils.url import maybe_sanitize_url
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import AsyncGenerator, Callable, Mapping
     from collections.abc import Set as AbstractSet
 
     from kombu.entity import Exchange, Queue
@@ -80,37 +81,38 @@ if aio_pika is not None:
         TimeoutError,
         OSError,
         aiormq_exc.AMQPConnectionError,
-        # A publisher nack: transient, as py-amqp's MessageNacked, so a retry publish retries it.
-        aiormq_exc.DeliveryError,
     )
-    _amqp_channel_errors: tuple[type[Exception], ...] = (
+    _amqp_closed_channel_errors: tuple[type[Exception], ...] = (
         aiormq_exc.AMQPChannelError,
         # A bare RuntimeError aio-pika raises for any operation on a channel
         # the broker took away, including reopening one whose connection is gone.
         aiormq_exc.ChannelInvalidStateError,
+    )
+    _amqp_channel_errors: tuple[type[Exception], ...] = (
+        *_amqp_closed_channel_errors,
+        # A publisher nack: transient, as py-amqp's MessageNacked, so a retry publish retries it.
+        aiormq_exc.DeliveryError,
+    )
+    # What the broker answers to the same request each time: 403, 404 and 406.
+    _amqp_refused_errors: tuple[type[Exception], ...] = (
+        aiormq_exc.ChannelAccessRefused,
+        aiormq_exc.ChannelNotFoundEntity,
+        aiormq_exc.ChannelPreconditionFailed,
     )
     # aiormq raises a distinct class per AMQP reply code and, unlike py-amqp,
     # puts no `code` attribute on the exception, so 405 is matched by type.
     _amqp_resource_locked_errors: tuple[type[Exception], ...] = (aiormq_exc.ChannelLockedResource,)
 else:
     _amqp_connection_errors = ()
+    _amqp_closed_channel_errors = ()
     _amqp_channel_errors = ()
+    _amqp_refused_errors = ()
     _amqp_resource_locked_errors = ()
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _get_exchange_type(type_name: str) -> aio_pika.ExchangeType:
-    """Map kombu exchange type name to aio-pika ExchangeType."""
-    return {
-        "direct": aio_pika.ExchangeType.DIRECT,
-        "fanout": aio_pika.ExchangeType.FANOUT,
-        "topic": aio_pika.ExchangeType.TOPIC,
-        "headers": aio_pika.ExchangeType.HEADERS,
-    }.get(type_name, aio_pika.ExchangeType.DIRECT)
 
 
 def _as_connection_error(exc: BaseException | None) -> Exception:
@@ -160,6 +162,13 @@ _MAX_WINDOWS = 4
 #: a new window takes their place, so that not every ack registers a consumer.
 _REPLACE_DELAY = 0.25
 
+#: Bytes from which a body is published on its own. RabbitMQ refuses a message
+#: above ``max_message_size``, 16 MiB by default.
+_LARGE_BODY = 1024 * 1024
+
+#: The longest expiration RabbitMQ takes, in milliseconds.
+_MAX_EXPIRATION = 2**32 - 1
+
 #: Content encodings that name a byte stream rather than a Python text codec.
 _BINARY_CONTENT_ENCODINGS = frozenset({"binary", "ascii-8bit"})
 
@@ -187,6 +196,12 @@ def _envelope_body_to_bytes(
     if content_encoding in _BINARY_CONTENT_ENCODINGS:
         return body.encode("utf-8")
     return body.encode(content_encoding)
+
+
+def _log_unconfirmed_loss(_sender: Any, exc: BaseException | None = None) -> None:
+    """aio-pika callback: say why messages are lost, which nobody hears without confirms."""
+    if exc is not None and not isinstance(exc, asyncio.CancelledError):
+        logger.warning("AMQP channel closed by the broker, messages sent to it are lost: %r", exc)
 
 
 def _expiration_to_millis(expiration: float | timedelta | datetime) -> int:
@@ -237,11 +252,27 @@ class _Windows:
         self.excess = max(0, min(self.excess + self.size - limit, len(self.strays)))
 
 
+class _Lane:
+    """An aio-pika channel for some of the operations of a channel, opened when it is first used."""
+
+    __slots__ = ("aio_channel", "broken", "lock")
+
+    def __init__(self) -> None:
+        self.aio_channel: aio_pika.abc.AbstractChannel | None = None
+        # Whether an operation failed on it, so that the next one needs a new channel.
+        self.broken = False
+        self.lock = asyncio.Lock()
+
+
 class Channel:
-    """AMQP channel wrapping an aio-pika Channel.
+    """AMQP channel wrapping aio-pika channels.
 
     Bridges aio-pika's callback-based consume model to kombu's
     drain_events pull model using an asyncio.Queue buffer.
+
+    The broker answers a declare or a publish that it refuses by closing the
+    AMQP channel, with all that runs on it. So the consumers have one of their
+    own, and an operation that may be refused runs where nothing else does.
 
     A channel that is lost takes its consumers and its unacknowledged
     deliveries with it. drain_events reports that once with a member of
@@ -268,14 +299,21 @@ class Channel:
         self._consumer_arguments: dict[str, dict] = {}
         self.no_ack_consumers: set[str] | None = set()
 
-        # Declared aio-pika objects (cached for reuse)
-        self._declared_exchanges: dict[str, aio_pika.abc.AbstractExchange] = {}
-        self._declared_queues: dict[str, aio_pika.abc.AbstractQueue] = {}
-
-        # What it takes to put the queues and their bindings back on a channel
-        # the broker closed, or on a new channel after a connection loss.
+        # What it takes to put the exchanges, the queues and their bindings back
+        # after a connection loss, or after an auto-delete queue lost its consumer.
+        self._exchange_declarations: dict[str, dict[str, Any]] = {}
         self._queue_declarations: dict[str, dict[str, Any]] = {}
         self._bindings: list[dict[str, Any]] = []
+        # Whether some of it may be missing.
+        self._undeclared = False
+
+        # Declares, bindings and deletes, one at a time.
+        self._admin = _Lane()
+        # Publishes to exchanges that exist, all at the same time.
+        self._shared = _Lane()
+        # Publishes that the broker may refuse, one at a time.
+        self._single = _Lane()
+        self._known_exchanges: set[str] = set()
 
         # The prefetch window bounds the incoming buffer; without one aiormq
         # runs a task per delivery, so the bound below is all that limits a deep queue.
@@ -294,15 +332,15 @@ class Channel:
         self._tag_offset = 0
         self._last_tag = 0
 
-        # Set when the broker takes the channel or connection away, so a parked
-        # drain_events wakes up instead of waiting for a message that cannot arrive.
-        self._interrupted = asyncio.Event()
+        # Wakes up a parked drain_events: a message has arrived, or none can
+        # arrive any more because the broker took the channel or connection away.
+        self._wakeup = asyncio.Event()
         self._connection_error: Exception | None = None
         self._lost_connection = False
         # Only for drain_events, whose caller holds the deliveries that are void.
         # A publisher that finds the connection gone must not use this one up.
         self._consumer_loss: Exception | None = None
-        # The channel has to be rebuilt although it may be open: its consumers
+        # The consumers' channel has to be rebuilt although it may be open: they
         # are not all in place, or drain_events has reported them lost.
         self._incomplete = False
         # Held while the channel is rebuilt and while broker consumers change.
@@ -333,12 +371,13 @@ class Channel:
             logger.debug("AMQP channel closed by its loop shutting down")
         else:
             logger.warning("AMQP channel closed by the broker: %r", exc)
+        self._undeclared = True
         self._note_consumer_loss(_as_connection_error(exc))
-        self._interrupted.set()
+        self._wakeup.set()
 
     def _on_consumer_cancelled(self, _frame: Any) -> None:
         """aiormq callback: the broker cancelled a consumer. drain_events finds out which."""
-        self._interrupted.set()
+        self._wakeup.set()
 
     def _note_consumer_loss(self, exc: Exception) -> None:
         """Keep a loss for drain_events, unless there was none or it is known already."""
@@ -354,13 +393,19 @@ class Channel:
         so it can rebuild whatever state it keeps alongside the channel; the
         channel itself then moves to the connection that replaced the lost one.
         """
-        if self._closed or self._lost_connection:
+        if self._closed:
+            return
+        self._undeclared = True
+        self._known_exchanges.clear()
+        for lane in (self._admin, self._shared, self._single):
+            lane.aio_channel = None
+        if self._lost_connection:
             return
         self._lost_connection = True
         if not self._incomplete:
             self._connection_error = _as_connection_error(exc)
             self._note_consumer_loss(self._connection_error)
-        self._interrupted.set()
+        self._wakeup.set()
 
     def _raise_if_connection_lost(self) -> None:
         """Report a lost connection to one caller and then stop reporting it."""
@@ -398,8 +443,22 @@ class Channel:
         exc, self._consumer_loss = self._consumer_loss, None
         self._connection_error = None
         if cancelled is not None or self._needs_rebuild:
-            self._incomplete = True
+            self._incomplete = self._undeclared = True
         raise exc
+
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            # Not a connection error: a caller cannot cure this by reconnecting.
+            raise aiormq_exc.ChannelInvalidStateError("channel closed")
+
+    async def _ensure_declared(self) -> None:
+        """Put back what this channel declared, for an operation that needs no consumer."""
+        self._raise_if_closed()
+        self._raise_if_connection_lost()
+        if self._undeclared:
+            async with self._lock:
+                if self._undeclared:
+                    await self._restore_declarations()
 
     async def _ensure_open(self) -> None:
         """Make the channel usable again after the broker or the network cut it.
@@ -408,10 +467,7 @@ class Channel:
         with it, and a lost connection takes the channel itself, so both are
         rebuilt here before the caller's operation runs.
         """
-        if self._closed:
-            # Not a connection error: a caller cannot cure this by reconnecting.
-            raise aiormq_exc.ChannelInvalidStateError("channel closed")
-
+        self._raise_if_closed()
         self._raise_if_connection_lost()
 
         if self._needs_rebuild:
@@ -459,29 +515,56 @@ class Channel:
         self._attach(await self._transport.new_aio_channel())
         self._lost_connection = False
         self._connection_error = None
-        # The cached exchanges publish through a channel that no longer
-        # exists, and looking one up again costs nothing on the wire.
-        self._declared_exchanges.clear()
         old.close_callbacks.discard(self._on_aio_channel_closed)
-        if not old.is_closed:
-            # Its deliveries go back to the queue only when it closes.
-            try:
-                await old.close()
-            except (*_amqp_connection_errors, *_amqp_channel_errors) as exc:
-                logger.debug("AMQP channel was already gone when closing it: %r", exc)
+        # Its deliveries go back to the queue only when it closes.
+        await self._close_aio_channel(old)
+
+    async def _close_aio_channel(self, aio_channel: aio_pika.abc.AbstractChannel) -> None:
+        if aio_channel.is_closed:
+            return
+        try:
+            await aio_channel.close()
+        except (*_amqp_connection_errors, *_amqp_channel_errors) as exc:
+            logger.debug("AMQP channel was already gone when closing it: %r", exc)
 
     async def _restore(self) -> None:
-        """Declare again what the closed channel took with it."""
+        """Put back what the closed channel took with it."""
         self._drop_buffered_redeliveries()
         self._void_deliveries()
         self._windows.clear()
 
-        for name in list(self._declared_queues):
-            self._declared_queues[name] = await self._resolve_queue(name)
-        for binding in list(self._bindings):
-            await self._bind(**binding)
+        await self._restore_declarations()
         for tag in list(self._consumers):
             await self._fit_windows(tag)
+
+    async def _restore_declarations(self) -> None:
+        """Declare everything again, except for what the broker refuses now.
+
+        Such a queue or exchange was deleted or replaced by somebody else. To
+        fail for it would leave this channel without all the others for good.
+        """
+        complete = set(self._exchange_declarations)
+        for name in list(self._exchange_declarations):
+            try:
+                await self._declare_exchange(name)
+            except _amqp_refused_errors as exc:
+                logger.warning("Exchange %r cannot be declared again: %r", name, exc)
+                complete.discard(name)
+        for name in list(self._queue_declarations):
+            try:
+                await self._declare_queue(name)
+            except _amqp_refused_errors as exc:
+                logger.warning("Queue %r cannot be declared again: %r", name, exc)
+        for binding in list(self._bindings):
+            name, exchange = binding["name"], binding["exchange"]
+            try:
+                await self._bind(**binding)
+            except _amqp_refused_errors as exc:
+                logger.warning("%r cannot be bound to exchange %r again: %r", name, exchange, exc)
+                complete.discard(exchange)
+        # Only now, or a message would get there before the bindings.
+        self._known_exchanges |= complete
+        self._undeclared = False
 
     def _void_deliveries(self) -> None:
         """Forget the deliveries of a channel that is gone, and never use their tags again."""
@@ -503,6 +586,40 @@ class Channel:
             if item[1].delivery_tag not in self._delivery_tag_map:
                 self._message_queue.put_nowait(item)
 
+    # ---- lanes -------------------------------------------------------------
+
+    async def _open_lane(self, lane: _Lane) -> aio_pika.abc.AbstractChannel:
+        """Return the channel of a lane, a new one if the last one is gone. Needs its lock."""
+        self._raise_if_closed()
+        if self._transport is None:
+            return self._aio_channel
+        aio_channel = lane.aio_channel
+        if aio_channel is not None:
+            if not lane.broken and not aio_channel.is_closed:
+                return aio_channel
+            lane.aio_channel = None
+            await self._close_aio_channel(aio_channel)
+        lane.aio_channel = aio_channel = await self._transport.new_aio_channel(publishes=lane is not self._admin)
+        lane.broken = False
+        if self._closed:
+            await self._close_aio_channel(aio_channel)
+            self._raise_if_closed()
+        # The transport may have found out only now, and connected again.
+        self._raise_if_connection_lost()
+        return aio_channel
+
+    @asynccontextmanager
+    async def _alone(self, lane: _Lane) -> AsyncGenerator[aio_pika.abc.AbstractChannel]:
+        """Give one operation the channel of a lane, so that a refusal can only be about that one."""
+        async with lane.lock:
+            aio_channel = await self._open_lane(lane)
+            try:
+                yield aio_channel
+            except BaseException:
+                # aiormq closes a channel also when a call on it is cancelled.
+                lane.broken = True
+                raise
+
     # ---- close -------------------------------------------------------------
 
     async def close(self) -> None:
@@ -523,69 +640,105 @@ class Channel:
                 # The broker took the channel away while we were handing it
                 # back, which leaves nothing left to cancel or close.
                 logger.debug("AMQP channel was already gone when closing it: %r", exc)
+        for lane in (self._admin, self._shared, self._single):
+            if lane.aio_channel is not None:
+                await self._close_aio_channel(lane.aio_channel)
 
         self._consumers.clear()
         self._windows.clear()
         self._void_deliveries()
         # A parked drain_events would wait for good on a channel that is gone.
-        self._interrupted.set()
+        self._wakeup.set()
 
     # ---- exchange operations -----------------------------------------------
 
     async def declare_exchange(self, exchange: Exchange) -> None:
-        if not exchange.name or exchange.name in self._declared_exchanges:
+        if not exchange.name:
             return
-        await self._ensure_open()
-
-        aio_exchange = await self._aio_channel.declare_exchange(
-            name=exchange.name,
-            type=_get_exchange_type(exchange.type),
-            durable=exchange.durable,
-            auto_delete=exchange.auto_delete,
-            passive=exchange.passive,
-            arguments=exchange.arguments or None,
+        await self._ensure_declared()
+        if exchange.passive:
+            async with self._alone(self._admin) as aio_channel:
+                await aio_channel.get_exchange(exchange.name, ensure=True)
+            return
+        declared_before = exchange.name in self._exchange_declarations
+        await self._declare_exchange(
+            exchange.name,
+            {
+                "type": exchange.type,
+                "durable": exchange.durable,
+                "auto_delete": exchange.auto_delete,
+                "arguments": exchange.arguments or None,
+            },
         )
-        self._declared_exchanges[exchange.name] = aio_exchange
+        if not declared_before:
+            # Else it may have been deleted since, and its bindings are not back yet.
+            self._known_exchanges.add(exchange.name)
+
+    async def _declare_exchange(self, name: str, declaration: dict[str, Any] | None = None) -> None:
+        """Declare an exchange, by default as this channel has declared it before."""
+        if declaration is None:
+            declaration = self._exchange_declarations[name]
+        async with self._alone(self._admin) as aio_channel:
+            await aio_channel.declare_exchange(name=name, **declaration)
+        self._exchange_declarations[name] = declaration
 
     async def exchange_delete(self, exchange: str) -> None:
-        await self._ensure_open()
-        await self._aio_channel.exchange_delete(exchange)
-        self._declared_exchanges.pop(exchange, None)
-        self._bindings = [b for b in self._bindings if b["exchange"] != exchange]
+        await self._ensure_declared()
+        self._known_exchanges.discard(exchange)
+        async with self._alone(self._admin) as aio_channel:
+            await aio_channel.exchange_delete(exchange)
+        self._exchange_declarations.pop(exchange, None)
+        self._bindings = [
+            b for b in self._bindings if b["exchange"] != exchange and (b["is_queue"] or b["name"] != exchange)
+        ]
 
-    async def _get_exchange(self, exchange: str) -> aio_pika.abc.AbstractExchange:
-        """Return the cached exchange object, or a handle to an existing one."""
-        aio_exchange = self._declared_exchanges.get(exchange)
-        if aio_exchange is None:
-            aio_exchange = await self._aio_channel.get_exchange(exchange, ensure=False)
-            self._declared_exchanges[exchange] = aio_exchange
-        return aio_exchange
+    async def _find_exchange(self, exchange: str) -> None:
+        """Make sure that an exchange exists, or fail with the 404 of the broker.
+
+        One that was declared here and deleted by somebody else is declared
+        again. Not an auto-delete one: that goes when nobody needs it.
+        """
+        if not exchange or exchange in self._known_exchanges:
+            return
+        async with self._lock:
+            declaration = self._exchange_declarations.get(exchange)
+            for _ in range(2):
+                # The second time if it went, with a binding, while that was put back.
+                if exchange not in self._known_exchanges and declaration and not declaration["auto_delete"]:
+                    await self._restore_declarations()
+            if exchange not in self._known_exchanges:
+                async with self._alone(self._admin) as aio_channel:
+                    await aio_channel.get_exchange(exchange, ensure=True)
+                self._known_exchanges.add(exchange)
 
     # ---- queue operations --------------------------------------------------
 
     async def declare_queue(self, queue: Queue) -> str:
-        await self._ensure_open()
-        arguments = {}
-        if hasattr(queue, "queue_arguments") and queue.queue_arguments:
-            arguments.update(queue.queue_arguments)
+        await self._ensure_declared()
+        name = await self._declare_queue(
+            queue.name,
+            {
+                "durable": queue.durable,
+                "exclusive": queue.exclusive,
+                "auto_delete": queue.auto_delete,
+                "arguments": dict(getattr(queue, "queue_arguments", None) or {}) or None,
+            },
+        )
+        queue.name = name
+        return name
 
-        declaration: dict[str, Any] = {
-            "name": queue.name or None,  # None -> server-generated name
-            "durable": queue.durable,
-            "exclusive": queue.exclusive,
-            "auto_delete": queue.auto_delete,
-            "arguments": arguments or None,
-        }
-        aio_queue = await self._aio_channel.declare_queue(**declaration)
+    async def _declare_queue(self, name: str, declaration: dict[str, Any] | None = None) -> str:
+        """Declare a queue, by default as this channel has declared it before.
 
-        actual_name = aio_queue.name
-        queue.name = actual_name
-        self._declared_queues[actual_name] = aio_queue
-        # Pin a server-generated name so a redeclare after a close asks for the
-        # queue the caller is already bound to rather than a second one.
-        declaration["name"] = actual_name
-        self._queue_declarations[actual_name] = declaration
-        return actual_name
+        A name that the broker chose is kept, so that the queue the caller is
+        bound to is declared again and not a second one.
+        """
+        if declaration is None:
+            declaration = self._queue_declarations[name]
+        async with self._alone(self._admin) as aio_channel:
+            aio_queue = await aio_channel.declare_queue(name=name or None, **declaration)
+        self._queue_declarations[aio_queue.name] = declaration
+        return aio_queue.name
 
     async def queue_bind(
         self,
@@ -597,12 +750,24 @@ class Channel:
         if not exchange:
             return  # Default exchange: bindings are implicit in AMQP
 
-        await self._ensure_open()
+        await self._add_binding(queue, exchange, routing_key, arguments, is_queue=True)
+
+    async def _add_binding(
+        self,
+        name: str,
+        exchange: str,
+        routing_key: str,
+        arguments: dict | None,
+        *,
+        is_queue: bool,
+    ) -> None:
+        await self._ensure_declared()
         binding: dict[str, Any] = {
-            "queue": queue,
+            "name": name,
             "exchange": exchange,
             "routing_key": routing_key,
             "arguments": arguments,
+            "is_queue": is_queue,
         }
         await self._bind(**binding)
         if binding not in self._bindings:
@@ -610,35 +775,16 @@ class Channel:
 
     async def _bind(
         self,
-        queue: str,
+        name: str,
         exchange: str,
         routing_key: str,
         arguments: dict | None,
+        is_queue: bool,
     ) -> None:
-        aio_queue = await self._queue(queue)
-        aio_exchange = await self._get_exchange(exchange)
-        await aio_queue.bind(aio_exchange, routing_key=routing_key, arguments=arguments)
-
-    async def _queue(self, queue: str) -> aio_pika.abc.AbstractQueue:
-        """Return the cached queue object, or a handle to an existing one."""
-        aio_queue = self._declared_queues.get(queue)
-        if aio_queue is None:
-            aio_queue = await self._resolve_queue(queue)
-            self._declared_queues[queue] = aio_queue
-        return aio_queue
-
-    async def _resolve_queue(self, queue: str) -> aio_pika.abc.AbstractQueue:
-        """Return a handle to a queue on this channel.
-
-        A queue this channel declared itself is declared again, so that a
-        non-durable one the broker dropped comes back. Any other queue is only
-        addressed; the broker answers a name that does not exist with 404 when
-        the operation reaches it.
-        """
-        declaration = self._queue_declarations.get(queue)
-        if declaration is not None:
-            return await self._aio_channel.declare_queue(**declaration)
-        return await self._aio_channel.get_queue(queue, ensure=False)
+        """Bind a queue or an exchange to an exchange."""
+        async with self._alone(self._admin) as aio_channel:
+            destination = await (aio_channel.get_queue if is_queue else aio_channel.get_exchange)(name, ensure=False)
+            await destination.bind(exchange, routing_key=routing_key, arguments=arguments)
 
     async def queue_unbind(
         self,
@@ -647,23 +793,25 @@ class Channel:
         routing_key: str = "",
         arguments: dict | None = None,
     ) -> None:
-        await self._ensure_open()
-        aio_queue = await self._queue(queue)
-        aio_exchange = await self._get_exchange(exchange)
-        await aio_queue.unbind(aio_exchange, routing_key=routing_key, arguments=arguments)
+        await self._ensure_declared()
+        async with self._alone(self._admin) as aio_channel:
+            aio_queue = await aio_channel.get_queue(queue, ensure=False)
+            await aio_queue.unbind(exchange, routing_key=routing_key, arguments=arguments)
 
         binding = {
-            "queue": queue,
+            "name": queue,
             "exchange": exchange,
             "routing_key": routing_key,
             "arguments": arguments,
+            "is_queue": True,
         }
         if binding in self._bindings:
             self._bindings.remove(binding)
 
     async def queue_purge(self, queue: str) -> int:
-        await self._ensure_open()
-        result = await (await self._queue(queue)).purge()
+        await self._ensure_declared()
+        async with self._alone(self._admin) as aio_channel:
+            result = await (await aio_channel.get_queue(queue, ensure=False)).purge()
         return getattr(result, "message_count", 0)
 
     async def queue_delete(
@@ -672,26 +820,29 @@ class Channel:
         if_unused: bool = False,
         if_empty: bool = False,
     ) -> int:
-        await self._ensure_open()
+        await self._ensure_declared()
         async with self._lock:
             consumers = [tag for tag, entry in self._consumers.items() if entry[0] == queue]
-            for tag in consumers:
-                # The broker cancels these now, which is no loss to report.
-                self._windows.pop(tag, None)
-            result = await self._aio_channel.queue_delete(
-                queue,
-                if_unused=if_unused,
-                if_empty=if_empty,
-            )
+            # The broker cancels these now, which is no loss to report.
+            windows = {tag: self._windows.pop(tag) for tag in consumers if tag in self._windows}
+            try:
+                async with self._alone(self._admin) as aio_channel:
+                    result = await aio_channel.queue_delete(
+                        queue,
+                        if_unused=if_unused,
+                        if_empty=if_empty,
+                    )
+            except BaseException:
+                self._windows.update(windows)
+                raise
             for tag in consumers:
                 self._forget_consumer(tag)
         self._forget_queue(queue)
         return getattr(result, "message_count", 0)
 
     def _forget_queue(self, queue: str) -> None:
-        self._declared_queues.pop(queue, None)
         self._queue_declarations.pop(queue, None)
-        self._bindings = [b for b in self._bindings if b["queue"] != queue]
+        self._bindings = [b for b in self._bindings if not b["is_queue"] or b["name"] != queue]
 
     async def after_reply_message_received(self, queue: str) -> None:
         # The broker deletes the queue itself. A reconnect must not declare it
@@ -707,7 +858,7 @@ class Channel:
         routing_key: str,
         **kwargs: Any,
     ) -> None:
-        await self._ensure_open()
+        await self._ensure_declared()
         envelope = json_loads(message)
 
         content_type = envelope.get("content-type", "application/json")
@@ -731,51 +882,71 @@ class Channel:
             msg_kwargs["delivery_mode"] = aio_pika.DeliveryMode(int(properties["delivery_mode"]))
         if "expiration" in properties:
             msg_kwargs["expiration"] = timedelta(milliseconds=int(properties["expiration"]))
-        if "correlation_id" in properties:
-            msg_kwargs["correlation_id"] = properties["correlation_id"]
-        if "reply_to" in properties:
-            msg_kwargs["reply_to"] = properties["reply_to"]
-        if "message_id" in properties:
-            msg_kwargs["message_id"] = properties["message_id"]
         if "timestamp" in properties:
             msg_kwargs["timestamp"] = datetime.fromtimestamp(
                 float(properties["timestamp"]),
                 tz=UTC,
             )
-        if "app_id" in properties:
-            msg_kwargs["app_id"] = properties["app_id"]
-        if "type" in properties:
-            msg_kwargs["type"] = properties["type"]
+        for name in ("correlation_id", "reply_to", "message_id", "app_id", "type"):
+            if name in properties:
+                msg_kwargs[name] = properties[name]
 
         aio_message = aio_pika.Message(**msg_kwargs)
 
-        if exchange:
-            aio_exchange = await self._get_exchange(exchange)
-        else:
-            aio_exchange = self._aio_channel.default_exchange
-
         # AMQP (and py-amqp before us) defaults `mandatory` to off, aio-pika
         # defaults it to on.
-        answer = await aio_exchange.publish(
-            aio_message,
-            routing_key=routing_key,
-            mandatory=kwargs.get("mandatory", False),
-        )
-        if isinstance(answer, DeliveredMessage):
-            await self._message_returned(answer, exchange, routing_key, kwargs.get("on_return"))
+        mandatory = kwargs.get("mandatory", False)
 
-    async def _message_returned(
+        async def send(aio_channel: aio_pika.abc.AbstractChannel) -> Any:
+            if exchange:
+                aio_exchange = await aio_channel.get_exchange(exchange, ensure=False)
+            else:
+                aio_exchange = aio_channel.default_exchange
+            return await aio_exchange.publish(aio_message, routing_key=routing_key, mandatory=mandatory)
+
+        # The exchange is looked for last: one that is put back meanwhile has no
+        # bindings yet, and the broker would confirm the message and drop it.
+        expiration = int(properties.get("expiration", 0))
+        if len(body_bytes) < _LARGE_BODY and 0 <= expiration <= _MAX_EXPIRATION:
+            async with self._shared.lock:
+                aio_channel = await self._open_lane(self._shared)
+                await self._find_exchange(exchange)
+            try:
+                answer = await send(aio_channel)
+            except _amqp_closed_channel_errors as exc:
+                # The broker refused one of the publishes in flight and closed
+                # the channel for all, so each is repeated to find out which.
+                logger.debug("AMQP channel closed under a publish, repeating it: %r", exc)
+                if self._shared.aio_channel is aio_channel:
+                    self._shared.broken = True
+                if not isinstance(exc, (aiormq_exc.ChannelAccessRefused, aiormq_exc.ChannelPreconditionFailed)):
+                    self._known_exchanges.discard(exchange)
+            else:
+                await self._check_routed(answer, exchange, routing_key, kwargs.get("on_return"))
+                return
+        try:
+            async with self._alone(self._single) as aio_channel:
+                await self._find_exchange(exchange)
+                answer = await send(aio_channel)
+        except aiormq_exc.ChannelNotFoundEntity:
+            self._known_exchanges.discard(exchange)
+            raise
+        await self._check_routed(answer, exchange, routing_key, kwargs.get("on_return"))
+
+    async def _check_routed(
         self,
-        returned: DeliveredMessage,
+        answer: Any,
         exchange: str,
         routing_key: str,
         on_return: Callable[..., Any] | None,
     ) -> None:
         """Report a `mandatory` message that reached no queue, to `on_return` or else as an error."""
+        if not isinstance(answer, DeliveredMessage):
+            return
         error = UnroutableError(f"Message to exchange {exchange!r} with routing key {routing_key!r} reached no queue")
         if on_return is None:
             raise error
-        message = self._convert_message(aio_pika.IncomingMessage(returned, no_ack=True), "", "")
+        message = self._convert_message(aio_pika.IncomingMessage(answer, no_ack=True), "", "")
         message.channel = None  # nothing to acknowledge
         result = on_return(error, exchange, routing_key, message)
         if asyncio.iscoroutine(result):
@@ -790,7 +961,7 @@ class Channel:
         accept: AbstractSet[str] | None = None,
     ) -> Message | None:
         await self._ensure_open()
-        aio_queue = await self._queue(queue)
+        aio_queue = await self._aio_channel.get_queue(queue, ensure=False)
 
         # fail=False makes aio-pika answer an empty queue with None rather
         # than raising; every other error is the caller's to see.
@@ -893,7 +1064,7 @@ class Channel:
     async def _open_window(self, windows: _Windows, size: int) -> None:
         """Register a broker consumer that may hold ``size`` messages."""
         queue, no_ack = windows.queue, windows.no_ack
-        aio_queue = await self._queue(queue)
+        aio_queue = await self._aio_channel.get_queue(queue, ensure=False)
         underlay: Any = await self._aio_channel.get_underlay_channel()
         if underlay is not self._underlay:
             self._underlay = underlay
@@ -912,6 +1083,7 @@ class Channel:
                 msg = self._convert_message(incoming, queue, tag, consumer_tag=windows.consumer_tag)
                 readable = True
                 await self._message_queue.put((queue, msg))
+                self._wakeup.set()
             except Exception as exc:
                 # aiormq runs this in a task per delivery and drops the result,
                 # so an error raised here reaches nobody. Hand it back to the broker,
@@ -944,7 +1116,7 @@ class Channel:
         if len(windows.live) == 1:
             # An auto-delete queue goes with its last consumer.
             await self._open_window(windows, 1)
-        aio_queue = await self._queue(windows.queue)
+        aio_queue = await self._aio_channel.get_queue(windows.queue, ensure=False)
         # First, or drain_events takes it for one that the broker cancelled.
         size = windows.live.pop(broker_tag)
         try:
@@ -963,7 +1135,7 @@ class Channel:
             try:
                 for tag in list(self._consumers):
                     await self._fit_windows(tag)
-            except _amqp_channel_errors:
+            except _amqp_closed_channel_errors:
                 # The channel went meanwhile, or the queue under a consumer did.
                 # Either way the consumers are gone, which the caller can cure.
                 self._raise_if_consumers_lost()
@@ -975,7 +1147,7 @@ class Channel:
         def due() -> None:
             self._refit_timer = None
             self._refit_due = True
-            self._interrupted.set()
+            self._wakeup.set()
 
         if self._refit_timer is None:
             self._refit_timer = asyncio.get_running_loop().call_later(_REPLACE_DELAY, due)
@@ -990,12 +1162,11 @@ class Channel:
         if windows is None:
             return
 
-        aio_queue = self._declared_queues.get(windows.queue)
         for broker_tag in list(windows.live):
             # A channel the broker has taken away carries no consumers any more,
             # and cancelling on it would only raise.
-            if aio_queue is not None and not self._lost_connection and not self._aio_channel.is_closed:
-                await aio_queue.cancel(broker_tag)
+            if not self._lost_connection and not self._aio_channel.is_closed:
+                await (await self._aio_channel.get_queue(windows.queue, ensure=False)).cancel(broker_tag)
 
     def _forget_consumer(self, consumer_tag: str) -> None:
         self._consumers.pop(consumer_tag, None)
@@ -1025,41 +1196,25 @@ class Channel:
 
     async def _drain_event(self, timeout: float | None) -> bool:
         # Cleared before the state it announces is read, so that nothing is missed.
-        self._interrupted.clear()
+        self._wakeup.clear()
         self._raise_if_consumers_lost()
         await self._ensure_open()
         if self._refit_due:
             await self._fit_all_windows()
 
-        if timeout is not None and timeout <= 0:
-            # A non-blocking poll. asyncio.wait_for(timeout=0) cancels the get
-            # before it runs and reports a timeout even with messages buffered.
-            try:
-                queue_name, message = self._message_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return False
-        else:
-            getter = asyncio.ensure_future(self._message_queue.get())
-            interrupted = asyncio.ensure_future(self._interrupted.wait())
-            try:
-                await asyncio.wait(
-                    (getter, interrupted),
-                    timeout=timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                # Cancelling alone is not enough: a task cancelled on the last
-                # turn of its loop is destroyed still pending.
-                getter.cancel()
-                interrupted.cancel()
-                await asyncio.wait((getter, interrupted))
+        if self._message_queue.empty() and (timeout is None or timeout > 0):
+            # Waits for the event and takes the message in one go afterwards:
+            # a cancelled Queue.get() can have taken one, which would be lost.
+            with suppress(TimeoutError):
+                async with asyncio.timeout(timeout):
+                    await self._wakeup.wait()
+            self._raise_if_consumers_lost()
+            self._raise_if_connection_lost()
 
-            if getter.cancelled():
-                self._raise_if_consumers_lost()
-                self._raise_if_connection_lost()
-                return False
-            queue_name, message = getter.result()
-
+        try:
+            queue_name, message = self._message_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return False
         await self._deliver_to_consumer(queue_name, message)
         return True
 
@@ -1316,6 +1471,8 @@ class Transport(BaseTransport):
 
     resource_locked_errors = _amqp_resource_locked_errors
 
+    refused_errors = (*_amqp_refused_errors, UnroutableError)
+
     def __init__(
         self,
         url: str = "amqp://guest:guest@localhost/",
@@ -1416,7 +1573,8 @@ class Transport(BaseTransport):
     async def close(self) -> None:
         async with self._lock:
             self._closed = True
-            for channel in list(self._channels):
+            # A no-ack consumer still open would get, and lose, what the others give back.
+            for channel in sorted(self._channels, key=lambda channel: not channel.no_ack_consumers):
                 await channel.close()
             self._channels.clear()
 
@@ -1424,8 +1582,8 @@ class Transport(BaseTransport):
             if connection is not None and not connection.is_closed:
                 await connection.close()
 
-    async def new_aio_channel(self) -> aio_pika.abc.AbstractChannel:
-        """Open an aio-pika channel with the transport's options applied."""
+    async def new_aio_channel(self, *, publishes: bool = False) -> aio_pika.abc.AbstractChannel:
+        """Open an aio-pika channel, with the transport's option for confirms if it publishes."""
         async with self._lock:
             if self._closed:
                 # Closed while a channel waited to move to a new connection,
@@ -1433,7 +1591,7 @@ class Transport(BaseTransport):
                 raise _as_connection_error(None)
             await self._connect()
 
-        publisher_confirms = self._options.get("publisher_confirms", True)
+        publisher_confirms = publishes and self._options.get("publisher_confirms", True)
         try:
             aio_channel = await self._connection.channel(  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
                 publisher_confirms=publisher_confirms,
@@ -1445,9 +1603,8 @@ class Transport(BaseTransport):
             # moment ago and aio-pika has not reported it yet.
             raise _as_connection_error(exc) from exc
 
-        prefetch_count = self._options.get("prefetch_count", 0)
-        if prefetch_count:
-            await aio_channel.set_qos(prefetch_count=prefetch_count)
+        if publishes and not publisher_confirms:
+            aio_channel.close_callbacks.add(_log_unconfirmed_loss)
         return aio_channel
 
     async def create_channel(self) -> _Channel:  # type: ignore[override]  # ty: ignore[incompatible-method-override]

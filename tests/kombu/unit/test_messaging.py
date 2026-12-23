@@ -746,6 +746,28 @@ class test_Producer_retry:
             assert await conn.default_channel() is channel
         assert (len(attempts), sleeps) == (1, [])
 
+    async def test_what_the_broker_refuses_is_not_retried(self, monkeypatch):
+        monkeypatch.setattr(MemoryTransport, "refused_errors", (ChannelError,))
+        conn, attempts = await self._flaky_connection([ChannelError("no such exchange")])
+        async with conn:
+            with pytest.raises(ChannelError, match="no such exchange"):
+                await conn.Producer(auto_declare=False).publish({"a": 1}, routing_key="retry_q", retry=True)
+
+        assert len(attempts) == 1
+
+    @pytest.mark.parametrize(
+        ("failure", "reconnects"),
+        [(ChannelError("channel closed"), False), (ConnectionError("broker went away"), True)],
+    )
+    async def test_a_retry_reconnects_only_if_the_connection_failed(self, failure, reconnects):
+        conn, _ = await self._flaky_connection([failure])
+        async with conn:
+            used = conn.transport
+            await conn.Producer(auto_declare=False).publish(
+                {"a": 1}, routing_key="retry_q", retry=True, retry_policy={"interval_start": 0}
+            )
+            assert (conn.transport is not used) is reconnects
+
     async def test_the_retry_policy_backs_off_and_reports_every_failure(self, sleeps):
         failures = [ConnectionError(f"attempt {i}") for i in range(10)]
         conn, attempts = await self._flaky_connection(failures)

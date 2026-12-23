@@ -263,8 +263,12 @@ class Producer:
             except UnroutableError:
                 raise  # the answer of a broker that works
             except (*retry_errors, *broker_errors) as exc:
+                if isinstance(exc, self._connection.refused_errors) and not isinstance(exc, retry_errors):
+                    raise  # so is this
                 if max_retries is not None and retries >= max_retries:
                     raise
+                if not isinstance(exc, self._connection.connection_errors):
+                    session = None  # only the channel failed, others still use the connection
 
                 if errback is not None:
                     errback(exc, interval)
