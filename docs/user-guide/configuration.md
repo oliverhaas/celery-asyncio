@@ -49,8 +49,11 @@ broker_use_ssl = {"ca_certs": "/etc/ssl/ca.pem"}
 | Valkey, Redis | `ssl_ca_certs`, `ssl_certfile`, `ssl_keyfile`, `ssl_cert_reqs` and the other `ssl_` arguments of the client library |
 
 For a login with a client certificate on RabbitMQ, set
-`broker_login_method = "EXTERNAL"`. For PostgreSQL, TLS is part of the URL, such
-as `?sslmode=verify-full`.
+`broker_login_method = "EXTERNAL"`. For PostgreSQL, the login and the TLS have to
+be in the URL, such as `?sslmode=verify-full`.
+
+The certificate has to be for the host in the URL. `valkeys://` checks this only
+with `"ssl_check_hostname": True`, or `?ssl_check_hostname=True` in the URL.
 
 ### PostgreSQL
 

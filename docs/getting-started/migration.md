@@ -40,8 +40,16 @@ pip install celery-asyncio[valkey]
 celery-asyncio installs the packages `celery` and `kombu`, the same folders as
 the distributions `celery` and `kombu`. With both installed, the files of one
 overwrite those of the other, and what runs is a mix. `import celery` warns when
-it finds such a mix. To repair it, uninstall `celery`, `kombu` and
-`celery-asyncio`, then install `celery-asyncio` again.
+it finds such a mix, but only if `celery-asyncio` was installed last. Otherwise
+the code that warns is overwritten too. This check has to print a version that
+starts with 6:
+
+```bash
+python -c "import celery; print(celery.__version__)"
+```
+
+To repair a mix, uninstall `celery`, `kombu` and `celery-asyncio`, then install
+`celery-asyncio` again.
 
 A package that requires `celery`, such as Flower or django-celery-beat, brings
 the mix back. With uv, tell the resolver that nothing needs the two:
@@ -139,7 +147,9 @@ do instead. They have no effect:
   `azureblockblob_*`, `gcs_*` and `s3_*`
 
 Old upper-case names that another package could use as well, such as
-`S3_BUCKET`, are not reported.
+`S3_BUCKET`, are not reported. In lower case and without a `namespace`, they are
+reported only when the app uses that part of Celery, for example `s3_bucket`
+with `result_backend = "s3"`.
 
 `worker_pool` can only be `asyncio`. The settings `prefork`, `eventlet`,
 `gevent` and `solo` had are gone with these pools.
@@ -148,7 +158,8 @@ Old upper-case names that another package could use as well, such as
 
 `broker_user`, `broker_password`, `broker_port`, `broker_vhost`, `broker_host`,
 `broker_transport` and `broker_use_ssl` work as before. What the broker URL says
-wins over them. New projects can put everything into the URL, see
+wins over them, also over `broker_transport`, which wins over the URL in Celery.
+New projects can put everything into the URL, see
 [Configuration](../user-guide/configuration.md#login-and-tls).
 
 Two things raise `ImproperlyConfigured` when the app connects:
@@ -157,8 +168,29 @@ Two things raise `ImproperlyConfigured` when the app connects:
 - Options in `broker_use_ssl` that aio-pika cannot use, such as `ciphers` or
   `ssl_version`. Set `broker_use_ssl` to an `ssl.SSLContext` with them instead
 
-TLS also checks the name in the certificate, and `broker_use_ssl=True` means
-TLS on Redis too. Celery ignores it there.
+TLS is stricter than in Celery:
+
+- `broker_use_ssl=True` means TLS on Redis too. Celery ignores it there
+- The certificate has to be for the host in the URL. There is no
+  `server_hostname` for another name, so write the name of the certificate into
+  the URL. `valkeys://` checks the name only with
+  `broker_use_ssl = {"ssl_check_hostname": True}`
+- A private CA whose certificate has no "key usage" extension is refused, with
+  `CA cert does not include key usage extension`. Make a new CA certificate, or
+  accept the old one as below. valkey-py has no option for this
+
+```python
+# RabbitMQ
+context = ssl.create_default_context(cafile="/etc/ssl/ca.pem")
+context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+app.conf.broker_use_ssl = context
+
+# Redis, with redis-py
+app.conf.broker_use_ssl = {
+    "ssl_ca_certs": "/etc/ssl/ca.pem",
+    "ssl_exclude_verify_flags": [ssl.VERIFY_X509_STRICT],
+}
+```
 
 ### Settings that mean something different
 
@@ -328,6 +360,10 @@ await result.aget(timeout=10)
 - `Connection.as_uri()` shows the virtual host as it was written, so `%2F` stays
   `%2F`
 - Workers also look for each other at start (mingle) on Valkey and PostgreSQL
+- `worker_process_init` is sent once for each loop worker, in its thread, and
+  not in the threads of the sync tasks. Code that opens one global connection
+  there runs `worker_loop_workers` times, so open it in `worker_init`, and use a
+  client that threads can share
 - `celery purge` has a space after `WARNING:`, and
   `beat.cron_starting_deadline=60` after `--` on the command line is read as a
   number. Celery raises a `KeyError`
@@ -342,14 +378,11 @@ await result.aget(timeout=10)
   `PICKLE_PROTOCOL` sets another one
 - `ResultSet.then(callback)` calls the callback. In Celery it does nothing
 - A URL that is shown, for example by `celery report`, has no default port
-- The `repr()` of a schedule entry has its closing `>`, and the `--help` of
-  `celery call` spells `iso-8601`
 - The type of `result_compression` is a text. `crontab` keeps the days of the
   months in a read-only mapping
-- `get_fdmax()` returns 1024 without a limit of the system. `imgcat()` and
-  `ffwd()` refuse arguments that they do not know. `cached_property` needs its
-  function, and `iter_native()` and `wait_for_pending()` of a result backend take
-  their options by name
+- `get_fdmax()` returns 1024 without a limit of the system. `cached_property`
+  needs its function, and `iter_native()` and `wait_for_pending()` of a result
+  backend take their options by name
 
 ## Monitoring with Flower
 

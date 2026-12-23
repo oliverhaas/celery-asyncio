@@ -29,6 +29,10 @@ error is logged, and the task runs.
 
 ## Worker signals
 
+`worker_process_init` and `worker_process_shutdown` are sent once for each loop
+worker (`worker_loop_workers`), in its thread. The threads of the sync tasks do
+not send them.
+
 ::: celery.signals
     options:
       members:
