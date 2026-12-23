@@ -380,6 +380,8 @@ await result.aget(timeout=10)
   [Beat](../user-guide/configuration.md#beat)
 - A stored schedule that cannot be loaded, for example because a schedule class was
   renamed, is created again from `beat_schedule`. The beat of Celery fails at each start
+- With `-B` beat runs in a thread of the worker, also for the receivers of
+  `beat_embedded_init`. The worker waits for it at most 5 seconds at shutdown
 
 ### Messages, workers and commands
 

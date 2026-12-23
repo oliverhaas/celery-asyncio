@@ -63,6 +63,9 @@ CLOCK_SET_BACK = 60
 # Seconds until a run is tried again that the broker did not take.
 UNSENT_RETRY = 10
 
+# Seconds that a worker waits for its beat at shutdown, which may be in the middle of a publish.
+EMBEDDED_STOP_TIMEOUT = 5.0
+
 
 class SchedulingError(Exception):
     """An error occurred while scheduling a task."""
@@ -1008,7 +1011,6 @@ class Service:
             signals.beat_init.send(sender=self)
             if embedded_process:
                 signals.beat_embedded_init.send(sender=self)
-                platforms.set_process_title("celery beat")
 
             self.effective_max_interval = scheduler.max_interval
             if self.remote_control:
@@ -1045,10 +1047,11 @@ class Service:
             scheduler.close()
         self._is_stopped.set()
 
-    def stop(self, wait=False):
+    def stop(self, wait=False, timeout=None):
         info("beat: Shutting down...")
         self._is_shutdown.set()
-        wait and self._is_stopped.wait()  # block until shutdown done.
+        if wait and not self._is_stopped.wait(timeout):  # block until shutdown done.
+            warning("beat: Did not stop within %s seconds, going on without it.", timeout)
 
     def get_scheduler(self, lazy=False, extension_namespace="celery.beat_schedulers"):
         filename = self.schedule_filename
@@ -1078,13 +1081,13 @@ class _Threaded(Thread):
     def run(self):
         self.app.set_current()
         try:
-            self.service.start()
+            self.service.start(embedded_process=True)
         except Exception as exc:
             error("beat: Embedded scheduler raised %s: %r", exc.__class__, exc, exc_info=True)
             raise
 
     def stop(self):
-        self.service.stop(wait=True)
+        self.service.stop(wait=True, timeout=EMBEDDED_STOP_TIMEOUT)
 
 
 def EmbeddedService(app, **kwargs):

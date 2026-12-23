@@ -21,6 +21,7 @@ from celery import __version__, beat, uuid
 from celery.apps.beat import Beat
 from celery.beat import BeatLazyFunc, event_t
 from celery.schedules import crontab, schedule, solar
+from celery.signals import beat_embedded_init
 from celery.utils.nodenames import gethostname
 from celery.utils.objects import Bunch
 
@@ -1584,6 +1585,23 @@ class test_EmbeddedService:
 
         s.stop()
         assert s.service.stopped
+
+    def test_sends_the_signal_of_an_embedded_beat(self):
+        embedded = beat.EmbeddedService(self.app, scheduler_cls=mScheduler)
+        embedded.service.stop()
+        receiver = Mock()
+        beat_embedded_init.connect(receiver, weak=False)
+        try:
+            embedded.run()
+        finally:
+            beat_embedded_init.disconnect(receiver)
+        receiver.assert_called_once()
+
+    def test_stop_does_not_wait_for_a_stuck_scheduler(self, monkeypatch, caplog):
+        monkeypatch.setattr("celery.beat.EMBEDDED_STOP_TIMEOUT", 0.05)
+        embedded = beat.EmbeddedService(self.app)
+        embedded.stop()
+        assert "Did not stop within 0.05 seconds" in caplog.text
 
     def test_rejects_the_dropped_pool_options(self):
         with pytest.raises(TypeError):
