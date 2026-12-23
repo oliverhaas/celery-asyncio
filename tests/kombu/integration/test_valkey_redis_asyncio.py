@@ -471,6 +471,43 @@ async def load_bindings(channel, exchange):
     return [(queue, routing_key) for queue, routing_key, _ in await channel._load_bindings(exchange)]
 
 
+class TestFanoutDelivery:
+    async def test_every_queue_of_an_exchange_gets_the_message(self, channel):
+        exchange = Exchange(f"fanout-{uuid4()}", type="fanout")
+        await channel.declare_exchange(exchange)
+        received = []
+        for name in ("one", "two"):
+            await channel.declare_queue(Queue(name, exchange))
+            await channel.basic_consume(name, callback=lambda body, _message, name=name: received.append((name, body)))
+        await channel.publish(JSON_MESSAGE, exchange=exchange.name, routing_key="")
+
+        await channel.drain_events(timeout=5)
+
+        assert sorted(name for name, _body in received) == ["one", "two"]
+        await channel.client.delete(channel._fanout_stream_key(exchange.name))
+
+    async def test_a_backlog_does_not_hold_up_control_commands(self, channel):
+        name, exchange = "test_backlog", Exchange(f"control-{uuid4()}", type="fanout")
+        await channel.queue_purge(name)
+        for _ in range(300):
+            await channel.publish(JSON_MESSAGE, exchange="", routing_key=name)
+        await channel.declare_exchange(exchange)
+        await channel.declare_queue(Queue("control", exchange))
+        commands = []
+        await channel.basic_consume("control", callback=lambda *args: commands.append(args))
+        await channel.basic_consume(name, callback=lambda *args: None, no_ack=True)
+        await channel.drain_events(timeout=5)
+
+        for number in range(1, 4):
+            await channel.publish(JSON_MESSAGE, exchange=exchange.name, routing_key="")
+            while len(commands) < number:
+                assert await channel.drain_events(timeout=0)
+
+        assert await channel.client.zcard(channel._queue_key(name)) > 0
+        await channel.queue_purge(name)
+        await channel.client.delete(channel._fanout_stream_key(exchange.name))
+
+
 class TestBindingLifetime:
     """PORT-PLAN feature 8c: bindings carry a staleness deadline."""
 

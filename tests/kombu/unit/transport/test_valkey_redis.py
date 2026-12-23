@@ -158,11 +158,6 @@ class TestChannelKeyHelpers:
         ch = _make_channel(global_keyprefix="myapp:")
         assert ch._prefixed("foo") == "myapp:foo"
 
-    def test_unprefixed(self):
-        ch = _make_channel(global_keyprefix="myapp:")
-        assert ch._unprefixed("myapp:foo") == "foo"
-        assert ch._unprefixed("other:foo") == "other:foo"
-
     def test_queue_key(self):
         ch = _make_channel(global_keyprefix="p:")
         assert ch._queue_key("celery") == "p:queue:celery"

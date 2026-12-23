@@ -438,6 +438,7 @@ class Channel:
         self._consume_iter_started_at: float = 0.0
         self._consume_iter_stall_warned: bool = False
         self._xread_iter_task: asyncio.Task | None = None
+        self._xread_block: float = self._block_timeout
         self._xread_iter_started_at: float = 0.0
         self._xread_iter_stall_warned: bool = False
         self._closing: bool = False
@@ -455,12 +456,6 @@ class Channel:
         """Add global key prefix."""
         if self._global_keyprefix:
             return f"{self._global_keyprefix}{key}"
-        return key
-
-    def _unprefixed(self, key: str) -> str:
-        """Strip global key prefix."""
-        if self._global_keyprefix and key.startswith(self._global_keyprefix):
-            return key[len(self._global_keyprefix) :]
         return key
 
     def _queue_key(self, queue: str) -> str:
@@ -1350,6 +1345,12 @@ class Channel:
         """Deliver whatever is already available, without blocking."""
         if self._closing:
             return False
+        # First, or a backlog of tasks keeps the control commands waiting until it is gone.
+        if self._xread_iter_task is not None and self._xread_iter_task.done():
+            delivered = self._collect_iterations({self._xread_iter_task}).delivered
+            self._ensure_xread_task(self._xread_block)
+            if delivered:
+                return True
         regular_queues = self._regular_queues()
         if regular_queues and await self._fast_consume(regular_queues):
             return True
@@ -1419,11 +1420,15 @@ class Channel:
             )
             self._consume_iter_started_at = loop.time()
             self._consume_iter_stall_warned = False
+        self._ensure_xread_task(block)
+
+    def _ensure_xread_task(self, block: float) -> None:
         if self.active_fanout_queues and (self._xread_iter_task is None or self._xread_iter_task.done()):
             self._xread_iter_task = asyncio.create_task(
                 self._xread_wait(block),
             )
-            self._xread_iter_started_at = loop.time()
+            self._xread_block = block
+            self._xread_iter_started_at = asyncio.get_running_loop().time()
             self._xread_iter_stall_warned = False
 
     def _warn_stalled_iterations(self) -> None:
@@ -1731,33 +1736,28 @@ class Channel:
             for message_id, fields in messages:
                 self._stream_offsets[stream_key] = message_id.decode() if isinstance(message_id, bytes) else message_id
 
-                # Find which queue this stream belongs to
-                queue_name = None
-                for q, (exch, _) in self._fanout_queues.items():
-                    fs = self._fanout_stream_key(exch)
-                    unprefixed_stream = self._unprefixed(stream_key)
-                    if fs in (stream_key, unprefixed_stream):
-                        queue_name = q
-                        break
-                if not queue_name:
-                    continue
-
                 payload = fields.get(b"payload") or fields.get("payload")
                 if not payload:
                     continue
 
-                delivery_tag = self._next_delivery_tag()
-                message = self._create_message(queue_name, payload, delivery_tag)
-                message.properties["delivery_tag"] = delivery_tag
-                self._fanout_tags.add(delivery_tag)
-                if await self._deliver_to_consumer(queue_name, message):
-                    return True
-                # Fanout has nothing to restore to: the stream offset has moved
-                # and there is no per-message key. Drop the tag and report the
-                # read as undelivered.
-                self._fanout_tags.discard(delivery_tag)
-                logger.debug("No consumer for fanout queue %s; dropping delivery", queue_name)
-                return False
+                # One read serves every queue that is bound to the exchange.
+                queues = [
+                    queue
+                    for queue, (exchange, _) in self._fanout_queues.items()
+                    if queue in self.active_fanout_queues and self._fanout_stream_key(exchange) == stream_key
+                ]
+                delivered = False
+                for queue in queues:
+                    delivery_tag = self._next_delivery_tag()
+                    message = self._create_message(queue, payload, delivery_tag)
+                    message.properties["delivery_tag"] = delivery_tag
+                    self._fanout_tags.add(delivery_tag)
+                    if await self._deliver_to_consumer(queue, message):
+                        delivered = True
+                    else:
+                        # Nothing to restore to, as the stream offset has moved.
+                        self._fanout_tags.discard(delivery_tag)
+                return delivered
 
         return False
 
