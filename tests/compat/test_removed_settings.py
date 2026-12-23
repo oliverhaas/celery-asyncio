@@ -12,7 +12,6 @@ REMOVED = {
     name: known.recorded("settings")[name]["old"]
     for name in sorted(known.recorded("settings").keys() - surface.describe_settings().keys())
 }
-# Names that a Django project can have for something else, such as S3_BUCKET.
 AMBIGUOUS = [old for spellings in REMOVED.values() for old in spellings if not old.startswith(("CELERY", "BROKER"))]
 AMBIGUOUS_UNLESS_IN_USE = [name for name in REMOVED if not name.startswith(("broker_", "result_", "worker_"))]
 
