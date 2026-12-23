@@ -12,6 +12,7 @@ from uuid import NAMESPACE_OID, uuid3, uuid4, uuid5
 
 from .entity import Exchange, Queue
 from .log import get_logger
+from .utils.awaiting import must_await
 from .utils.uuid import uuid
 
 if TYPE_CHECKING:
@@ -77,6 +78,7 @@ class Broadcast(Queue):
             queue name here.
         unique: Always create a unique queue
             even if a queue name is supplied.
+        alias: The name for the routes of an app. By default that of the exchange.
         **kwargs: See Queue for additional keyword arguments.
     """
 
@@ -87,6 +89,7 @@ class Broadcast(Queue):
         unique: bool = False,
         auto_delete: bool = True,
         exchange: Exchange | None = None,
+        alias: str | None = None,
         **kwargs: Any,
     ):
         if unique:
@@ -94,6 +97,7 @@ class Broadcast(Queue):
         else:
             queue = queue or f"bcast.{uuid()}"
         super().__init__(
+            alias=alias or name,
             name=queue,
             auto_delete=auto_delete,
             exchange=(exchange if exchange is not None else Exchange(name or "", type="fanout")),
@@ -123,6 +127,9 @@ def _declaration_key(entity: Exchange | Queue) -> tuple:
             repr(entity.queue_arguments),
             repr(entity.binding_arguments),
             None if exchange is None else _declaration_key(exchange),
+            frozenset(
+                (B.exchange and _declaration_key(B.exchange), B.routing_key, repr(B.arguments)) for B in entity.bindings
+            ),
         )
     return ("exchange", entity.name, entity.type, entity.durable, repr(entity.arguments))
 
@@ -139,9 +146,10 @@ def _declared_on(channel: Any) -> set[tuple] | None:
     return declared
 
 
+@must_await
 async def maybe_declare(
     entity: Exchange | Queue,
-    channel: Channel | None = None,
+    channel: Channel | Connection | None = None,
 ) -> bool:
     """Declare an exchange or a queue on a channel, unless the channel already has.
 
@@ -154,17 +162,16 @@ async def maybe_declare(
 
     Args:
         entity: Exchange or Queue to declare.
-        channel: Channel to use for declaration.
+        channel: Channel to use for declaration, by default the one that the entity is bound to.
 
     Returns:
         True if the entity was declared, False if the channel already had.
     """
-    if channel is None:
-        raise ValueError("Channel is required for declaration")
-
     declared = None
-    if isinstance(entity, (Exchange, Queue)) and entity.can_cache_declaration:
-        declared = _declared_on(channel)
+    if isinstance(entity, (Exchange, Queue)):
+        channel = await entity._open_channel(channel)
+        if entity.can_cache_declaration:
+            declared = _declared_on(channel)
     if declared is not None and _declaration_key(entity) in declared:
         return False
 

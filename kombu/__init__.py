@@ -52,6 +52,7 @@ from .serialization import (  # noqa: E402
     enable_insecure_serializers,
 )
 from .simple import SimpleBuffer, SimpleQueue  # noqa: E402
+from .utils.uuid import uuid  # noqa: E402
 
 __all__ = (
     # Version
@@ -80,5 +81,6 @@ __all__ = (
     # Utilities
     "eventloop",
     "maybe_declare",
+    "uuid",
     "version_info",
 )

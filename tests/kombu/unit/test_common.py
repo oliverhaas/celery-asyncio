@@ -4,6 +4,7 @@ import pytest
 
 from kombu import Connection, Exchange, Queue
 from kombu.common import Broadcast, QoS, eventloop, maybe_declare
+from kombu.exceptions import NotBoundError
 from tests.kombu.mocks import MockChannel
 
 
@@ -60,7 +61,7 @@ class test_maybe_declare:
 
     async def test_no_channel_raises(self):
         ex = Exchange("test")
-        with pytest.raises(ValueError, match="Channel is required"):
+        with pytest.raises(NotBoundError, match="not bound to a channel"):
             await maybe_declare(ex, None)
 
     async def test_declares_once_per_channel(self, mock_channel):

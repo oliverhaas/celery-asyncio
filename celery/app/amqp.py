@@ -69,6 +69,11 @@ def _warn_unbounded_once(name, max_retries, errback):
     return warn
 
 
+def _is_bound_to(entity, exchange):
+    """Whether `entity` is a queue with an exchange of this name."""
+    return getattr(getattr(entity, "exchange", None), "name", None) == exchange
+
+
 #: earliest date supported by time.mktime.
 INT_MIN = -2147483648
 
@@ -680,6 +685,8 @@ class AMQP:
             # convert to anon-exchange, when exchange not set and direct ex.
             if (not exchange or not routing_key) and exchange_type == "direct":
                 exchange, routing_key = "", qname
+            elif exchange is None and queue is not None and queue.exchange is None:
+                exchange, routing_key = "", qname
             elif exchange is None:
                 # not topic exchange, and exchange not undefined
                 exchange = queue.exchange.name or default_exchange
@@ -703,6 +710,15 @@ class AMQP:
                     retry_policy=_rp,
                 )
 
+            # Declared by the publish, so the retry policy covers them too.
+            declarations = [entity for entity in declare or () if hasattr(entity, "declare")]
+            if exchange:
+                exname = exchange.name if isinstance(exchange, Exchange) else exchange
+                if not any(_is_bound_to(entity, exname) for entity in declarations):
+                    # Where no server keeps the exchanges, the transport has to know the type. The
+                    # queue of a retry is not known here, that of a Broadcast is not the one to declare.
+                    declarations += [q.exchange for q in (queue, *queues.values()) if _is_bound_to(q, exname)][:1]
+
             await producer.publish(
                 body,
                 exchange=exchange,
@@ -713,8 +729,7 @@ class AMQP:
                 retry_policy=_rp,
                 delivery_mode=delivery_mode,
                 headers=headers2,
-                # Declared by the publish, so the retry policy covers them too.
-                declare=[entity for entity in declare or () if hasattr(entity, "declare")],
+                declare=declarations,
                 **properties,
             )
 

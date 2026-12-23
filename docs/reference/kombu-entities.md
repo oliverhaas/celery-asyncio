@@ -13,4 +13,11 @@ publishes into and a consumer reads from.
 
 ## binding
 
+A queue can have several bindings, to one exchange or to more:
+
+```python
+media = Exchange("media", type="topic")
+queue = Queue("media", [binding(media, "video.#"), binding(media, "image.#")])
+```
+
 ::: kombu.entity.binding

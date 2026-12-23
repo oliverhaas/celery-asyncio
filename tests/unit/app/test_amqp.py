@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from kombu import Connection, Exchange, Queue
+from kombu.common import Broadcast
 
 from celery import signals, uuid
 from celery.app.amqp import _CALLBACK_PUBLISH_MAX_RETRIES, Queues, _callback_publish_retry, utf8dict
@@ -375,9 +376,30 @@ class test_AMQP(test_AMQP_Base):
             assert channel.declare_queue.await_count == 1
             assert [await channel.get("foo", no_ack=True) is not None for _ in range(3)] == [True] * 3
 
-    async def test_send_task_message__broadcast_without_exchange(self):
-        from kombu.common import Broadcast
+    async def test_a_task_for_a_broadcast_queue_by_name_reaches_every_worker(self):
+        self.app.amqp.queues = self.app.amqp.Queues([Broadcast("everyone")])
+        async with Connection("memory://") as conn:
+            channel = await conn.default_channel()
+            workers = [Broadcast("everyone"), Broadcast("everyone")]
+            for queue in workers:
+                await queue.declare(channel)
+            await self.app.amqp.asend_task_message(
+                conn.Producer(auto_declare=False),
+                "foo",
+                self.simple_message_no_sent_event,
+                queue="everyone",
+            )
+            assert [await queue.get(channel) is not None for queue in workers] == [True, True]
 
+    async def test_an_exchange_type_with_a_queue_that_has_no_exchange(self):
+        prod = self.producer()
+        await self.app.amqp.asend_task_message(
+            prod, "foo", self.simple_message_no_sent_event, queue=Queue("bar"), exchange_type="topic"
+        )
+        pub = prod.publish.call_args[1]
+        assert (pub["exchange"], pub["routing_key"]) == ("", "bar")
+
+    async def test_send_task_message__broadcast_without_exchange(self):
         evd = Mock(name="evd")
         await self.app.amqp.asend_task_message(
             self.producer(),

@@ -1,7 +1,10 @@
 """Tests for kombu.entity - Exchange, Queue, binding."""
 
+from operator import attrgetter
+
 import pytest
 
+from kombu import Connection
 from kombu.entity import (
     PERSISTENT_DELIVERY_MODE,
     TRANSIENT_DELIVERY_MODE,
@@ -87,20 +90,96 @@ class test_Exchange:
         # Empty name exchange still goes through declare (transport decides)
         assert any(c[0] == "declare_exchange" for c in mock_channel.calls)
 
-    def test_bind_channel(self):
-        ex = Exchange("test")
+    def test_bind_returns_a_copy_for_the_channel(self):
+        ex = Exchange("test", type="topic")
         ch = object()
-        result = ex.bind(ch)
-        assert result is ex
-        assert ex._channel is ch
+        bound = ex.bind(ch)
+        assert bound == ex
+        assert bound.is_bound
+        assert bound.channel is ch
+        assert ex(ch).is_bound
+        assert not ex.is_bound
 
 
 class test_Queue:
     """Tests for Queue class."""
 
     def test_an_option_the_queue_does_not_implement_is_rejected(self):
-        with pytest.raises(TypeError, match="bindings"):
-            Queue("test", bindings=[binding(Exchange("ex"), "rk")])
+        with pytest.raises(TypeError, match="on_declared"):
+            Queue("test", on_declared=print)
+
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            pytest.param(
+                {"exchange": "ex", "durable": False}, {"exchange.durable": False, "durable": False}, id="durable"
+            ),
+            pytest.param(
+                {"exchange": "ex", "auto_delete": True},
+                {"exchange.auto_delete": True, "auto_delete": True},
+                id="auto_delete",
+            ),
+            pytest.param(
+                {"exchange": "ex", "queue_durable": False, "exchange_durable": True},
+                {"exchange.durable": True, "durable": False},
+                id="durable-of-each",
+            ),
+            pytest.param(
+                {"exchange": "ex", "queue_auto_delete": True, "exchange_auto_delete": False},
+                {"exchange.auto_delete": False, "auto_delete": True},
+                id="auto_delete-of-each",
+            ),
+            pytest.param({"exchange": "ex", "delivery_mode": 1}, {"exchange.delivery_mode": 1}, id="delivery_mode"),
+            pytest.param(
+                {"exchange": "ex", "exchange_arguments": {"alternate-exchange": "other"}},
+                {"exchange.arguments": {"alternate-exchange": "other"}},
+                id="exchange_arguments",
+            ),
+            pytest.param({"binding_key": "a", "routing_key": "b"}, {"routing_key": "a"}, id="binding_key"),
+            pytest.param({"exchange_type": "topic"}, {"exchange": None}, id="no-exchange"),
+            pytest.param({"exchange": "ex", "unknown": 1}, {"exchange.name": "ex"}, id="unknown"),
+        ],
+    )
+    def test_from_dict_takes_the_options_of_the_task_queues_setting(self, options, expected):
+        queue = Queue.from_dict("q", **options)
+        assert {name: attrgetter(name)(queue) for name in expected} == expected
+
+    @pytest.mark.parametrize("argument", ["exchange", "bindings"])
+    async def test_a_queue_with_several_bindings_gets_the_messages_of_each(self, argument):
+        media = Exchange("media", type="direct")
+        news = Exchange("news", type="topic")
+        queue = Queue("all", **{argument: [binding(media, "video"), binding(media, "image"), binding(news, "a.#")]})
+        async with Connection("memory://") as conn:
+            channel = await conn.default_channel()
+            await queue.declare(channel)
+            producer = conn.Producer()
+            for exchange, key in [(media, "video"), (media, "image"), (media, "audio"), (news, "a.b"), (news, "b.a")]:
+                await producer.publish(key, exchange=exchange, routing_key=key)
+            received = [(await queue.get(channel)).payload for _ in range(3)]
+            assert received == ["video", "image", "a.b"]
+            assert await queue.get(channel) is None
+
+    def test_the_limits_do_not_end_up_in_the_arguments_of_the_caller(self):
+        shared = {"x-queue-mode": "lazy"}
+        assert Queue("a", max_priority=5, queue_arguments=shared).queue_arguments["x-max-priority"] == 5
+        assert shared == {"x-queue-mode": "lazy"}
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            Queue("other", Exchange("ex"), "rk"),
+            Queue("q", Exchange("other"), "rk"),
+            Queue("q", Exchange("ex", type="topic"), "rk"),
+            Queue("q", Exchange("ex"), "other"),
+            Queue("q", Exchange("ex"), "rk", durable=False),
+            Queue("q", Exchange("ex"), "rk", max_priority=5),
+        ],
+        ids=repr,
+    )
+    def test_queues_with_other_options_are_not_equal(self, other):
+        queue = Queue("q", Exchange("ex"), "rk")
+        assert queue == Queue("q", Exchange("ex"), "rk")
+        assert queue != other
 
     def test_defaults(self):
         q = Queue("test")
@@ -188,15 +267,15 @@ class test_Queue:
         assert name == "test"
         assert not any(c[0] == "declare_queue" for c in mock_channel.calls)
 
-    async def test_bind(self, mock_channel):
+    async def test_queue_bind(self, mock_channel):
         ex = Exchange("myex")
         q = Queue("test", exchange=ex, routing_key="rk")
-        await q.bind(mock_channel)
+        await q.queue_bind(channel=mock_channel)
         assert any(c[0] == "queue_bind" for c in mock_channel.calls)
 
-    async def test_bind_no_exchange(self, mock_channel):
+    async def test_queue_bind_no_exchange(self, mock_channel):
         q = Queue("test")
-        await q.bind(mock_channel)
+        await q.queue_bind(channel=mock_channel)
         # No binding if no exchange
         assert not any(c[0] == "queue_bind" for c in mock_channel.calls)
 
@@ -218,8 +297,9 @@ class test_Queue:
         assert count == 0
         assert any(c[0] == "queue_delete" for c in mock_channel.calls)
 
+    @pytest.mark.parametrize("bindings", [None, [binding(Exchange("ex", type="topic"), "a.#")]])
     @pytest.mark.parametrize("recurse", [True, False])
-    def test_from_dict_rebuilds_what_as_dict_returns(self, recurse):
+    def test_from_dict_rebuilds_what_as_dict_returns(self, recurse, bindings):
         exchange = Exchange(
             "ex", type="topic", durable=False, auto_delete=True, delivery_mode=1, arguments={"a": 1}, no_declare=True
         )
@@ -241,19 +321,23 @@ class test_Queue:
             max_length=100,
             max_length_bytes=1000,
             max_priority=9,
+            bindings=bindings,
         )
 
         rebuilt = Queue.from_dict(**queue.as_dict(recurse=recurse))
 
-        assert vars(rebuilt.exchange) == vars(exchange)
-        assert vars(rebuilt) == vars(queue)
+        assert rebuilt.as_dict(recurse=True) == queue.as_dict(recurse=True)
+        assert vars(rebuilt).keys() == vars(queue).keys()
 
-    def test_bind_to_channel(self):
-        q = Queue("test")
+    def test_bind_returns_a_copy_for_the_channel(self):
+        q = Queue("test", Exchange("ex"))
         ch = object()
-        result = q.bind_to_channel(ch)
-        assert result is q
-        assert q._channel is ch
+        bound = q.bind(ch)
+        assert bound == q
+        assert bound.channel is ch
+        assert bound.exchange.channel is ch
+        assert not q.is_bound
+        assert not q.exchange.is_bound
 
 
 class test_binding:
@@ -310,3 +394,4 @@ class test_maybe_delivery_mode:
     def test_int(self):
         assert maybe_delivery_mode(1) == 1
         assert maybe_delivery_mode(2) == 2
+        assert maybe_delivery_mode("1") == 1

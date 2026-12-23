@@ -111,14 +111,8 @@ class SimpleQueue:
         if self._declared:
             return
 
-        if self._exchange:
-            await self._exchange.declare(channel)
-
+        # The exchange and the binding to it too.
         await self._queue.declare(channel)
-
-        if self._exchange:
-            await self._queue.bind(channel)
-
         self._declared = True
 
     async def _consume(self) -> None:

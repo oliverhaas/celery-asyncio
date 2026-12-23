@@ -330,6 +330,7 @@ class TestChannelExchange:
             type=aio_pika.ExchangeType.DIRECT,
             durable=True,
             auto_delete=False,
+            passive=False,
             arguments=None,
         )
         assert "my_exchange" in channel._declared_exchanges

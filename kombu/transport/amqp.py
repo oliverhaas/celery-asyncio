@@ -40,15 +40,18 @@ if TYPE_CHECKING:
     import aio_pika
     import aio_pika.abc
     from aiormq import exceptions as aiormq_exc
+    from aiormq.abc import DeliveredMessage
 else:
     try:
         import aio_pika
         import aio_pika.abc
         from aiormq import exceptions as aiormq_exc
+        from aiormq.abc import DeliveredMessage
     except ImportError:
         aio_pika = None
         aiormq_exc = None
 
+from kombu.exceptions import ChannelError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.transport.base import Transport as BaseTransport
@@ -262,6 +265,7 @@ class Channel:
 
         # Consumer state: tag -> (queue_name, callback, no_ack)
         self._consumers: dict[str, tuple[str, Callable, bool]] = {}
+        self._consumer_arguments: dict[str, dict] = {}
         self.no_ack_consumers: set[str] | None = set()
 
         # Declared aio-pika objects (cached for reuse)
@@ -538,6 +542,7 @@ class Channel:
             type=_get_exchange_type(exchange.type),
             durable=exchange.durable,
             auto_delete=exchange.auto_delete,
+            passive=exchange.passive,
             arguments=exchange.arguments or None,
         )
         self._declared_exchanges[exchange.name] = aio_exchange
@@ -750,13 +755,31 @@ class Channel:
             aio_exchange = self._aio_channel.default_exchange
 
         # AMQP (and py-amqp before us) defaults `mandatory` to off, aio-pika
-        # defaults it to on; a returned message surfaces through aio-pika's
-        # return callbacks either way.
-        await aio_exchange.publish(
+        # defaults it to on.
+        answer = await aio_exchange.publish(
             aio_message,
             routing_key=routing_key,
             mandatory=kwargs.get("mandatory", False),
         )
+        if isinstance(answer, DeliveredMessage):
+            await self._message_returned(answer, exchange, routing_key, kwargs.get("on_return"))
+
+    async def _message_returned(
+        self,
+        returned: DeliveredMessage,
+        exchange: str,
+        routing_key: str,
+        on_return: Callable[..., Any] | None,
+    ) -> None:
+        """Report a `mandatory` message that reached no queue, to `on_return` or else as an error."""
+        error = ChannelError(f"Message to exchange {exchange!r} with routing key {routing_key!r} reached no queue")
+        if on_return is None:
+            raise error
+        message = self._convert_message(aio_pika.IncomingMessage(returned, no_ack=True), "", "")
+        message.channel = None  # nothing to acknowledge
+        result = on_return(error, exchange, routing_key, message)
+        if asyncio.iscoroutine(result):
+            await result
 
     # ---- get (synchronous single fetch) ------------------------------------
 
@@ -790,6 +813,7 @@ class Channel:
         callback: Callable,
         consumer_tag: str | None = None,
         no_ack: bool = False,
+        arguments: dict | None = None,
     ) -> str:
         await self._ensure_open()
         if consumer_tag is None:
@@ -797,6 +821,8 @@ class Channel:
 
         async with self._lock:
             self._consumers[consumer_tag] = (queue, callback, no_ack)
+            if arguments:
+                self._consumer_arguments[consumer_tag] = arguments
             if no_ack and self.no_ack_consumers is not None:
                 self.no_ack_consumers.add(consumer_tag)
             try:
@@ -902,11 +928,13 @@ class Channel:
         # The next one to be served is the one of the highest priority. Without
         # it the queue would go to another worker while this one runs its tasks.
         # Never for a consumer that waits: a quorum queue would hand over to it.
-        takes_over = windows.served and self._is_single_active(queue)
+        arguments = self._consumer_arguments.get(windows.consumer_tag, {})
+        if windows.served and self._is_single_active(queue):
+            arguments = {**arguments, "x-priority": arguments.get("x-priority", 0) + 1}
         await aio_queue.consume(
             callback=_on_incoming,
             no_ack=no_ack,
-            arguments={"x-priority": 1} if takes_over else None,
+            arguments=arguments or None,
             consumer_tag=broker_tag,
         )
         windows.live[broker_tag] = size
@@ -971,6 +999,7 @@ class Channel:
 
     def _forget_consumer(self, consumer_tag: str) -> None:
         self._consumers.pop(consumer_tag, None)
+        self._consumer_arguments.pop(consumer_tag, None)
         self._windows.pop(consumer_tag, None)
         if self.no_ack_consumers is not None:
             self.no_ack_consumers.discard(consumer_tag)

@@ -2,6 +2,7 @@
 # https://github.com/celery/kombu
 """Exceptions."""
 
+from builtins import TimeoutError  # classic kombu has it here
 from types import TracebackType
 
 __all__ = (
@@ -13,9 +14,11 @@ __all__ = (
     "InconsistencyError",
     "KombuError",
     "MessageStateError",
+    "NotBoundError",
     "OperationalError",
     "SerializationError",
     "SerializerNotInstalled",
+    "TimeoutError",
     "reraise",
 )
 
@@ -49,6 +52,10 @@ class EncodeError(SerializationError):
 
 class DecodeError(SerializationError):
     """Cannot decode object."""
+
+
+class NotBoundError(KombuError):
+    """Trying to use an exchange or a queue that is not bound to a channel."""
 
 
 class MessageStateError(KombuError):
