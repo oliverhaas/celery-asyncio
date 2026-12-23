@@ -8,6 +8,7 @@ from kombu.common import Broadcast
 from celery import signals, uuid
 from celery.app.amqp import _CALLBACK_PUBLISH_MAX_RETRIES, Queues, _callback_publish_retry, utf8dict
 from celery.utils.time import to_utc
+from celery.worker.request import Request
 
 #: (now in America/New_York, seconds, the eta or expires that is that many
 #: elapsed seconds later)
@@ -655,6 +656,21 @@ class test_eta_property(test_AMQP_Base):
         published = await self._publish(eta=eta)
 
         assert published["eta"] == eta.timestamp()
+
+    @pytest.mark.parametrize("zone", ["UTC", "Europe/Berlin", "America/New_York"])
+    async def test_the_broker_and_the_worker_read_a_naive_eta_as_utc(self, zone):
+        self.app.conf.timezone = zone
+
+        @self.app.task(name="foo", shared=False)
+        def foo():
+            pass
+
+        eta = datetime(2031, 1, 2, 3, 4)
+
+        published = await self._publish(eta=eta)
+
+        request = Request(self.TaskMessage("foo", eta=published["headers"]["eta"]), app=self.app)
+        assert published["eta"] == request.eta.timestamp() == eta.replace(tzinfo=UTC).timestamp()
 
     async def test_a_message_without_an_eta_has_no_eta_property(self):
         published = await self._publish()

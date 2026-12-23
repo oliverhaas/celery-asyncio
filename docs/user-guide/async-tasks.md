@@ -95,6 +95,9 @@ eta = datetime.now(tz=UTC) + timedelta(hours=1)
 async_task.apply_async(args=(42,), eta=eta)
 ```
 
+An `eta` or an `expires` without a time zone is read as UTC, whatever the
+`timezone` setting is, as in Celery.
+
 `celery beat` sends one task by its name, so an entry of `beat_schedule` cannot
 be a group, a chain or a chord. Send it from a task and schedule that task:
 
