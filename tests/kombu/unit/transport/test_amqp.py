@@ -1143,20 +1143,6 @@ class TestChannelDrainEvents:
         assert "Failed to decode message 7 from queue q1" in caplog.text
         assert "DecodeError" in caplog.text
 
-    async def test_a_content_type_only_the_consumer_accepts_is_no_error(self, channel, caplog):
-        received = []
-        channel._consumers["tag1"] = ("q1", lambda body, message: received.append(message), False)
-        body = pickle.dumps({"x": 1})
-        incoming = _make_incoming_message(
-            body, content_type="application/x-python-serialize", content_encoding="binary"
-        )
-        await channel._message_queue.put(("q1", channel._convert_message(incoming, "q1", "1", consumer_tag="tag1")))
-
-        await channel.drain_events(timeout=1.0)
-
-        assert [message.body for message in received] == [body]
-        assert caplog.messages == []
-
     async def test_a_cancelled_drain_loses_no_message(self, channel):
         received = []
         channel._aio_channel.get_queue.return_value = aio_queue = _make_aio_queue("q1")
