@@ -144,11 +144,15 @@ def _ssl_query(options: Mapping[str, Any]) -> dict[str, str]:
     options = {name: value for name, value in options.items() if value is not None}
     cert_reqs = options.pop("cert_reqs", ssl.CERT_REQUIRED)
     if isinstance(cert_reqs, str):
-        cert_reqs = ssl.VerifyMode[f"CERT_{cert_reqs.upper().removeprefix('CERT_')}"]
+        name = f"CERT_{cert_reqs.upper().removeprefix('CERT_')}"
+        if name not in ssl.VerifyMode.__members__:
+            raise ValueError(f"The TLS option cert_reqs is {cert_reqs!r}, but must be none, optional or required.")
+        cert_reqs = ssl.VerifyMode[name]
     if unknown := options.keys() - _SSL_QUERY_PARAMETERS.keys():
         raise ValueError(
-            f"The AMQP transport does not know the TLS options {', '.join(sorted(unknown))}. "
-            "Pass an ssl.SSLContext that has them as `ssl`.",
+            f"The AMQP transport does not know the TLS options {', '.join(sorted(unknown))}, only "
+            f"{', '.join(sorted({*_SSL_QUERY_PARAMETERS, 'cert_reqs'}))}. "
+            "For others pass an ssl.SSLContext that has them as `ssl`.",
         )
     query = {_SSL_QUERY_PARAMETERS[name]: str(value) for name, value in options.items()}
     if cert_reqs == ssl.CERT_NONE:

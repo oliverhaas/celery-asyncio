@@ -171,8 +171,9 @@ New projects can put everything into the URL, see
 Two things raise `ImproperlyConfigured` when the app connects:
 
 - `broker_login_method` other than `PLAIN` and `EXTERNAL`
-- Options in `broker_use_ssl` that aio-pika cannot use, such as `ciphers` or
-  `ssl_version`. Set `broker_use_ssl` to an `ssl.SSLContext` with them instead
+- Options in `broker_use_ssl` that aio-pika cannot use, such as `ciphers`,
+  `ssl_version` or `check_hostname`. Set `broker_use_ssl` to an `ssl.SSLContext`
+  with them instead
 
 TLS is stricter than in Celery:
 

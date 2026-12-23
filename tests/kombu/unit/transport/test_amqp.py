@@ -1919,9 +1919,16 @@ class TestTransport:
             "no_verify_ssl": "1",
         }
 
-    async def test_a_tls_option_that_would_have_no_effect_is_refused(self):
-        with pytest.raises(ValueError, match="ciphers, server_hostname"):
-            await Transport(url="amqps://localhost/", ssl={"server_hostname": "rabbit", "ciphers": "HIGH"}).connect()
+    @pytest.mark.parametrize(
+        "options, reason",
+        [
+            ({"server_hostname": "rabbit", "ciphers": "HIGH"}, "ciphers, server_hostname.*ca_certs"),
+            ({"cert_reqs": "CERT_FOO"}, "cert_reqs is 'CERT_FOO'"),
+        ],
+    )
+    async def test_a_tls_option_that_would_have_no_effect_is_refused(self, options, reason):
+        with pytest.raises(ValueError, match=reason):
+            await Transport(url="amqps://localhost/", ssl=options).connect()
 
     @patch("kombu.transport.amqp.aio_pika")
     async def test_connect_with_an_ssl_context(self, mock_aio_pika):
