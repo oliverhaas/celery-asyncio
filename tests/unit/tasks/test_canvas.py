@@ -1080,6 +1080,46 @@ class test_chain(CanvasCase):
         )
         assert len(c.tasks) == 6
 
+    @pytest.mark.parametrize("serialized", [False, True])
+    @pytest.mark.parametrize("step", ["task", "group"])
+    @pytest.mark.parametrize("ending", ["group", "chord"])
+    def test_a_step_after_a_chord_that_ends_in_a_group_is_the_body_of_that_group(self, ending, step, serialized):
+        members = group([self.add.s(1), self.add.s(2)], app=self.app)
+        ending = {
+            "group": members,
+            "chord": chord([self.add.s(0), self.add.s(0)], members, app=self.app),
+        }[ending]
+        step = self.xsum.s() if step == "task" else group([self.xsum.s(), self.mul.s(2)], app=self.app)
+        c = _chain([chord([self.add.s(3, 3)], ending, app=self.app), step], app=self.app)
+        if serialized:
+            c = signature(json.loads(json.dumps(c)), app=self.app)
+
+        sent, _ = c.prepare_steps((), {}, c.tasks, app=self.app)
+
+        node = sent[0]
+        while isinstance(node, chord):
+            header, node = node.tasks, node.body
+        assert [task.args for task in getattr(header, "tasks", header)] == [(1,), (2,)]
+        assert getattr(node, "task", None) == (step.task if step.subtask_type is None else "celery.group")
+
+    @pytest.mark.parametrize("task_protocol", [1, 2])
+    @pytest.mark.parametrize("first", ["group", "task"])
+    def test_a_frozen_chain_of_groups_is_sent_with_the_ids_of_its_tasks(self, first, task_protocol):
+        def task_ids(result):
+            while result is not None:
+                yield [task.id for task in result.results] if isinstance(result, GroupResult) else result.id
+                result = result.parent
+
+        self.app.conf.task_protocol = task_protocol
+        groups = [group([self.add.s(i), self.add.s(i)], app=self.app) for i in range(3)]
+        c = chain(groups if first == "group" else [self.add.s(0), *groups])
+        frozen = c.freeze()
+
+        sent = list(task_ids(c.apply_async((1,))))
+
+        assert sent == list(task_ids(frozen))
+        assert [len(ids) for ids in sent[:3]] == [2, 2, 2]
+
     def test_chain_of_chords_stays_flat(self):
         c = chain(
             chord([signature("h1"), signature("h2")], signature("b1"), app=self.app),
@@ -1951,8 +1991,9 @@ class test_group(CanvasCase):
         assert [task.args for task in g2.tasks] == [(8, 8), (2, 2), (4, 4), (16, 16)]
         assert [r.id for r in results] == [task.options["task_id"] for task in g2.tasks]
 
-    def test_chord_header_group_in_group_keeps_the_declared_order(self):
-        header = group(self.add.s(2, 2), group(self.add.s(4, 4), self.add.s(8, 8)), app=self.app)
+    @pytest.mark.parametrize("header_type", [group, lambda tasks: (task for task in tasks)], ids=["group", "generator"])
+    def test_chord_header_group_in_group_keeps_the_declared_order(self, header_type):
+        header = header_type([group([self.add.s(2, 2), self.add.s(4, 4)], app=self.app), self.add.s(8, 8)])
         c = chord(header, self.add.s(), app=self.app)
 
         c.freeze()
@@ -3044,7 +3085,7 @@ class test_chord(CanvasCase):
             test_chord.run(header, body, (), task_id=chord_task_id)
 
             # Assert that body.freeze was called with the provided task_id and group_id
-            mock_freeze.assert_called_once_with(chord_task_id, group_id=group_task_id, root_id=None)
+            mock_freeze.assert_called_once_with(chord_task_id, group_id=group_task_id, chord=None, root_id=None)
 
     def test_chord_run_generates_task_id_when_none_provided(self):
         """Test that chord.run() generates a task_id when none is provided."""
@@ -3161,6 +3202,59 @@ class test_chord(CanvasCase):
 
         assert sizes[-1] < 3 * sizes[0], f"Chord header messages grow geometrically with body groups: {sizes}"
 
+    @pytest.mark.parametrize("generator", [False, True])
+    def test_every_task_of_a_failed_nested_chord_with_a_group_body_returns_to_the_outer_chord(self, generator):
+        nested = chord([self.add.si(1, 1)], group(self.add.s(1), self.add.s(2)), app=self.app)
+        header = [self.add.si(1, 1), nested]
+        workflow = chord((task for task in header) if generator else header, self.xsum.s(), app=self.app)
+
+        sent_bodies = []
+
+        def serialize_body(producer, name, message, *args, **options):
+            sent_bodies.append(json.dumps(message.body[2]["chord"]))
+
+        with (
+            patch.object(self.app, "_send_task_message", side_effect=serialize_body),
+            patch.object(self.app.backend, "apply_chord"),
+        ):
+            result = workflow.apply_async()
+        nested_body = signature(json.loads(sent_bodies[-1]), app=self.app)
+        with patch.object(self.app.backend, "on_chord_part_return") as part_returned:
+            self.app.backend.chord_error_from_stack(nested_body, exc=ValueError("failed"))
+
+        assert [call.args[0].group for call in part_returned.call_args_list] == [result.parent.id] * 2
+
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    async def test_the_shape_of_a_generator_header_is_stored_when_its_last_task_is_sent(self, use_async):
+        header = [self.add.si(1, 1), chain(self.add.si(2, 2), group(self.add.s(1), self.add.s(2)))]
+        workflow = chord((task for task in header), self.xsum.s(), app=self.app)
+        stored = []
+
+        def restore_shape(*args, **options):
+            group_id = apply_chord.call_args.args[0][0]
+            stored.append(self.app.backend.restore_group(group_id, cache=False))
+
+        with (
+            patch.object(self.app, "asend_task" if use_async else "send_task", side_effect=restore_shape),
+            patch.object(self.app.backend, "apply_chord") as apply_chord,
+        ):
+            await workflow.aapply_async() if use_async else workflow.apply_async()
+
+        assert [len(getattr(result, "results", ())) for result in stored[-1].results] == [0, 2]
+
+    def test_a_chord_in_a_group_of_a_chain_body_can_be_sent(self):
+        nested = chord([self.add.si(3, 3)], self.xsum.s(), app=self.app)
+        body = chain(
+            chord([self.add.si(2, 2)], self.xsum.s(), app=self.app),
+            group(self.add.si(4, 4), nested),
+            chord([self.xsum.s()], self.xsum.s(), app=self.app),
+        )
+
+        with patch.object(self.app, "_send_task_message") as send:
+            chord([self.add.si(1, 1)], body, app=self.app).apply_async()
+
+        assert send.call_count == 1
+
     def test_nested_chord_body_keeps_options_and_links(self):
         callback = self.mul.s(3)
         errback = self.div.s(2)
@@ -3242,6 +3336,16 @@ class test_chord(CanvasCase):
         sent = send.call_args.kwargs
         assert {key: sent[key] for key in ("countdown", "eta") if sent.get(key) is not None} == expected
         assert not x.body.options.keys() - body_options.keys()
+
+    @pytest.mark.parametrize("header", [list, iter])
+    @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+    async def test_the_body_is_sent_when_no_header_task_returns_to_the_chord(self, use_async, header):
+        x = _chord(header([_chord([self.add.s(1, 1)], group(), app=self.app)]), self.xsum.s(), app=self.app)
+        with patch.object(self.app, "asend_task" if use_async else "send_task") as send:
+            await x.aapply_async() if use_async else x.apply_async()
+
+        sent = [(call.args[0], call.args[1]) for call in send.call_args_list]
+        assert sent == [(self.add.name, (1, 1)), (self.xsum.name, ([[]],))]
 
     @pytest.mark.parametrize("eager", [False, True])
     def test_arguments_of_a_cloned_chord_go_to_the_header_tasks(self, eager):

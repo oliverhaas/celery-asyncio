@@ -404,6 +404,14 @@ results that workers of the other version store.
 - `group.apply_async(link_error=...)` works, `chord.stamp(key="value")` also
   stamps the body, and a chord with an empty header waits for its `countdown`
 - The messages of a chord also hold `chord_size`. Celery reads this key too
+- A step after a chord that ends in a group runs once and gets all results of
+  that group, also when the step is a group or a chain. Celery runs the third
+  group of `group | group | group` once for each member of the second one, with
+  one result each
+- A step after `chunks(...)` gets the list of the results of all chunks. In Celery
+  it gets the id of their group and does not wait for them
+- The messages of a chord also hold `chord_size`. Celery reads this key too, so
+  workers of both versions can share a chord
 - `fallback_chord_unlock()` of a result backend takes `countdown` as one of its
   `**kwargs` and passes it on
 

@@ -19,6 +19,11 @@ Canvas primitives for composing task workflows.
 
 ## chain
 
+`chain.link()` and the `link` option go to the last step of the chain. When that
+is a group, every task of the group calls the link with its own result, so it
+runs once for each of them. Add the callback as another step, `chain | callback`,
+to run it once with all results.
+
 ::: celery.canvas._chain
     options:
       show_root_heading: true

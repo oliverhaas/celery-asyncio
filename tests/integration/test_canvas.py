@@ -1590,6 +1590,15 @@ class test_group:
         assert res_obj.get(timeout=TIMEOUT) == [[3, 2], [5, 4]] * 10
 
 
+def numbers(*values):
+    return group(identity.si(value) for value in values)
+
+
+def both():
+    """Return a group whose members get the same value: one returns it, one its sum."""
+    return group(identity.s(), tsum.s())
+
+
 def assert_ids(r, expected_value, expected_root_id, expected_parent_id):
     root_id, parent_id, value = r.get(timeout=TIMEOUT)
     assert expected_value == value
@@ -3169,6 +3178,37 @@ class test_chord:
         workflow = chord([identity.si(1), replace_with.s(chord([identity.si(2)], body()))], identity.s())
 
         assert workflow.apply_async().get(timeout=10) == [1, expected]
+
+    @pytest.mark.parametrize(
+        ("workflow", "expected"),
+        [
+            (lambda: chord([chord([identity.si(1)], group())], identity.s()), [[]]),
+            (
+                lambda: chord((chain(identity.si([i]), both()) if i else tsum.si([]) for i in range(3)), identity.s()),
+                [0, [[1], 1], [[2], 2]],
+            ),
+        ],
+        ids=["header-without-results", "generator-header-with-chains"],
+    )
+    def test_a_body_gets_all_results_of_its_header(self, manager, workflow, expected):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+
+        assert workflow().apply_async().get(timeout=10) == expected
+
+    def test_a_failed_chord_in_a_generator_header_fails_the_outer_chord(self, manager):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as e:
+            raise pytest.skip(e.args[0])
+        header = (identity.si(1), chord([fail.si()], both()))
+
+        result = chord((task for task in header), identity.s()).apply_async()
+
+        result.get(timeout=10, propagate=False)
+        assert result.failed()
 
     def test_a_chord_in_a_group_that_ends_a_header_task_returns_to_the_outer_chord(self, manager):
         try:
