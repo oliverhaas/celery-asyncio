@@ -135,6 +135,9 @@ class Queue:
         no_ack: Don't require acknowledgment. Default is False.
     """
 
+    #: Whether the routing key is the name only because no key was given.
+    _routing_key_omitted = False
+
     def __init__(
         self,
         name: str = "",
@@ -162,6 +165,7 @@ class Queue:
         else:
             self.exchange = exchange
         self.routing_key = routing_key or name
+        self._routing_key_omitted = not routing_key
         self.durable = durable
         self.exclusive = exclusive
         self.auto_delete = auto_delete
@@ -195,7 +199,7 @@ class Queue:
         cls,
         name: str,
         *,
-        exchange: Exchange | str | None = None,
+        exchange: Exchange | dict[str, Any] | str | None = None,
         exchange_type: str | None = None,
         routing_key: str | None = None,
         **kwargs: Any,
@@ -203,17 +207,16 @@ class Queue:
         """Create Queue from a dictionary of options.
 
         This is used for backward compatibility when adding queues from config.
+        Takes what :meth:`as_dict` returns, the exchange as a dictionary included.
         """
-        if exchange is not None or exchange_type is not None:
-            exchange_name = exchange if isinstance(exchange, str) else (exchange.name if exchange else "")
-            exchange = Exchange(
-                exchange_name or name,
-                type=exchange_type or "direct",
-            )
+        if isinstance(exchange, dict):
+            exchange = Exchange(**exchange)
+        elif not isinstance(exchange, Exchange) and (exchange is not None or exchange_type is not None):
+            exchange = Exchange(exchange or name, type=exchange_type or "direct")
         return cls(
             name=name,
             exchange=exchange,
-            routing_key=routing_key or name,
+            routing_key=routing_key or "",
             **kwargs,
         )
 
@@ -233,6 +236,13 @@ class Queue:
             "alias": self.alias,
             "queue_arguments": self.queue_arguments,
             "binding_arguments": self.binding_arguments,
+            "consumer_arguments": self.consumer_arguments,
+            "no_declare": self.no_declare,
+            "expires": self.expires,
+            "message_ttl": self.message_ttl,
+            "max_length": self.max_length,
+            "max_length_bytes": self.max_length_bytes,
+            "max_priority": self.max_priority,
         }
         if recurse and self.exchange:
             d["exchange"] = {
@@ -240,6 +250,9 @@ class Queue:
                 "type": self.exchange.type,
                 "durable": self.exchange.durable,
                 "auto_delete": self.exchange.auto_delete,
+                "delivery_mode": self.exchange.delivery_mode,
+                "arguments": self.exchange.arguments,
+                "no_declare": self.exchange.no_declare,
             }
         else:
             d["exchange"] = self.exchange

@@ -218,6 +218,36 @@ class test_Queue:
         assert count == 0
         assert any(c[0] == "queue_delete" for c in mock_channel.calls)
 
+    @pytest.mark.parametrize("recurse", [True, False])
+    def test_from_dict_rebuilds_what_as_dict_returns(self, recurse):
+        exchange = Exchange(
+            "ex", type="topic", durable=False, auto_delete=True, delivery_mode=1, arguments={"a": 1}, no_declare=True
+        )
+        queue = Queue(
+            "q",
+            exchange,
+            "rk",
+            durable=False,
+            exclusive=True,
+            auto_delete=True,
+            no_ack=True,
+            alias="other",
+            no_declare=True,
+            queue_arguments={"x-queue-mode": "lazy"},
+            binding_arguments={"x-match": "all"},
+            consumer_arguments={"x-priority": 5},
+            expires=30.0,
+            message_ttl=20.0,
+            max_length=100,
+            max_length_bytes=1000,
+            max_priority=9,
+        )
+
+        rebuilt = Queue.from_dict(**queue.as_dict(recurse=recurse))
+
+        assert vars(rebuilt.exchange) == vars(exchange)
+        assert vars(rebuilt) == vars(queue)
+
     def test_bind_to_channel(self):
         q = Queue("test")
         ch = object()

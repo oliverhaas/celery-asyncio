@@ -45,6 +45,26 @@ class test_Queues:
         q["foo"] = queue
         assert q["foo"].exchange == q.default_exchange
 
+    @pytest.mark.parametrize(
+        "options, expected",
+        [({}, "default-key"), ({"routing_key": "own-key"}, "own-key"), ({"routing_key": "foo"}, "foo")],
+    )
+    @pytest.mark.parametrize("insert", [Queues.__setitem__, lambda queues, name, queue: queues.add(queue)])
+    def test_a_queue_without_a_routing_key_gets_the_default_one(self, insert, options, expected):
+        queues = Queues(default_routing_key="default-key")
+        insert(queues, "foo", Queue("foo", **options))
+        assert queues["foo"].routing_key == expected
+
+    def test_a_routing_key_set_after_the_queue_was_made_stays(self):
+        queue = Queue("foo")
+        queue.routing_key = "own-key"
+        assert Queues([queue], default_routing_key="default-key")["foo"].routing_key == "own-key"
+
+    def test_a_queue_that_does_not_know_whether_its_key_was_given_keeps_it(self):
+        queue = Queue("foo")
+        del queue._routing_key_omitted
+        assert Queues([queue], default_routing_key="default-key")["foo"].routing_key == "foo"
+
     def test_setitem_adds_default_max_priority(self):
         q = Queues(max_priority=10)
         q["foo"] = Queue("foo")

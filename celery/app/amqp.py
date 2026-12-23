@@ -147,6 +147,8 @@ class Queues(dict):
     def __setitem__(self, name, queue):
         if self.default_exchange and not queue.exchange:
             queue.exchange = self.default_exchange
+        if self.default_routing_key and queue._routing_key_omitted and queue.routing_key == queue.name:
+            queue.routing_key = self.default_routing_key
         if self.max_priority is not None:
             if queue.queue_arguments is None:
                 queue.queue_arguments = {}
@@ -191,8 +193,6 @@ class Queues(dict):
     def _add(self, queue):
         if queue.exchange is None or queue.exchange.name == "":
             queue.exchange = self.default_exchange
-        if not queue.routing_key:
-            queue.routing_key = self.default_routing_key
         self[queue.name] = queue
         return queue
 
