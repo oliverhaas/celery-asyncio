@@ -943,6 +943,8 @@ class test_tasks_waiting_in_the_pool(AioPoolCase):
     @pytest.mark.parametrize("revoke", [revoke_by_id, revoke_by_stamp, revoke_with_terminate, let_expire])
     @pytest.mark.parametrize("kind", ["sync", "async"])
     def test_a_task_revoked_while_it_waits_never_runs(self, kind, revoke, caplog):
+        gc.collect()
+        caplog.clear()
         name, ran, started = self._tasks(kind)
         pool = self.start_pool(sync_workers=1, loop_concurrency=1)
         self.apply(pool, name, Recorder(), args=("blocker",))
