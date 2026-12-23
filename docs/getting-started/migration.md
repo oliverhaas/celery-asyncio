@@ -411,8 +411,10 @@ await result.aget(timeout=10)
 - A cold shutdown that waits `worker_soft_shutdown_timeout` goes on as soon as
   the running tasks are done. Celery always waits the whole time
 - A task that waits for its `rate_limit` does not keep a prefetch slot, so the
-  tasks behind it run. `worker_eta_task_limit` counts it too, and
-  `inspect reserved` and `query_task` show it
+  tasks behind it run. This goes for 4 times the prefetch count of such tasks,
+  or up to `worker_eta_task_limit`, which counts them too. The ones after that
+  hold up other tasks, as in Celery. `inspect reserved` and `query_task` show
+  the ones that wait
 - `control.time_limit()` applies to the tasks that start after it. In Celery the
   worker says that it has set the limits, and goes on with the old ones
 - `control.add_consumer()` makes a queue that no worker has yet as sending a task

@@ -499,7 +499,7 @@ the settings.
 | Setting | CLI flag | Default | Description |
 |---------|----------|---------|-------------|
 | `worker_prefetch_multiplier` | `--prefetch-multiplier` | 4 | Multiplied by the concurrency to get the prefetch count the worker asks the transport for |
-| `worker_eta_task_limit` | | None | The most messages the worker holds unacknowledged, tasks that wait for their `eta`, `countdown` or `rate_limit` included; `None` for no limit |
+| `worker_eta_task_limit` | | None | The most messages the worker holds unacknowledged, tasks that wait for their `eta`, `countdown` or `rate_limit` included. `None` for no limit on tasks with an `eta` or `countdown`, and 4 times the prefetch count for tasks that wait for their `rate_limit` |
 | `worker_enable_prefetch_count_reduction` | | True | After a connection loss, reconnect with a prefetch count reduced by the number of tasks still running |
 
 The prefetch count caps how many messages the worker holds unacknowledged. On
@@ -516,12 +516,28 @@ pool idle. The count follows the pool's slots unless `-c` is set, so only a
 can cause it: with `-c 1` the worker runs 4 tasks at a time, although the banner
 shows the 11 slots of the pool.
 
-A task that waits for its `eta`, `countdown` or `rate_limit` holds no slot: the
-worker raises the count by one for it, so the tasks behind it still run. The
-worker therefore takes such tasks without a limit, and a long queue of them ends
-up in its memory. `worker_eta_task_limit` caps the count, and with it the tasks
-the worker holds in all. At the cap, waiting tasks do keep the others back. A
-task with a `rate_limit` and a `countdown` starts at the later of the two times.
+A task that waits for its `eta` or `countdown` holds no slot: the worker raises
+the count by one for it, so the tasks behind it still run. The worker therefore
+takes such tasks without a limit, and a long queue of them ends up in its memory.
+
+A task that waits for its `rate_limit` holds no slot either, but only for 4
+times the prefetch count of them, 176 in a worker with the default pool. The
+ones after that keep their slots, and can hold up the other tasks until the rate
+lets them go. The worker then logs a warning. Give such tasks a queue and a
+worker of their own, or raise the number with `worker_eta_task_limit`. A task
+with a `rate_limit` and a `countdown` starts at the later of the two times.
+
+`worker_eta_task_limit` caps the count, and with it the tasks the worker holds in
+all. The 4 times do not apply then. At the cap, waiting tasks do keep the others
+back. A high number has a price for tasks with a `rate_limit`:
+
+- No other worker gets the tasks that this one holds, so more workers do not
+  help with them.
+- RabbitMQ takes a message back that stays unacknowledged for longer than its
+  `consumer_timeout`, 30 minutes by default. Do not let the worker hold more
+  tasks than the rate lets go in that time.
+- The tasks take memory, and the worker needs longer to stop, because it gives
+  them back first.
 
 With `worker_enable_prefetch_count_reduction` on, a worker that reconnects
 while N tasks are still running comes back with the count lowered by one

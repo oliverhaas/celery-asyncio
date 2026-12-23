@@ -141,6 +141,12 @@ Task %s cannot be acknowledged after a connection loss since late acknowledgemen
 Terminating it instead.
 """
 
+LIMITED_TASKS_KEEP_SLOTS = """
+%d tasks wait for their rate limit, the most this worker sets aside: %d times its prefetch count. The ones that come
+after them keep their prefetch slots, so they can hold up other tasks. Give the rate-limited tasks a queue and a worker
+of their own, or set worker_eta_task_limit to the number of tasks that this worker may hold.
+"""
+
 CANCEL_TASKS_BY_DEFAULT = """
 The connection to the broker is gone, so the running tasks with late acknowledgement cannot be acknowledged.
 The broker delivers them again, and they may run twice, because this worker lets them finish. To have them
@@ -207,6 +213,11 @@ class Consumer:
     #: to broker. Will be reset to 0 once successful
     broker_connection_retry_attempt = 0
 
+    #: How many rate-limited tasks may wait without a prefetch slot, as a multiple of the prefetch
+    #: count. A worker that takes them all leaves none to a second worker.
+    limited_tasks_multiplier = 4
+    _warned_of_limited_tasks = False
+
     #: Whether a flush of the buffered task events is already scheduled.
     _events_flush_pending = False
 
@@ -266,6 +277,8 @@ class Consumer:
         self._limit_order = 0
         #: The pending timer entry of each rate limit bucket that waits for tokens.
         self._limit_timers = {}
+        #: How many tasks wait for their rate limit, and by how much the prefetch count is raised for them.
+        self._limited_count = self._limited_raise = 0
         self.on_task_request = on_task_request
         self.on_task_message = set()
         self.amqheartbeat_rate = self.app.conf.broker_heartbeat_checkrate
@@ -311,7 +324,7 @@ class Consumer:
     def _limit_move_to_pool(self, request):
         task_reserved(request)
         self.on_task_request(request)
-        self.qos.decrement_eventually()
+        self._count_limited(-1)
 
     def _schedule_bucket_request(self, bucket):
         while True:
@@ -342,14 +355,31 @@ class Consumer:
         self._schedule_bucket_request(bucket)
 
     def _limit_task(self, request, bucket, tokens):
-        # It waits like a task with an ETA, and leaves its prefetch slot to the other tasks.
-        self.qos.increment_eventually()
+        self._count_limited(1)
         task_limited(request)
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
     def _limit_post_eta(self, request, bucket, tokens):
+        self.qos.decrement_eventually()  # raised for its ETA
+        self._count_limited(1)
         return self._limit_again(request, tokens)
+
+    def _count_limited(self, change):
+        """Leave the prefetch slots of the rate-limited tasks that wait to other tasks, up to a number of them."""
+        self._limited_count = raise_by = self._limited_count + change
+        most = self.limited_tasks_multiplier * self.max_prefetch_count
+        # worker_eta_task_limit takes the place of this number, and the prefetch count itself keeps to it.
+        if most and raise_by > most and not self.app.conf.worker_eta_task_limit:
+            raise_by = most
+            if not self._warned_of_limited_tasks:
+                self._warned_of_limited_tasks = True
+                warn(LIMITED_TASKS_KEEP_SLOTS, most, self.limited_tasks_multiplier)
+        if raise_by > self._limited_raise:
+            self.qos.increment_eventually(raise_by - self._limited_raise)
+        elif raise_by < self._limited_raise:
+            self.qos.decrement_eventually(self._limited_raise - raise_by)
+        self._limited_raise = raise_by
 
     def _limit_again(self, request, tokens):
         """Set a task aside by the rate its type has now, which may have changed since it came."""
@@ -548,6 +578,7 @@ class Consumer:
         # The buckets are empty and their timers are cancelled above, so
         # a bucket that waits on the next connection must get a timer again.
         self._limit_timers.clear()
+        self._limited_count = self._limited_raise = 0
         with state._lock:
             # Active requests are still executing. Dropping them loses the
             # `requests` entry that revoke/terminate looks up by id and makes

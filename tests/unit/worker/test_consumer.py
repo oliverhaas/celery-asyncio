@@ -349,15 +349,17 @@ class test_Consumer(ConsumerTestCase):
         return Request(self.TaskMessage(self.add.name, id=name, args=(1, 1)), app=self.app, task=self.add)
 
     @pytest.mark.parametrize(
-        ("limit", "while_waiting", "after"), [(None, 6, 2), (4, 4, 2), (1, 1, 1)], ids=["no limit", "limit", "below"]
+        ("limit", "tasks", "while_waiting", "after"),
+        [(None, 5, 6, 2), (None, 20, 10, 2), (12, 20, 12, 2), (4, 5, 4, 2), (1, 5, 1, 1)],
+        ids=["few", "many", "higher limit", "limit", "limit below the prefetch count"],
     )
-    async def test_a_rate_limited_task_leaves_its_prefetch_slot_to_the_others(self, limit, while_waiting, after):
+    async def test_a_rate_limited_task_leaves_its_prefetch_slot_to_the_others(self, limit, tasks, while_waiting, after):
         self.app.conf.worker_eta_task_limit = limit
         c = self.get_consumer(initial_prefetch_count=2)
         c.app.amqp.TaskConsumer = Mock(name="TaskConsumer", return_value=Mock(qos=AsyncMock()))
         await Tasks(c).start(c)
         bucket = c.task_buckets[self.add.name] = TokenBucket(1.0, capacity=1)
-        requests = [self.limited(c, f"id-{n}") for n in range(5)]
+        requests = [self.limited(c, f"id-{n}") for n in range(tasks)]
 
         for request in requests:
             c._limit_task(request, bucket, 1)
@@ -371,23 +373,56 @@ class test_Consumer(ConsumerTestCase):
         assert c.on_task_request.call_args_list == [call(request) for request in requests]
         assert c.qos.value == after
 
-    def test_a_task_past_its_eta_keeps_its_place_until_its_rate_limit_lets_it_run(self):
-        c = self.get_consumer()
+    def consumer_with_waiting_tasks(self, waiting, **kwargs):
+        c = self.get_consumer(**kwargs)
         c.qos = QoS(AsyncMock(), 2)
         bucket = c.task_buckets[self.add.name] = TokenBucket(1.0, capacity=1)
         bucket.can_consume = Mock(return_value=False)
+        for n in range(waiting):
+            c._limit_task(self.limited(c, f"id-{n}"), bucket, 1)
+        return c, bucket
+
+    def test_the_next_waiting_task_takes_over_the_place_of_one_that_starts(self):
+        c, bucket = self.consumer_with_waiting_tasks(11)
+
+        values = []
+        for _ in range(11):
+            bucket.can_consume.side_effect = [True, False]
+            c._on_bucket_wakeup(bucket)
+            values.append(c.qos.value)
+
+        assert values == [10, 10, 10, 9, 8, 7, 6, 5, 4, 3, 2]
+
+    @pytest.mark.parametrize(("waiting", "value"), [(0, 3), (8, 10)], ids=["none", "as many as may wait"])
+    def test_a_task_past_its_eta_waits_as_a_rate_limited_one(self, waiting, value):
+        c, bucket = self.consumer_with_waiting_tasks(waiting)
         c.qos.increment_eventually()
 
         c._limit_post_eta(self.limited(c), bucket, 1)
 
-        assert c.qos.value == 3
+        assert c.qos.value == value
         c.on_task_request.assert_not_called()
 
         bucket.can_consume.return_value = True
         c._on_bucket_wakeup(bucket)
 
         assert c.qos.value == 2
-        c.on_task_request.assert_called_once()
+        assert c.on_task_request.call_count == waiting + 1
+
+    def test_the_tasks_of_a_lost_connection_no_longer_count(self):
+        c, _ = self.consumer_with_waiting_tasks(20)
+
+        c.on_close()
+        c.qos = QoS(AsyncMock(), 2)
+        c._limit_task(self.limited(c), c.task_buckets[self.add.name], 1)
+
+        assert c.qos.value == 3
+
+    @pytest.mark.parametrize(("multiplier", "warnings"), [(1, 1), (0, 0)], ids=["prefetch count", "no prefetch count"])
+    def test_one_warning_when_waiting_tasks_begin_to_hold_up_others(self, multiplier, warnings, caplog):
+        self.consumer_with_waiting_tasks(20, prefetch_multiplier=multiplier)
+
+        assert caplog.text.count("worker_eta_task_limit") == warnings
 
     @pytest.mark.parametrize("rate_limit", ["1000/s", None])
     def test_a_new_rate_limit_reaches_the_tasks_that_wait_for_the_old_one(self, rate_limit):
@@ -396,7 +431,7 @@ class test_Consumer(ConsumerTestCase):
         c.qos = QoS(AsyncMock(), 2)
         c.timer = Timer()
         old = c.task_buckets[self.add.name]
-        for n in range(3):
+        for n in range(12):
             c._limit_task(self.limited(c, f"id-{n}"), old, 1)
         c.timer.call_after(0, c._limit_post_eta, (self.limited(c, "with an eta"), old, 1))
         c.qos.increment_eventually()
@@ -404,12 +439,12 @@ class test_Consumer(ConsumerTestCase):
         self.add.rate_limit = rate_limit
         c.reset_rate_limits()
         end = monotonic() + 10
-        while c.on_task_request.call_count < 4 and monotonic() < end:
+        while c.on_task_request.call_count < 13 and monotonic() < end:
             _, entry = next(c.timer)
             if entry:
                 c.timer.apply_entry(entry)
 
-        assert c.on_task_request.call_count == 4
+        assert c.on_task_request.call_count == 13
         assert c.qos.value == 2
         assert not c.timer.queue
 
