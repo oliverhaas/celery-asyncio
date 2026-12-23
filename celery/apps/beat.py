@@ -101,6 +101,8 @@ class Beat:
         )
 
     def start_scheduler(self) -> None:
+        # A schedule that was read from a file knows no app and asks the current one for the time zone.
+        self.app.set_current()
         if self.pidfile:
             platforms.create_pidlock(self.pidfile)
         service = self.Service(

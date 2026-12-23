@@ -378,6 +378,8 @@ await result.aget(timeout=10)
   beat of Celery waits only for its first connection, and later loses such a run. It
   also ends after `broker_connection_max_retries` attempts, which ours does not. See
   [Beat](../user-guide/configuration.md#beat)
+- A stored schedule that cannot be loaded, for example because a schedule class was
+  renamed, is created again from `beat_schedule`. The beat of Celery fails at each start
 
 ### Messages, workers and commands
 

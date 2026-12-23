@@ -5,17 +5,20 @@ import errno
 import heapq
 import operator
 import pickle
+import sys
 import threading
 import time
 import warnings
 from datetime import UTC, datetime, timedelta
 from pickle import dumps, loads
+from types import ModuleType
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from celery import __version__, beat, uuid
+from celery.apps.beat import Beat
 from celery.beat import BeatLazyFunc, event_t
 from celery.schedules import crontab, schedule, solar
 from celery.utils.nodenames import gethostname
@@ -1215,6 +1218,45 @@ class test_PersistentScheduler:
         s._store.__setitem__.assert_called_with("entries", {})
         warning.assert_called_once()
         assert isinstance(warning.call_args[0][1], ValueError)
+
+    @pytest.mark.parametrize("gone", ["module", "class"])
+    def test_stored_entries_whose_schedule_class_is_gone_are_created_again(self, gone, tmp_path, monkeypatch):
+        module = ModuleType("schedules_of_the_project")
+        module.Weekdays = type("Weekdays", (schedule,), {"__module__": module.__name__})
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        filename = str(tmp_path / "schedule")
+        self.app.set_current()
+        self.app.conf.beat_schedule = {"every": {"task": "t", "schedule": module.Weekdays(10, app=self.app)}}
+        beat.PersistentScheduler(app=self.app, schedule_filename=filename).close()
+
+        if gone == "module":
+            monkeypatch.delitem(sys.modules, module.__name__)
+        else:
+            del module.Weekdays
+        self.app.conf.beat_schedule = {"every": {"task": "t", "schedule": 20}}
+        scheduler = beat.PersistentScheduler(app=self.app, schedule_filename=filename)
+        try:
+            assert scheduler.schedule["every"].schedule.run_every == timedelta(seconds=20)
+        finally:
+            scheduler.close()
+
+    def test_a_stored_crontab_runs_in_the_time_zone_of_the_app_of_beat(self, tmp_path):
+        self.app.conf.timezone = "Asia/Kolkata"
+        self.app.conf.beat_schedule = {"nightly": {"task": "t", "schedule": crontab(hour=3, minute=0)}}
+        self.Celery("other", set_as_current=True)
+        zones = []
+
+        class Service(beat.Service):
+            def start(self):
+                zones.append(self.scheduler.schedule["nightly"].schedule.tz)
+                self.scheduler.close()
+
+        program = Beat(app=self.app, schedule=str(tmp_path / "schedule"), socket_timeout=None, quiet=True)
+        program.Service = Service
+        with patch.object(Beat, "setup_logging"), patch.object(Beat, "install_sync_handler"):
+            program.start_scheduler()
+
+        assert zones == [ZoneInfo("Asia/Kolkata")]
 
     def test_create_schedule_missing_entries_not_logged(self):
         s = create_persistent_scheduler()[0](app=self.app, schedule_filename="schedule")

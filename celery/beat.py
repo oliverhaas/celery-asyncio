@@ -708,10 +708,10 @@ class PersistentScheduler(Scheduler):
         for _ in (1, 2):
             try:
                 self._store["entries"]
-            except (KeyError, UnicodeDecodeError, TypeError, UnpicklingError, ValueError) as exc:
-                # A new schedule db, or stored entries that no longer load,
-                # such as a crontab for a date that never occurs.
-                if isinstance(exc, ValueError):
+            except Exception as exc:
+                # A new schedule db, or stored entries that no longer load, such as a
+                # schedule whose class was renamed or a crontab for a date that never occurs.
+                if not isinstance(exc, KeyError):
                     warning("DB Reset: Cannot load the stored entries, recreating them from beat_schedule: %r", exc)
                 try:
                     self._store["entries"] = {}
