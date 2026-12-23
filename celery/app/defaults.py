@@ -94,6 +94,7 @@ NAMESPACES = Namespace(
         write_url=Option(None, type="string"),
         transport=Option(type="string"),
         transport_options=Option({}, type="dict"),
+        failover_strategy=Option(None, type="string"),
         connection_timeout=Option(4, type="float"),
         connection_retry=Option(True, type="bool"),
         connection_retry_on_startup=Option(None, type="bool"),
@@ -383,7 +384,6 @@ _REMOVED_NAMESPACES = Namespace(
         _NO_SIGNING, "cert_store", "certificate", "digest", "key", "key_password", __old__=old_ns("celery_security")
     ),
     broker={
-        **_removed("the servers in `broker_url` are tried in their order; remove it", "failover_strategy"),
         **_removed("each event loop has one connection to publish on; remove it", "pool_limit", "pool_acquire_timeout"),
         **_removed(
             "the worker holds a task with an ETA itself; remove it",

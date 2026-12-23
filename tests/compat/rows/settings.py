@@ -688,6 +688,24 @@ def timeout_of_the_connection(app):
     return getattr(app.connection_for_write(), "connect_timeout", "no such attribute")
 
 
+def last_one_next(urls):
+    """Order brokers from the last to the first; the first item is skipped, because it is the broker in use."""
+    return iter([urls[0], *reversed(urls)])
+
+
+@effect(
+    "next brokers after a failure",
+    given={"broker_url": ["amqp://a//", "amqp://b//", "amqp://c//"]},
+    broker_failover_strategy=["round-robin", last_one_next],
+)
+def next_brokers(app):
+    connection, hosts = app.connection_for_write(), []
+    for _ in range(3):
+        connection.maybe_switch_next()
+        hosts.append(urlsplit(connection.as_uri()).hostname)
+    return hosts
+
+
 @effect("connection to the broker", given={"broker_url": "amqp://h//"}, broker_use_ssl=[True, {"keyfile": "/k"}])
 @effect("connection to Redis", given={"broker_url": "redis://h/1"}, broker_use_ssl=[{"ssl_cert_reqs": "required"}])
 def tls_of_the_connection(app):

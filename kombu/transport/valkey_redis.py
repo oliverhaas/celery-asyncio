@@ -2444,6 +2444,7 @@ class Transport(BaseTransport):
 
     Channel = _Channel  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
     default_port = 6379
+    connect_timeout_option = "socket_connect_timeout"
 
     driver_type = "redis"
     driver_name = "redis"

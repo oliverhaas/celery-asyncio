@@ -146,7 +146,7 @@ do instead. They have no effect:
 - `worker_detect_quorum_queues` and `worker_disable_prefetch`
 - `broker_pool_limit` and `broker_pool_acquire_timeout`. There is no producer
   pool; a connection belongs to the loop that opened it
-- `broker_failover_strategy` and `broker_native_delayed_delivery_queue_type`
+- `broker_native_delayed_delivery_queue_type`
 - `result_exchange`, `result_exchange_type` and `result_persistent`, which were
   for the `rpc` result backend
 - `security_key`, `security_key_password`, `security_certificate`,
@@ -379,6 +379,13 @@ await result.aget(timeout=10)
 - A task that raises `CancelledError` fails with a `TaskError` that names it. In
   Celery it fails with the `CancelledError`, which would cancel the task that
   awaits the result here
+- `Connection.ensure_connection()` and `Connection.connect()` are
+  coroutines. A synchronous program checks the broker with
+  `with app.connection():`
+- Several broker URLs need the same transport. Celery also takes a mix, such as
+  Redis and RabbitMQ
+- Without a broker URL, sending a task and starting a worker raise
+  `ImproperlyConfigured`. Celery uses `amqp://guest@localhost//`
 - `celery purge` has a space after `WARNING:`, and
   `beat.cron_starting_deadline=60` after `--` on the command line is read as a
   number. Celery raises a `KeyError`
@@ -448,9 +455,10 @@ These parts are not there:
 - The pools: `kombu.pools`, `kombu.connections`, `kombu.producers` and
   `Connection.Pool()`. The tasks of an event loop share one `Connection`, and an
   app opens a new one in a forked process. `kombu.pools.reset()` does nothing
-- All arguments of `Connection` but the URL and `transport_options`. The user,
-  the password, the port and the virtual host belong into the URL, `ssl` and
-  `heartbeat` into `transport_options`
+- All arguments of `Connection` but the URL, `transport_options`,
+  `connect_timeout` and `failover_strategy`. The user, the password, the port and
+  the virtual host belong into the URL, `ssl` and `heartbeat` into
+  `transport_options`
 - `Connection.ensure()`, `autoretry()`, `heartbeat_check()` and
   `get_manager()`. A `Producer` retries with `publish(retry=True)`, and the
   transports send the heartbeats

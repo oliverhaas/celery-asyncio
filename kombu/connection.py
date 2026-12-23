@@ -14,17 +14,23 @@ Example:
 """
 
 import asyncio
+import random
+from contextlib import contextmanager
 from importlib import import_module
+from itertools import cycle
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from .exceptions import InconsistencyError, OperationalError, UnroutableError
 from .log import get_logger
 from .transport.base import Transport as BaseTransport  # noqa: TC001
 from .utils.awaiting import must_await
 from .utils.eventloop import default_loop_runner
-from .utils.url import maybe_sanitize_url, url_to_parts, urlparts
+from .utils.url import maybe_sanitize_url, split_urls, url_to_parts, urlparts
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Iterator, Sequence
+
     from .entity import Queue
 
     # Aliased: the same-named methods below shadow these inside the class body,
@@ -35,7 +41,7 @@ if TYPE_CHECKING:
     from .simple import SimpleQueue as _SimpleQueue
     from .transport.base import Channel
 
-__all__ = ("Connection",)
+__all__ = ("Connection", "failover_strategies")
 
 logger = get_logger(__name__)
 
@@ -74,6 +80,34 @@ def _get_transport_class(scheme: str) -> type[BaseTransport]:
     return TRANSPORT_REGISTRY[scheme]
 
 
+type _FailoverStrategy = Callable[[list[str]], Iterator[str]]
+
+
+def _shuffle(urls: list[str]) -> Iterator[str]:
+    """Go round the URLs in a random order, which starts with the first one."""
+    first, *others = urls
+    random.shuffle(others)
+    return cycle([first, *others])
+
+
+#: The order to try several broker URLs in. A strategy gets the list of them and
+#: returns an iterator, of which the first URL is skipped: it is the one in use.
+failover_strategies: dict[str, _FailoverStrategy] = {
+    "round-robin": cycle,
+    "shuffle": _shuffle,
+}
+
+
+def _get_failover_strategy(strategy: str | _FailoverStrategy) -> _FailoverStrategy:
+    if not isinstance(strategy, str):
+        return strategy
+    if strategy not in failover_strategies:
+        raise ValueError(
+            f"Unknown failover strategy {strategy!r}: use a function or one of {', '.join(failover_strategies)}."
+        )
+    return failover_strategies[strategy]
+
+
 class Connection:
     """A connection to a message broker.
 
@@ -90,19 +124,38 @@ class Connection:
 
     Arguments:
         hostname: Broker URL (e.g., 'redis://localhost:6379', 'memory://').
+            Several of them, as a list or joined by ``;``, are for failover:
+            when one broker cannot be reached, the next one is tried.
 
     Keyword Arguments:
         transport_options: Additional options for the transport. Everything
             else a broker needs, credentials, virtual host, port, TLS, is
             part of the URL.
+        connect_timeout: Seconds to wait for a connection to one broker. A
+            timeout in the URL or in the transport options wins over it.
+        failover_strategy: The order to try several URLs in: 'round-robin',
+            'shuffle', or a function that gets the list of URLs and returns
+            an iterator.
     """
 
     def __init__(
         self,
-        hostname: str = "redis://localhost:6379",
+        hostname: str | Sequence[str] = "redis://localhost:6379",
         transport_options: dict | None = None,
+        connect_timeout: float | None = 5,
+        failover_strategy: str | _FailoverStrategy = "round-robin",
     ):
-        self._url = hostname
+        urls = split_urls(hostname)
+        if not urls:
+            raise ValueError(f"No broker URL given, got {hostname!r}.")
+        #: The URL in use, the only one or one of `alt`.
+        self._url = urls[0]
+        #: All broker URLs if there are several, else empty.
+        self.alt = urls if len(urls) > 1 else []
+        self.failover_strategy = failover_strategy
+        self._next_urls = _get_failover_strategy(failover_strategy)(list(urls))
+        next(self._next_urls, None)
+        self.connect_timeout = connect_timeout
         self._transport_options = transport_options or {}
         self._transport: BaseTransport | None = None
         self._default_channel: Channel | None = None
@@ -118,11 +171,16 @@ class Connection:
         self._failure: Exception | None = None
         self._closed = False
 
-        # Parse URL and validate scheme
-        parsed = urlparse(hostname)
-        self._scheme = parsed.scheme
-        # Validate by trying to get the transport class
-        _get_transport_class(self._scheme)
+        # Fails here rather than on the first use if no transport takes the scheme.
+        transports = {_get_transport_class(urlparse(url).scheme) for url in urls}
+        if len(transports) > 1:
+            # The options and the error classes are those of one transport.
+            schemes = ", ".join(dict.fromkeys(urlparse(url).scheme for url in urls))
+            raise ValueError(f"The broker URLs of one connection need the same transport, got {schemes}.")
+
+    @property
+    def _scheme(self) -> str:
+        return urlparse(self._url).scheme
 
     @property
     def transport(self) -> BaseTransport | None:
@@ -143,13 +201,17 @@ class Connection:
     async def connect(self) -> Connection:
         """Establish connection to the broker.
 
+        Tries each broker URL once, and raises the error of the last one.
         Returns self for chaining.
         """
+        await self._connect_shared()
+        return self
+
+    async def _connect_shared(self, errback: Callable[[Exception, float], None] | None = None) -> None:
         known = self._failure
         async with self._lock:
             self._share_failure(known)
-            await self._connect()
-        return self
+            await self._connect(errback)
 
     def _share_failure(self, known: Exception | None) -> None:
         """Raise the error of an attempt to connect that failed after `known`.
@@ -160,21 +222,56 @@ class Connection:
         if self._failure is not None and self._failure is not known:
             raise self._failure.with_traceback(None)
 
-    async def _connect(self) -> None:
+    async def _connect(self, errback: Callable[[Exception, float], None] | None = None) -> None:
         self._closed = False
-        if self._transport is None:
-            transport_class = _get_transport_class(self._scheme)
-            self._transport = transport_class(
-                url=self._url,
-                **self._transport_options,
-            )
-        try:
-            await self._transport.connect()
-        except Exception as exc:
-            self._failure = exc
-            raise
+        others = len(self.alt) - 1
+        while True:
+            if self._transport is None:
+                self._transport = self._transport_cls(url=self._url, **self._options_with_timeout())
+            try:
+                await self._transport.connect()
+            except Exception as exc:
+                if others <= 0 or not isinstance(exc, (*self.connection_errors, OSError)):
+                    self._failure = exc
+                    raise
+                others -= 1
+                if errback is not None:
+                    errback(exc, 0)
+                else:
+                    logger.warning("Cannot connect to %s, trying the next broker URL: %r", self.as_uri(), exc)
+                self.maybe_switch_next()
+            else:
+                break
         self._failure = None
         logger.debug("Connected to %s", self.as_uri())
+
+    def _options_with_timeout(self) -> dict[str, Any]:
+        name = getattr(self._transport_cls, "connect_timeout_option", None)
+        if name is None or self.connect_timeout is None:
+            return self._transport_options
+        return {name: self.connect_timeout, **self._transport_options}
+
+    def maybe_switch_next(self) -> None:
+        """Use the next broker URL from now on, if there are several. Does not reconnect."""
+        if self.alt:
+            self._url = next(self._next_urls, self._url)
+            self._transport = self._default_channel = None
+
+    @contextmanager
+    def _reraise_as_library_errors(self) -> Generator[None]:
+        """Raise :exc:`OperationalError` for what the driver raises when the broker fails.
+
+        The driver's own error is the ``__cause__``. What a working broker answers
+        each time, such as a refused operation, stays as it is, as in Celery.
+        """
+        refused = getattr(self._transport_cls, "refused_errors", ())
+        failed: tuple[type[Exception], ...] = (*self.connection_errors, *self.channel_errors, OSError)
+        try:
+            yield
+        except (OperationalError, InconsistencyError, UnroutableError, *refused):
+            raise
+        except failed as exc:
+            raise OperationalError(f"{self.as_uri()}: {str(exc) or type(exc).__name__}") from exc
 
     @must_await
     async def close(self) -> None:
@@ -387,8 +484,10 @@ class Connection:
         Will reconnect if connection is lost.
 
         Args:
-            errback: Optional callback called on each retry with (exc, interval).
-            max_retries: Maximum number of retries (None = unlimited).
+            errback: Optional callback called on each failure with (exc, interval),
+                where the interval is 0 if there is another broker URL to try.
+            max_retries: Maximum number of retries (None = unlimited). One try
+                goes over all broker URLs.
             interval_start: Initial retry interval.
             interval_step: Interval increase per retry.
             interval_max: Maximum retry interval.
@@ -396,7 +495,15 @@ class Connection:
 
         Returns:
             self
+
+        Raises:
+            kombu.exceptions.OperationalError: No broker answered in `max_retries` retries.
         """
+        with self._reraise_as_library_errors():
+            await self._ensure_connection(errback, max_retries, interval_start, interval_step, interval_max, callback)
+        return self
+
+    async def _ensure_connection(self, errback, max_retries, interval_start, interval_step, interval_max, callback):
         retries = 0
         interval = min(interval_start, interval_max)
 
@@ -406,8 +513,7 @@ class Connection:
 
         while True:
             try:
-                await self.connect()
-                return self
+                return await self._connect_shared(errback)
             except recoverable as exc:
                 if max_retries is not None and retries >= max_retries:
                     raise
@@ -442,10 +548,17 @@ class Connection:
             A new Connection instance.
         """
         return Connection(
-            hostname=kwargs.pop("hostname", self._url),
+            hostname=kwargs.pop("hostname", self._urls_from_current()),
             transport_options=kwargs.pop("transport_options", self._transport_options.copy()),
+            connect_timeout=kwargs.pop("connect_timeout", self.connect_timeout),
+            failover_strategy=kwargs.pop("failover_strategy", self.failover_strategy),
             **kwargs,
         )
+
+    def _urls_from_current(self) -> list[str]:
+        """All broker URLs, the one in use first."""
+        current = self.alt.index(self._url) if self._url in self.alt else 0
+        return [*self.alt[current:], *self.alt[:current]] or [self._url]
 
     @must_await
     async def release(self) -> None:
@@ -470,7 +583,8 @@ class Connection:
         """Sync context manager entry (for compatibility with sync code like Flower)."""
         # Shared loop, not a throwaway one: a transport belongs to the loop that
         # opened it, and __exit__ has to reach that same loop.
-        default_loop_runner().run_from_any_thread(self.connect())
+        with self._reraise_as_library_errors():
+            default_loop_runner().run_from_any_thread(self.connect())
         return self
 
     def __exit__(
@@ -632,6 +746,9 @@ class Connection:
             "uri": self.as_uri(),
             "driver_type": transport.driver_type if transport else self._scheme,
             "driver_name": transport.driver_name if transport else self._scheme,
+            "connect_timeout": self.connect_timeout,
+            "alternates": [maybe_sanitize_url(url) for url in self.alt],
+            "failover_strategy": self.failover_strategy if isinstance(self.failover_strategy, str) else "custom",
         }
 
     def supports_exchange_type(self, exchange_type: str) -> bool:

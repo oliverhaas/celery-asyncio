@@ -381,6 +381,9 @@ class Transport(ABC):
     #: ownership, so callers can catch it unconditionally.
     resource_locked_errors: tuple[type[Exception], ...] = ()
 
+    #: The transport option that limits how long a connect takes, None without one.
+    connect_timeout_option: str | None = None
+
     #: Type of driver (e.g., 'redis', 'memory', 'amqp')
     driver_type: str = "N/A"
 

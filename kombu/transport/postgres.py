@@ -1081,6 +1081,7 @@ class Transport(BaseTransport):
 
     Channel = _Channel
     default_port = 5432
+    connect_timeout_option = "connect_timeout"
 
     driver_type = "postgresql"
     driver_name = "psycopg"

@@ -13,7 +13,7 @@ from copy import deepcopy
 from types import ModuleType
 from urllib.parse import urlsplit
 
-from kombu.utils.url import _NEXT_URL, as_url, maybe_sanitize_url, safequote, url_to_parts
+from kombu.utils.url import as_url, maybe_sanitize_url, safequote, url_to_parts
 
 from celery.exceptions import CeleryWarning, ImproperlyConfigured
 from celery.platforms import pyimplementation
@@ -84,11 +84,6 @@ celery-asyncio does not have these settings of Celery, they do nothing:
 {settings}
 
 See "Removed settings" in the migration guide."""
-
-E_SEVERAL_BROKERS = """\
-`broker_use_ssl`, `broker_user`, `broker_password` and the like cannot be used with several broker URLs. \
-Write the login and the TLS into each URL, such as `amqps://user:password@host/vhost`.\
-"""
 
 E_TLS_NOT_SUPPORTED = """\
 `broker_use_ssl` works for RabbitMQ, Redis and Valkey, not for {url}\
@@ -372,25 +367,14 @@ def warn_removed_settings(conf):
 def complete_broker_url(url, conf):
     """Return `url` with what only the settings say about the broker, and the transport options for its TLS.
 
-    The URL wins over the settings. In Celery ``broker_transport`` wins over the URL.
+    Takes one URL. It wins over the settings. In Celery ``broker_transport`` wins over the URL.
     """
-    if not url:
-        return url, {}
     use_ssl, method = conf.broker_use_ssl, (conf.broker_login_method or "PLAIN").upper()
     login = (conf.broker_user, conf.broker_password, conf.broker_port, conf.broker_vhost)
-    is_complete = not (use_ssl or method != "PLAIN" or any(login))
-    urls = [part for text in ([url] if isinstance(url, str) else url) for part in _NEXT_URL.split(text)]
-    if len(urls) > 1:
-        # The others would be used without the login, and without TLS.
-        if not is_complete:
-            raise ImproperlyConfigured(E_SEVERAL_BROKERS)
-        return url, {}
-
-    [url] = urls
     if "://" not in url:
         url = f"{conf.broker_transport or 'amqp'}://{url}"
     scheme, _, rest = url.partition("://")
-    if scheme in {"memory", "filesystem"} or is_complete:
+    if scheme in {"memory", "filesystem"} or not (use_ssl or method != "PLAIN" or any(login)):
         return url, {}
 
     options = {}

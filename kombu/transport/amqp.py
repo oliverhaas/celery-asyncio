@@ -1296,6 +1296,7 @@ class Transport(BaseTransport):
 
     Channel = _Channel  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
     default_port = 5672
+    connect_timeout_option = "connection_timeout"
 
     driver_type = "amqp"
     driver_name = "aio-pika"
@@ -1374,9 +1375,8 @@ class Transport(BaseTransport):
         if "heartbeat" in self._options:
             query["heartbeat"] = str(self._options["heartbeat"])
         if "connection_timeout" in self._options:
-            timeout = self._options["connection_timeout"]
-            query["timeout"] = str(timeout)
-            kwargs["timeout"] = float(timeout)
+            query.setdefault("timeout", str(self._options["connection_timeout"]))
+            kwargs["timeout"] = float(query["timeout"])
 
         ssl_options = self._options.get("ssl")
         if ssl_options:

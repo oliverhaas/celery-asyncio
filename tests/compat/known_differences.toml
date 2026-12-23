@@ -232,10 +232,11 @@ celery.app.base.Celery.{broker_connection,connection,connection_for_read,
     connection_for_write}: no longer takes **kwargs
 celery.app.base.Celery.{broker_connection,connection}: parameters userid, password, virtual_host, port, ssl, connect_timeout, transport, login_method, failover_strategy gone
 kombu.connection.Connection.__init__: no longer takes **kwargs
-kombu.connection.Connection.__init__: parameters userid, password, virtual_host, port, insist, ssl, transport, connect_timeout, login_method, uri_prefix, heartbeat, failover_strategy, alternates, credential_provider gone
+kombu.connection.Connection.__init__: parameters userid, password, virtual_host, port, insist, ssl, transport, login_method, uri_prefix, heartbeat, alternates, credential_provider gone
+kombu.connection.Connection.__init__: positional order: self, hostname, userid, password, virtual_host, port, insist, ssl, transport, connect_timeout, transport_options, login_method, uri_prefix, heartbeat, failover_strategy, alternates, credential_provider -> self, hostname, transport_options, connect_timeout, failover_strategy
 '''
 settings = '''
-{broker_failover_strategy,broker_native_delayed_delivery_queue_type,broker_pool_limit}: gone
+{broker_native_delayed_delivery_queue_type,broker_pool_limit}: gone
 '''
 
 [[difference]]
@@ -738,25 +739,6 @@ what results can do [a result] then, on_ready again: 2 -> 4
 '''
 
 [[difference]]
-cause = "Several broker URLs"
-kind = "bug"
-reason = "A list or a text with ; is not taken apart, so the worker uses the wrong broker or fails (S3 of the compatibility report)."
-behaviour = '''
-broker_url, connection to the broker ['amqp://a//;amqp://b//'] read: amqp://a:5672/ -> amqp://a:5672/;amqp://b
-broker_url, connection to the broker ['amqp://a//;amqp://b//'] write: amqp://a:5672/ -> amqp://a:5672/;amqp://b
-broker_url, connection to the broker [list('amqp://a//', 'amqp://b//')]: {'read': 'amqp://a:5672/', 'write': 'amqp://a:5672/'} -> raises AttributeError
-'''
-
-[[difference]]
-cause = "broker_connection_timeout has no effect"
-kind = "bug"
-reason = "Nothing reads the setting, so a broker that does not answer blocks for as long as the network does."
-behaviour = '''
-broker_connection_timeout, connection to the broker [1.5]: 1.5 -> no such attribute
-broker_connection_timeout, connection to the broker [not set]: 4 -> no such attribute
-'''
-
-[[difference]]
 cause = "worker_enable_soft_shutdown_on_idle has no effect"
 kind = "bug"
 reason = "The configuration page describes it, but an idle worker does not wait."
@@ -782,8 +764,8 @@ replies to app.control.inspect() [active_queues] compat no_declare: None -> Fals
 replies to app.control.inspect() [active_queues] compat {binding_arguments,consumer_arguments,queue_arguments}: None -> {}
 replies to app.control.inspect() [query_task] later scheduled delivery_info priority: 0 -> None
 replies to app.control.inspect() [scheduled] later request delivery_info priority: 0 -> None
-replies to app.control.inspect() [stats] broker {alternates,connect_timeout,credential_provider,failover_strategy,insist,
-    login_method,transport_options,uri_prefix}: gone
+replies to app.control.inspect() [stats] broker {credential_provider,insist,login_method,transport_options,
+    uri_prefix}: gone
 replies to app.control.inspect() [stats] broker {driver_name,driver_type,uri}: new, str
 replies to app.control.inspect() [stats] broker is_connected: new, bool
 '''
@@ -791,10 +773,10 @@ replies to app.control.inspect() [stats] broker is_connected: new, bool
 [[difference]]
 cause = "A broker URL has no default"
 kind = "undecided"
-reason = "Classic falls back to amqp:// and to localhost. Here an app without a broker URL and without broker_host raises ValueError, and the docs do not say so."
+reason = "Classic falls back to amqp:// and to localhost. Here an app without a broker URL and without broker_host raises ImproperlyConfigured, as the migration page says."
 behaviour = '''
-broker_host, connection to the broker [not set]: amqp://localhost:5672/ -> raises ValueError
-broker_url, connection to the broker [not set]: {'read': 'amqp://localhost:5672/', 'write': 'amqp://localhost:5672/'} -> raises ValueError
+broker_host, connection to the broker [not set]: amqp://localhost:5672/ -> raises ImproperlyConfigured
+broker_url, connection to the broker [not set]: {'read': 'amqp://localhost:5672/', 'write': 'amqp://localhost:5672/'} -> raises ImproperlyConfigured
 '''
 
 [[difference]]
@@ -856,15 +838,15 @@ kombu.connection.Connection.SimpleBuffer: parameters no_ack, queue_opts, queue_a
 kombu.connection.Connection.__init__: default of hostname: 'localhost' -> 'redis://localhost:6379'
 kombu.connection.Connection.as_uri: parameter getfields gone
 kombu.connection.Connection.default_channel: property -> method
-kombu.connection.Connection.{ChannelPool,Pool,__copy__,__reduce__,alt,autoretry,collect,
-    completes_cycle,connect_timeout,connection,create_transport,credential_provider,cycle,declared_entities,ensure,
-    failover_strategies,failover_strategy,get_heartbeat_interval,get_manager,get_transport_cls,
-    heartbeat_check,insist,login_method,manager,maybe_close_channel,maybe_switch_next,recoverable_channel_errors,
+kombu.connection.Connection.{ChannelPool,Pool,__copy__,__reduce__,autoretry,collect,
+    completes_cycle,connection,create_transport,credential_provider,cycle,declared_entities,ensure,
+    failover_strategies,get_heartbeat_interval,get_manager,get_transport_cls,
+    heartbeat_check,insist,login_method,manager,maybe_close_channel,recoverable_channel_errors,
     resolve_aliases,revive,supports_heartbeats,switch,uri_prefix}: gone
 kombu.connection.Connection.{Consumer,Producer,ensure_connection}: no longer takes *args
 kombu.connection.Connection.{channel_errors,connection_errors,recoverable_connection_errors}: can no longer be set
 kombu.connection.Connection.{drain_events,ensure_connection}: no longer takes **kwargs
-kombu.connection.{CERT_NONE,ChannelPool,ConnectionPool,PooledConnection,failover_strategies,is_connection,
+kombu.connection.{CERT_NONE,ChannelPool,ConnectionPool,PooledConnection,is_connection,
     maybe_channel,resolve_aliases}: gone
 '''
 

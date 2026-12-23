@@ -179,8 +179,8 @@ class Producer:
             exchange: Exchange to publish to. Uses default if not specified.
             retry: Retry the publish if the connection or the channel fails.
             retry_policy: Options for the retry: ``max_retries``,
-                ``interval_start``, ``interval_step``, ``interval_max`` and
-                ``errback``, as taken by :meth:`ensure`.
+                ``interval_start``, ``interval_step``, ``interval_max``,
+                ``errback`` and ``retry_errors``, as taken by :meth:`ensure`.
             declare: List of Exchange/Queue objects to declare before publishing.
             expiration: Message TTL in seconds.
             timeout: Seconds the broker has to take the message.
@@ -220,6 +220,7 @@ class Producer:
         interval_step: float = 2.0,
         interval_max: float = 30.0,
         errback: Callable[[Exception, float], None] | None = None,
+        retry_errors: Iterable[type[Exception]] | None = None,
     ) -> None:
         """Call `attempt` again whenever the broker breaks under it.
 
@@ -230,8 +231,18 @@ class Producer:
             interval_step: Seconds added to the wait after each retry.
             interval_max: Longest wait between two retries.
             errback: Called with (exc, interval) before each wait.
+            retry_errors: More errors to retry on, which do not reconnect.
+
+        Raises:
+            kombu.exceptions.OperationalError: The broker still fails after `max_retries` retries.
         """
-        recoverable = self._connection.connection_errors + self._connection.channel_errors
+        with self._connection._reraise_as_library_errors():
+            await self._ensure(
+                attempt, max_retries, interval_start, interval_step, interval_max, errback, tuple(retry_errors or ())
+            )
+
+    async def _ensure(self, attempt, max_retries, interval_start, interval_step, interval_max, errback, retry_errors):
+        broker_errors = self._connection.connection_errors + self._connection.channel_errors
         retries = 0
         interval = min(interval_start, interval_max)
         reconnect = False
@@ -251,7 +262,7 @@ class Producer:
                 return
             except UnroutableError:
                 raise  # the answer of a broker that works
-            except recoverable as exc:
+            except (*retry_errors, *broker_errors) as exc:
                 if max_retries is not None and retries >= max_retries:
                     raise
 
@@ -263,7 +274,7 @@ class Producer:
 
                 retries += 1
                 interval = min(interval + interval_step, interval_max)
-                reconnect = True
+                reconnect = not isinstance(exc, retry_errors)
 
     async def revive(self) -> None:
         """Reconnect and start over on a new channel.

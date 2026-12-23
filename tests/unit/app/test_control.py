@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -222,7 +222,7 @@ class test_Control_broadcast:
         mailbox.return_value = bound
         self.app.control.mailbox = mailbox
         # connection_for_write returns an async-capable mock
-        conn = Mock(name="conn")
+        conn = MagicMock(name="conn")
         conn.is_connected = False
         conn.connect = AsyncMock()
         conn.close = AsyncMock()
@@ -287,7 +287,7 @@ class test_Control:
         consumer_mock.purge = AsyncMock(return_value=0)
         consumer_mock.close = AsyncMock()
         self.app.amqp.TaskConsumer = Mock(name="TaskConsumer", return_value=consumer_mock)
-        conn = Mock(name="conn")
+        conn = MagicMock(name="conn")
         conn.is_connected = False
         conn.connect = AsyncMock()
         conn.close = AsyncMock()
@@ -618,7 +618,7 @@ class test_async_commands:
         consumer.purge = AsyncMock(return_value=3)
         consumer.close = AsyncMock()
         self.app.amqp.TaskConsumer = Mock(name="TaskConsumer", return_value=consumer)
-        conn = Mock(name="conn")
+        conn = MagicMock(name="conn")
         conn.is_connected = False
         conn.connect = AsyncMock()
         conn.close = AsyncMock()

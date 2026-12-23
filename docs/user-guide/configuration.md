@@ -55,6 +55,53 @@ be in the URL, such as `?sslmode=verify-full`.
 The certificate has to be for the host in the URL. `valkeys://` checks this only
 with `"ssl_check_hostname": True`, or `?ssl_check_hostname=True` in the URL.
 
+### Several brokers
+
+A list of URLs, or one text that joins them with `;`, is for failover. It works
+in `broker_url`, `broker_read_url`, `broker_write_url` and `Celery(broker=...)`:
+
+```python
+app.conf.broker_url = ["redis://a:6379/1", "redis://b:6379/1"]
+```
+
+Workers and publishers use the first broker. When it cannot be reached, they
+move to the next one, and after the last one they start again with the first.
+A publisher stays with a broker that works. A worker that loses its broker, and
+a program that starts, try the first URL first. The tasks that wait in a broker
+stay there until a worker connects to it again. All URLs need the same
+transport. The settings for [login and TLS](#login-and-tls) apply to each URL.
+
+`broker_failover_strategy` decides the order: `"round-robin"` (the default),
+`"shuffle"`, or a function that takes the list of URLs and returns an iterator.
+The first item of the iterator is skipped, because it is the broker in use.
+
+### When the broker cannot be reached
+
+`broker_connection_timeout` (4) is the number of seconds to wait for a
+connection to one broker. A timeout in the URL or in
+`broker_transport_options` wins over it: `socket_connect_timeout` for Valkey and
+Redis, `connection_timeout` for RabbitMQ, `connect_timeout` for PostgreSQL.
+
+`delay()` tries again as `task_publish_retry_policy` says, and then raises
+`kombu.exceptions.OperationalError`, which is also `task.OperationalError`:
+
+```python
+try:
+    add.delay(2, 2)
+except add.OperationalError as exc:
+    ...  # exc.__cause__ is the error of the driver
+```
+
+`app.connection()` does not connect by itself. To check that the broker answers,
+use one of these. Both raise the `OperationalError` if it does not:
+
+```python
+with app.connection():
+    ...
+
+await app.connection().ensure_connection(max_retries=1)
+```
+
 ### PostgreSQL
 
 A project that already runs PostgreSQL can use it as the broker and run no
@@ -97,7 +144,7 @@ died come back.
 | `delivery_limit` | 20 | Deliveries after which a message is dropped, a positive integer; `None` for no limit |
 | `broadcast_ttl` | 60 | Seconds a fanout message is kept for a listener that reconnects |
 | `pool_min_size`, `pool_max_size` | 1, 10 | Size of each process's connection pool |
-| `connect_timeout` | 10 | Seconds to wait for a connection |
+| `connect_timeout` | `broker_connection_timeout` | Seconds to wait for a connection |
 
 ```python
 app.config_from_object({

@@ -7,6 +7,7 @@ import pytest
 from kombu import Connection, Queue
 from kombu.exceptions import ConnectionError, UnroutableError
 from kombu.mixins import ConsumerMixin
+from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.json import dumps as json_dumps
 
 
@@ -36,21 +37,19 @@ def _instant_sleep(monkeypatch):
 
 class test_ConsumerMixin:
     @pytest.mark.usefixtures("_instant_sleep")
-    async def test_connection_failure_reaches_on_connection_error(self):
+    async def test_connection_failure_reaches_on_connection_error(self, monkeypatch):
         conn = Connection("memory://")
         worker = Worker(conn)
         worker.create_connection = lambda: conn
         failure = OSError("broker down")
         attempts = []
-        connect = conn.connect
 
-        async def flaky_connect():
+        async def refuse_once(transport):
             if not attempts:
                 attempts.append(1)
                 raise failure
-            return await connect()
 
-        conn.connect = flaky_connect
+        monkeypatch.setattr(MemoryTransport, "connect", refuse_once)
 
         async with worker.establish_connection() as established:
             assert established is conn
@@ -58,20 +57,18 @@ class test_ConsumerMixin:
         assert worker.connection_errors == [(failure, 2.0)]
 
     @pytest.mark.usefixtures("_instant_sleep")
-    async def test_connection_failure_keeps_retrying_until_it_connects(self):
+    async def test_connection_failure_keeps_retrying_until_it_connects(self, monkeypatch):
         conn = Connection("memory://")
         worker = Worker(conn)
         worker.create_connection = lambda: conn
         attempts = []
-        connect = conn.connect
 
-        async def flaky_connect():
+        async def refuse_twice(transport):
             attempts.append(1)
             if len(attempts) < 3:
                 raise OSError(f"attempt {len(attempts)}")
-            return await connect()
 
-        conn.connect = flaky_connect
+        monkeypatch.setattr(MemoryTransport, "connect", refuse_twice)
 
         async with worker.establish_connection():
             pass

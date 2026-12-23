@@ -7,7 +7,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from kombu import Connection, Exchange, Queue
-from kombu.exceptions import ChannelError, ConnectionError, ContentDisallowed, DecodeError, UnroutableError
+from kombu.exceptions import (
+    ChannelError,
+    ConnectionError,
+    ContentDisallowed,
+    DecodeError,
+    OperationalError,
+    UnroutableError,
+)
 from kombu.message import Message
 from kombu.messaging import Consumer, Producer
 from kombu.simple import SimpleQueue
@@ -733,7 +740,7 @@ class test_Producer_retry:
 
         async with conn:
             producer = conn.Producer(auto_declare=False)
-            with pytest.raises(ConnectionError, match="attempt 3"):
+            with pytest.raises(OperationalError, match="attempt 3"):
                 await producer.publish(
                     {"a": 1},
                     routing_key="retry_q",

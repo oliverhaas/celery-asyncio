@@ -31,6 +31,7 @@ import types as _types
 from inspect import isclass as _isclass
 
 from kombu.utils.objects import cached_property
+from kombu.utils.url import split_urls
 from kombu.utils.uuid import uuid
 
 from celery import platforms, signals
@@ -158,6 +159,12 @@ a valid configuration module.
 
 Example:
     {0}="proj.celeryconfig"
+"""
+
+ERR_NO_BROKER_URL = """\
+No broker URL is configured. Set one with `Celery(broker=...)`, the setting \
+`broker_url` or the environment variable CELERY_BROKER_URL, \
+for example redis://localhost:6379/0.\
 """
 
 W_DUPLICATE_TASK_NAME = """\
@@ -1283,9 +1290,10 @@ class Celery:
             context = (connection or self.async_connection).Producer()
 
         async with context as producer:
-            if not ignore_result:
-                self.backend.on_task_call(producer, task_id)
-            await publish(producer)
+            with producer.connection._reraise_as_library_errors():
+                if not ignore_result:
+                    self.backend.on_task_call(producer, task_id)
+                await publish(producer)
 
     def _send_task_message(self, producer, name, message, task_id, ignore_result, connection=None, **options):
         """Send the prepared task message to the broker (sync wrapper).
@@ -1516,15 +1524,19 @@ class Celery:
         of use for this connection.
 
         Arguments:
-            hostname (str): Broker URL, defaults to :setting:`broker_write_url`.
-                Credentials, virtual host and port are part of it.
+            hostname (str | List[str]): Broker URL, defaults to :setting:`broker_write_url`.
+                Credentials, virtual host and port are part of it. Several URLs
+                are for failover, see :setting:`broker_failover_strategy`.
             transport_options (Dict): Transport specific options, merged over
                 :setting:`broker_transport_options`.
             heartbeat (int): Heartbeat interval in seconds (AMQP only),
                 defaults to :setting:`broker_heartbeat`.
 
         Returns:
-            kombu.Connection: the connection, not yet connected.
+            kombu.Connection: the connection, not yet connected. To check the
+                broker, use it in a `with` statement, or await its
+                `ensure_connection(max_retries=...)`: both raise
+                :exc:`kombu.exceptions.OperationalError` if there is no answer.
         """
         return self.connection_for_write(
             hostname or self.conf.broker_write_url,
@@ -1534,14 +1546,24 @@ class Celery:
 
     def _connection(self, url, transport_options=None, heartbeat=None):
         conf = self.conf
-        url, options = complete_broker_url(url, conf)
-        options |= {**(conf.broker_transport_options or {}), **(transport_options or {})}
+        urls = split_urls(url)
+        if not urls:
+            raise ImproperlyConfigured(ERR_NO_BROKER_URL)
+        completed = [complete_broker_url(url, conf) for url in urls]
+        urls = [url for url, _ in completed]
+        # The TLS options are the same for each: the URLs share a transport.
+        options = {**completed[0][1], **(conf.broker_transport_options or {}), **(transport_options or {})}
         if heartbeat is None:
             heartbeat = conf.broker_heartbeat
-        if heartbeat and urlparse(url).scheme in ("amqp", "amqps"):
+        if heartbeat and urlparse(urls[0]).scheme in ("amqp", "amqps"):
             # AMQP only. Redis passes unknown options to its client.
             options.setdefault("heartbeat", heartbeat)
-        return self.amqp.Connection(hostname=url, transport_options=options)
+        return self.amqp.Connection(
+            hostname=urls,
+            transport_options=options,
+            connect_timeout=conf.broker_connection_timeout,
+            failover_strategy=conf.broker_failover_strategy or "round-robin",
+        )
 
     broker_connection = connection
 

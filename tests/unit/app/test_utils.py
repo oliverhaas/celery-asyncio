@@ -308,8 +308,11 @@ class test_broker_settings:
 
         assert "s3cret" not in str(refused.value)
 
-    @pytest.mark.parametrize("urls", ["amqp://a//;amqp://b//", ["amqp://a//", "amqp://b//"]])
-    @pytest.mark.parametrize("conf", [{"broker_use_ssl": True}, {"broker_password": "s3cret"}])
-    def test_several_brokers_are_not_used_without_the_login_and_the_tls(self, urls, conf):
-        with pytest.raises(ImproperlyConfigured, match="several broker URLs"):
-            self.connection(urls, **conf)
+    @pytest.mark.parametrize("urls", ["redis://a/1;rediss://x:y@b/2", ["redis://a/1", "rediss://x:y@b/2"]])
+    def test_each_of_several_brokers_gets_the_login_and_the_tls(self, urls):
+        connection = self.connection(
+            urls, broker_user="u", broker_password="pw", broker_use_ssl={"ssl_ca_certs": "/ca"}
+        )
+
+        assert connection.alt == ["rediss://u:pw@a/1", "rediss://x:y@b/2"]
+        assert connection._transport_options == {"ssl_ca_certs": "/ca"}

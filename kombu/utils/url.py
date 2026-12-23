@@ -4,14 +4,17 @@
 
 import re
 from functools import partial
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import ParseResult, parse_qsl, quote, unquote, urlencode, urlparse
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 safequote = partial(quote, safe="")
 
 #: Splits ``;``-joined URLs. A ``;`` that is not in front of a scheme can be
 #: part of a password (upstream d977c27e7).
-_NEXT_URL = re.compile(r";(?=[A-Za-z][A-Za-z0-9+.-]*://)")
+_NEXT_URL = re.compile(r";\s*(?=[A-Za-z][A-Za-z0-9+.-]*://)")
 
 #: Several servers in one URL, as in ``cache+memcached://h1:11211;h2:11211/``
 #: and ``postgresql://h1:5432,h2:5433/db``.
@@ -138,8 +141,21 @@ def _sanitize_servers(url: str, mask: str) -> str:
     return f"{scheme}://{servers}{rest[len(authority) :]}"
 
 
+def split_urls(urls: str | Iterable[str] | None) -> list[str]:
+    """Return the URLs of a list, or of a text that joins them with ``;``."""
+    if urls is None:
+        return []
+    if isinstance(urls, str):
+        urls = _NEXT_URL.split(urls)
+    else:
+        urls = [part for url in urls for part in split_urls(url)]
+    return [url for url in (url.strip().removesuffix(";") for url in urls) if url]
+
+
 def maybe_sanitize_url(url: Any, mask: str = "**") -> Any:
-    """Sanitize url or ``;``-joined urls, or do nothing if url undefined."""
+    """Sanitize a url, ``;``-joined urls or a list of urls, or do nothing if url undefined."""
+    if isinstance(url, (list, tuple)):
+        return type(url)(maybe_sanitize_url(part, mask) for part in url)
     if not isinstance(url, str):
         return url
     if "://" in url:

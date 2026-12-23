@@ -15,6 +15,7 @@ There are two types of remote control commands:
 """
 
 import warnings
+from contextlib import asynccontextmanager, nullcontext
 
 # Signal name constant
 TERM_SIGNAME = "SIGTERM"
@@ -565,6 +566,20 @@ class Control:
         """Create new :class:`Inspect` instance."""
         return self.app.subclass_with_self(Inspect, reverse="control.inspect")
 
+    @asynccontextmanager
+    async def _open_connection(self, connection=None):
+        """Yield `connection`, or else one of our own, closed at the end."""
+        conn = connection or self.app.connection_for_write()
+        # Whoever passes one that is open, as the event receiver does, catches the errors of its driver.
+        with nullcontext() if conn.is_connected else conn._reraise_as_library_errors():
+            try:
+                if not conn.is_connected:
+                    await conn.connect()
+                yield conn
+            finally:
+                if connection is None:
+                    await conn.close()
+
     def purge(self, connection=None):
         """Discard all waiting tasks.
 
@@ -586,19 +601,12 @@ class Control:
 
         Arguments and return value are the same as :meth:`purge`.
         """
-        own_connection = connection is None
-        conn = connection or self.app.connection_for_write()
-        try:
-            if not conn.is_connected:
-                await conn.connect()
+        async with self._open_connection(connection) as conn:
             consumer = self.app.amqp.TaskConsumer(conn)
             try:
                 return await consumer.purge()
             finally:
                 await consumer.close()
-        finally:
-            if own_connection:
-                await conn.close()
 
     discard_all = purge
     adiscard_all = apurge
@@ -1066,11 +1074,7 @@ class Control:
         **extra_kwargs,
     ):
         """Async broadcast a control command to the celery workers."""
-        own_connection = connection is None
-        conn = connection or self.app.connection_for_write()
-        try:
-            if not conn.is_connected:
-                await conn.connect()
+        async with self._open_connection(connection) as conn:
             arguments = dict(arguments or {}, **extra_kwargs)
             if pattern and matcher:
                 return await self.mailbox(conn)._broadcast(
@@ -1096,6 +1100,3 @@ class Control:
                     callback,
                     channel=channel,
                 )
-        finally:
-            if own_connection:
-                await conn.close()

@@ -1879,9 +1879,9 @@ class test_broker_connection_reuse:
     def _counting_connect(self, connected):
         real_connect = Connection._connect
 
-        async def connect(conn):
+        async def connect(conn, *args):
             connected.append(conn)
-            await real_connect(conn)
+            await real_connect(conn, *args)
 
         return patch.object(Connection, "_connect", connect)
 
@@ -2070,6 +2070,49 @@ class test_connection_options:
     def test_a_read_connection_uses_the_read_url(self):
         app = self._app("amqp://h//", broker_read_url="amqp://reader//")
         assert app.connection_for_read().as_uri() == "amqp://reader//"
+
+    @pytest.mark.parametrize("broker", [["memory://a/", "memory://b/"], "memory://a/;memory://b/"])
+    def test_several_broker_urls_are_for_failover(self, broker):
+        app = self._app(broker, broker_failover_strategy=lambda urls: iter([None, "memory://z/"]))
+        for conn in (app.connection(), app.connection_for_read(), app.connection_for_write()):
+            assert conn.alt == ["memory://a/", "memory://b/"]
+            conn.maybe_switch_next()
+            assert conn.as_uri() == "memory://z/"
+
+    def test_the_connection_timeout_setting_reaches_the_connection(self):
+        assert self._app("memory://", broker_connection_timeout=7).connection_for_write().connect_timeout == 7
+
+    def test_a_missing_broker_url_says_how_to_set_one(self):
+        with pytest.raises(ImproperlyConfigured, match="broker_url"):
+            Celery(set_as_current=False).send_task("t")
+
+
+class test_unreachable_broker:
+    @pytest.fixture
+    def redis_app(self):
+        app = Celery(set_as_current=False, broker="redis://:secret@127.0.0.1:1/0")
+        app.conf.task_publish_retry_policy = {"max_retries": 0}
+        return app
+
+    @pytest.mark.parametrize(
+        "use",
+        [
+            lambda app, task: task.delay(),
+            lambda app, task: task.apply_async(retry=False),
+            lambda app, task: asyncio.run(task.adelay()),
+            lambda app, task: app.control.ping(timeout=0.1),
+            lambda app, task: app.control.inspect(timeout=0.1).stats(),
+            lambda app, task: app.control.purge(),
+        ],
+    )
+    def test_raises_the_operational_error_of_the_task(self, redis_app, use):
+        @redis_app.task
+        def t():
+            pass
+
+        with pytest.raises(t.OperationalError, match="127.0.0.1:1") as raised:
+            use(redis_app, t)
+        assert "secret" not in str(raised.value)
 
 
 class test_publish_signals:
