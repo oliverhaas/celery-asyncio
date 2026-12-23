@@ -249,10 +249,10 @@ class test_reconnect_does_not_leak_finalizers:
         def receiver(**kwargs):
             return "ok"
 
-        before = len(weakref.finalize._registry)
         for _ in range(5):
             signal.connect(receiver)
-        assert len(weakref.finalize._registry) - before == 1
+        targets = [(finalizer.peek() or [None])[0] for finalizer in list(weakref.finalize._registry)]
+        assert sum(target is receiver for target in targets) == 1
         assert len(signal.receivers) == 1
 
 
