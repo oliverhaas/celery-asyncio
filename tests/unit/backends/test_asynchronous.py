@@ -175,17 +175,20 @@ class test_AsyncBackendMixin:
         assert items == [("task-1", meta)]
         r1._maybe_set_cache.assert_called_once_with(meta)
 
+    @pytest.mark.parametrize("waits_for", ["task", "group"])
     @pytest.mark.parametrize(("interval", "longest"), [(0.25, 0.25), (None, 10.0)])
-    def test_wait_for_pending_polls_often_at_first_and_then_at_the_interval(self, backend, naps, interval, longest):
-        result = Mock()
-        result.id = "task-1"
-        backend.get_task_meta.side_effect = lambda *args: {
-            "status": "SUCCESS" if sum(naps) > 60 else "PENDING",
-            "result": None,
-        }
+    def test_a_wait_polls_often_at_first_and_then_at_the_interval(self, backend, naps, waits_for, interval, longest):
+        task = Mock(id="task-1", _cache=None)
+        meta = {"status": "SUCCESS", "result": 42}
+        backend.get_task_meta.side_effect = lambda *args: meta if sum(naps) > 60 else {"status": "PENDING"}
+        backend._mget_to_results.side_effect = lambda *args: {"task-1": meta} if sum(naps) > 60 else {}
 
-        backend.wait_for_pending(result, timeout=600, interval=interval)
+        if waits_for == "task":
+            backend.wait_for_pending(task, timeout=600, interval=interval)
+        else:
+            list(backend.iter_native(Mock(results=[task]), timeout=600, interval=interval))
 
+        task._maybe_set_cache.assert_called_once_with(meta)
         assert naps[0] < 0.01
         assert naps[-1] == max(naps) == longest
         assert len([nap for nap in naps if nap < longest]) < 15
@@ -200,20 +203,6 @@ class test_AsyncBackendMixin:
                 backend.wait_for_pending(result, timeout=0.05, interval=30)
 
         assert all(call.args[0] <= 0.05 for call in mock_sleep.call_args_list)
-
-    def test_iter_native_polls_often_at_first_and_then_at_the_interval(self, backend, naps):
-        r1 = Mock()
-        r1.id = "task-1"
-        del r1._cache
-        result = Mock()
-        result.results = [r1]
-        meta = {"status": "SUCCESS", "result": 42}
-        backend._mget_to_results.side_effect = lambda *args: {"task-1": meta} if sum(naps) > 5 else {}
-
-        assert list(backend.iter_native(result, timeout=600, interval=0.25)) == [("task-1", meta)]
-
-        assert naps[0] < 0.01
-        assert naps[-1] == max(naps) == 0.25
 
     def test_iter_native_does_not_time_out_once_everything_arrived(self, backend):
         r1 = Mock()

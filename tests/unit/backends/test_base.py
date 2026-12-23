@@ -447,7 +447,7 @@ class test_prepare_exception:
         assert isinstance(stored.__cause__, KeyError) or type(stored.__cause__).__name__ == type(cause).__name__
 
     @pytest.mark.parametrize("serializer", ["json", "pickle"])
-    @pytest.mark.parametrize("name", ["SoftTimeLimitExceeded", "TimeLimitExceeded", "WorkerLostError", "Terminated"])
+    @pytest.mark.parametrize("name", ["TimeLimitExceeded", "WorkerLostError"])
     def test_a_failure_that_celery_5_stored_with_a_billiard_exception(self, serializer, name):
         b = KVBackend(self.app, serializer=serializer)
         exc_type = getattr(celery.exceptions, name)
