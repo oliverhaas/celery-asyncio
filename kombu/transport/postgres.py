@@ -200,6 +200,8 @@ class _Row(NamedTuple):
     queue: str
     payload: bytes
     delivery_count: int
+    #: Whether the claim deleted the row, as nobody would ack it.
+    deleted: bool
 
 
 class _Delivery(NamedTuple):
@@ -351,10 +353,14 @@ class _Statements:
         )
         self.drop_over_limit = q("DELETE FROM {message} WHERE id = ANY(%s::bigint[]) AND claimed_by = %s")
         # Only the rows a channel still tracks: a row it lost track of times out.
+        # It waits for no lock, or it would deadlock with an ack of the same rows.
         self.heartbeat = q(
-            "UPDATE {message} m SET visible_at = now() + %s * interval '1 second'"
-            " FROM unnest(%s::bigint[], %s::uuid[]) AS h(id, owner)"
-            " WHERE m.id = h.id AND m.claimed_by = h.owner"
+            "WITH held AS ("
+            " SELECT m.id FROM {message} m JOIN unnest(%s::bigint[], %s::uuid[]) AS h(id, owner)"
+            " ON m.id = h.id AND m.claimed_by = h.owner"
+            " FOR UPDATE OF m SKIP LOCKED)"
+            " UPDATE {message} m SET visible_at = now() + %s * interval '1 second'"
+            " FROM held WHERE m.id = held.id"
         )
         # Due rows: a lost claim (its deadline passed) and a delayed message
         # whose eta is within one check interval, as the sweep runs that often.
@@ -368,18 +374,27 @@ class _Statements:
             " RETURNING m.queue"
         )
 
-        # Queues.
-        self.purge = q("DELETE FROM {message} WHERE queue = %s AND claimed_by IS NULL")
-        self.queue_has_messages = q("SELECT EXISTS (SELECT 1 FROM {message} WHERE queue = %s)")
-        self.delete_queue_messages = q("DELETE FROM {message} WHERE queue = %s")
+        # Queues. The condition on visible_at is always true: with it PostgreSQL
+        # combines two partial indexes, where it would read the whole table.
+        self.purge = q(
+            "DELETE FROM {message}"
+            " WHERE queue = %s AND (visible_at IS NULL OR visible_at IS NOT NULL) AND claimed_by IS NULL"
+        )
+        self.queue_has_messages = q(
+            "SELECT EXISTS (SELECT 1 FROM {message}"
+            " WHERE queue = %s AND (visible_at IS NULL OR visible_at IS NOT NULL))"
+        )
+        self.delete_queue_messages = q(
+            "DELETE FROM {message} WHERE queue = %s AND (visible_at IS NULL OR visible_at IS NOT NULL)"
+        )
         self.delete_queue_bindings = q("DELETE FROM {binding} WHERE queue = %s")
 
         # Cleanup.
         self.drop_old_broadcasts = q("DELETE FROM {broadcast} WHERE created_at < now() - %s * interval '1 second'")
-        self.drop_expired_queues = q(
+        # Returns the queues that have no binding left.
+        self.drop_expired_bindings = q(
             "WITH gone AS (DELETE FROM {binding} WHERE expires_at <= now() RETURNING queue)"
-            " DELETE FROM {message} WHERE queue IN ("
-            "  SELECT queue FROM gone EXCEPT SELECT queue FROM {binding} WHERE expires_at IS NULL OR expires_at > now())"
+            " SELECT queue FROM gone EXCEPT SELECT queue FROM {binding} WHERE expires_at IS NULL OR expires_at > now()"
         )
 
 
@@ -402,7 +417,8 @@ class Channel(BaseChannel):
         self._consumers: dict[str, tuple[str, Callable, bool]] = {}
         self.no_ack_consumers: set[str] | None = set()
 
-        self._exchanges: dict[str, dict] = {}
+        # Those of the connection, as what one channel declared the others can use.
+        self._exchanges = transport.exchanges
         # Bindings this channel made in the table: (exchange, routing_key, queue) -> x-expires in ms.
         self._bindings: dict[tuple[str, str, str], int | None] = {}
         self._expires: dict[str, int] = {}
@@ -453,8 +469,13 @@ class Channel(BaseChannel):
         return None
 
     def _room(self) -> int:
+        """How many rows the next claim may take."""
+        if not self._prefetch_count:
+            # No limit, but one at a time, so a channel that consumes little
+            # does not sit on messages others could run.
+            return 1
         held = len(self._delivered) + len(self._buffer) + self._claim_size
-        return min(max((self._prefetch_count or MAX_CLAIM_BATCH) - held, 0), MAX_CLAIM_BATCH)
+        return min(max(self._prefetch_count - held, 0), MAX_CLAIM_BATCH)
 
     async def _execute(self, query: Any, params: Any = None, **limits: float | None) -> list[tuple]:
         return await self._transport.fetch(query, params, **limits)
@@ -553,9 +574,10 @@ class Channel(BaseChannel):
                 if row and row[0]:
                     return 0
             async with conn.transaction():
+                # The bindings first, as in the sweep, or the two could deadlock.
+                await conn.execute(self._sql.delete_queue_bindings, (queue,))
                 cursor = await conn.execute(self._sql.delete_queue_messages, (queue,))
                 count = cursor.rowcount
-                await conn.execute(self._sql.delete_queue_bindings, (queue,))
         self._bindings = {key: value for key, value in self._bindings.items() if key[2] != queue}
         self._expires.pop(queue, None)
         self.auto_delete_queues.discard(queue)
@@ -710,8 +732,11 @@ class Channel(BaseChannel):
             callback, no_ack = consumer
             tag = self._next_delivery_tag()
             message = self._create_message(tag, row.queue, row.payload, row.delivery_count)
+            delivery = _Delivery(row.queue, row.id, row.delivery_count)
             if not no_ack:
-                self._delivered[tag] = _Delivery(row.queue, row.id, row.delivery_count)
+                self._delivered[tag] = delivery
+            elif not row.deleted:
+                await self._delete_acked([delivery])
             await self._call(callback, message, tag)
             return True
         return False
@@ -737,14 +762,13 @@ class Channel(BaseChannel):
 
         Ack and no-ack queues take turns going first, and the queues in a group rotate, so none starves.
         """
-        ack: list[str] = []
-        no_ack: list[str] = []
+        queues: dict[str, bool] = {}
         for queue, _cb, consumer_no_ack in self._consumers.values():
-            if queue in self._fanout_queues:
-                continue
-            target = no_ack if consumer_no_ack else ack
-            if queue not in target:
-                target.append(queue)
+            if queue not in self._fanout_queues:
+                # One consumer that acks is enough to keep the rows.
+                queues[queue] = queues.get(queue, True) and consumer_no_ack
+        ack = [queue for queue, all_no_ack in queues.items() if not all_no_ack]
+        no_ack = [queue for queue, all_no_ack in queues.items() if all_no_ack]
         groups = [(ack, False), (no_ack, True)]
         if ack and no_ack:
             self._claim_no_ack_next = not self._claim_no_ack_next
@@ -753,9 +777,9 @@ class Channel(BaseChannel):
         start = self._next_queue
         self._next_queue += 1
         return [
-            (queues[start % len(queues) :] + queues[: start % len(queues)], is_no_ack)
-            for queues, is_no_ack in groups
-            if queues
+            (names[start % len(names) :] + names[: start % len(names)], is_no_ack)
+            for names, is_no_ack in groups
+            if names
         ]
 
     async def _claim(self, deadline: float | None) -> bool:
@@ -767,10 +791,6 @@ class Channel(BaseChannel):
             limit = self._room()
             if not groups or not limit:
                 return False
-            if not self._prefetch_count:
-                # Without a prefetch count, take one at a time, so a channel
-                # that consumes little does not sit on messages others could run.
-                limit = 1
             self._claim_size = limit
             task = self._claim_task = asyncio.ensure_future(self._claim_rows(groups, limit))
             task.add_done_callback(_consume_outcome)
@@ -807,7 +827,9 @@ class Channel(BaseChannel):
             return False
         order = {queue: index for index, queue in enumerate(queues)}
         rows.sort(key=lambda row: (order.get(row[1], 0), -row[4], row[0]))
-        claimed = await self._drop_over_limit([_Row(row[0], row[1], bytes(row[2]), row[3]) for row in rows], no_ack)
+        claimed = await self._drop_over_limit(
+            [_Row(row[0], row[1], bytes(row[2]), row[3], no_ack) for row in rows], no_ack
+        )
         if self._closed:
             if not no_ack:
                 await self._requeue([(row.id, row.delivery_count) for row in claimed], delivered=False)
@@ -836,20 +858,15 @@ class Channel(BaseChannel):
         return [row for row in claimed if row.delivery_count <= limit]
 
     async def _call(self, callback: Callable[..., Any], message: Message, tag: str) -> None:
+        """Pass a message on. When that fails the caller gets the error, and the message stays unacknowledged."""
         try:
             body = message.decode()
         except Exception:
             logger.warning("Could not decode message %s; passing the raw body.", tag, exc_info=True)
             body = message.body
-        try:
-            result = callback(body, message)
-            if asyncio.iscoroutine(result):
-                await result
-        except Exception:
-            logger.exception("Consumer callback raised on message %s; requeuing it.", tag)
-            if tag in self._delivered:
-                await self.basic_reject(tag, requeue=True)
-            self._fanout_tags.discard(tag)
+        result = callback(body, message)
+        if asyncio.iscoroutine(result):
+            await result
 
     def _create_message(
         self,
@@ -905,7 +922,7 @@ class Channel(BaseChannel):
             if not rows:
                 return None
             row_id, _queue, payload, delivery_count, _priority = rows[0]
-            if await self._drop_over_limit([_Row(row_id, queue, b"", delivery_count)], no_ack):
+            if await self._drop_over_limit([_Row(row_id, queue, b"", delivery_count, no_ack)], no_ack):
                 break
         tag = self._next_delivery_tag()
         message = self._create_message(tag, queue, bytes(payload), delivery_count, accept)
@@ -1013,9 +1030,11 @@ class Channel(BaseChannel):
         await self._transport.notify_queues(queues)
 
     async def basic_recover(self, requeue: bool = True) -> None:
+        if not requeue:
+            raise NotImplementedError("Does not support recover(requeue=False)")
         buffered = [(row.id, row.delivery_count) for row in self._buffer]
         self._buffer.clear()
-        delivered = [(entry.id, entry.delivery_count) for entry in self._delivered.values()] if requeue else []
+        delivered = [(entry.id, entry.delivery_count) for entry in self._delivered.values()]
         self._delivered.clear()
         self._fanout_tags.clear()
         await self._requeue(buffered, delivered=False)
@@ -1069,7 +1088,15 @@ class Channel(BaseChannel):
     def receive_broadcast(self, exchange: str, payload: bytes) -> None:
         for queue, bound in self._fanout_queues.items():
             if bound == exchange:
-                self._inbox.setdefault(queue, deque(maxlen=MAX_INBOX)).append(payload)
+                inbox = self._inbox.setdefault(queue, deque(maxlen=MAX_INBOX))
+                inbox.append(payload)
+                if len(inbox) == MAX_INBOX - 1:
+                    logger.warning(
+                        "%d messages of exchange %r wait in queue %r; more will push out the oldest.",
+                        len(inbox),
+                        exchange,
+                        queue,
+                    )
         self.wake()
 
 
@@ -1143,6 +1170,8 @@ class Transport(BaseTransport):
 
         self._pool: Any = None
         self._channels: list[Channel] = []
+        #: What the channels declared: exchange -> its type and arguments.
+        self.exchanges: dict[str, dict] = {}
         self._connected = False
         self._closing = False
         self._lock = asyncio.Lock()
@@ -1368,7 +1397,7 @@ class Transport(BaseTransport):
                         ids += held
                         owners += [channel.channel_id] * len(held)
                     if ids:
-                        await self.fetch(self._sql.heartbeat, (self.visibility_timeout, ids, owners))
+                        await self.fetch(self._sql.heartbeat, (ids, owners, self.visibility_timeout))
                     last_heartbeat = now
                 await self.notify_queues(await self.fetch(self._sql.promote, (self.requeue_check_interval,)))
                 bindings = [b for channel in self._channels for b in channel.bindings_to_refresh()]
@@ -1380,7 +1409,7 @@ class Transport(BaseTransport):
                     last_refresh = now
                 if now - last_cleanup >= CLEANUP_INTERVAL:
                     await self.fetch(self._sql.drop_old_broadcasts, (self.broadcast_ttl,), answer_timeout=None)
-                    await self.fetch(self._sql.drop_expired_queues, answer_timeout=None)
+                    await self._drop_expired_queues()
                     last_cleanup = now
                 if not self.listening:
                     # No notifications: look at the queues and broadcasts anyway.
@@ -1392,3 +1421,9 @@ class Transport(BaseTransport):
             except Exception:
                 if not self._closing:
                     logger.warning("PostgreSQL transport sweep failed; trying again.", exc_info=True)
+
+    async def _drop_expired_queues(self) -> None:
+        async with self.pool.connection(answer_timeout=None) as conn, conn.transaction():
+            cursor = await conn.execute(self._sql.drop_expired_bindings)
+            for (queue,) in await cursor.fetchall():
+                await conn.execute(self._sql.delete_queue_messages, (queue,))

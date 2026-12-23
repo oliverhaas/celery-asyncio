@@ -191,6 +191,16 @@ class TestPublishConsume:
         assert received == [{"n": 1}]
         assert time.monotonic() - started < 2
 
+    async def test_a_channel_knows_the_exchanges_that_another_declared(self, connect):
+        conn = await connect()
+        queue = Queue("news-1", exchange=Exchange("news", type="fanout"))
+        await queue.declare(await conn.default_channel())
+        other_channel = await conn.channel()
+        async with conn.Producer(channel=other_channel, auto_declare=False) as producer:
+            await producer.publish({"n": 1}, exchange="news", routing_key="")
+
+        assert [body for body, _ in await consume(conn, queue, 1)] == [{"n": 1}]
+
     async def test_publishers_at_the_same_time_wake_the_consumers_of_all_their_queues(self, connect):
         consuming, publishing = await connect(polling_interval=60), await connect()
         queues = [direct_queue(f"q{n}") for n in range(8)]
@@ -215,6 +225,15 @@ class TestPublishConsume:
             draining.cancel()
 
         assert sorted(bodies) == list(range(8))
+
+    async def test_a_channel_without_a_prefetch_limit_receives_all_messages_before_an_ack(self, connect):
+        conn = await connect(synchronous_commit="off")
+        queue = direct_queue()
+        await publish(conn, queue, *range(120))
+
+        received = await consume(conn, queue, 120, ack=False, prefetch_count=0)
+
+        assert [body for body, _ in received] == list(range(120))
 
 
 class TestRejectAndRedelivery:
@@ -313,7 +332,7 @@ class TestRejectAndRedelivery:
         await publish(holder, queue, {"n": 1}, {"n": 2})
         assert len(await consume(holder, queue, 1, ack=False, prefetch_count=1)) == 1
         channel = await holder.default_channel()
-        await channel.basic_recover(requeue=False)
+        channel._delivered.clear()
         assert await channel.get(queue.name) is not None
 
         received = await consume(other, queue, 1, timeout=5)
@@ -334,6 +353,62 @@ class TestRejectAndRedelivery:
 
         assert received == [{"n": 0}]
         assert rows(prefix) == 4
+
+    async def test_an_ack_and_a_no_ack_consumer_of_one_queue_receive_each_message_once(self, connect, prefix):
+        conn = await connect(visibility_timeout=1, requeue_check_interval=0.2)
+        queue = direct_queue()
+        await publish(conn, queue, *range(6))
+        received = []
+
+        async def on_message(body, message):
+            received.append(body)
+            await message.ack()
+
+        for no_ack in (True, False):
+            await conn.Consumer([queue], callbacks=[on_message], no_ack=no_ack, prefetch_count=10).consume()
+        deadline = time.monotonic() + 2.5
+        while (remaining := deadline - time.monotonic()) > 0:
+            with contextlib.suppress(TimeoutError):
+                await conn.drain_events(timeout=remaining)
+
+        assert received == list(range(6))
+        assert rows(prefix) == 0
+
+    async def test_the_claims_of_a_channel_are_renewed_while_one_row_is_locked(self, connect, prefix):
+        conn = await connect(visibility_timeout=3, requeue_check_interval=0.2)
+        queue = direct_queue()
+        await publish(conn, queue, 1, 2)
+        assert len(await consume(conn, queue, 2, ack=False, prefetch_count=2)) == 2
+
+        with psycopg.connect(POSTGRES_URL) as acking:
+            (first_deadline,) = acking.execute(
+                f'SELECT visible_at FROM "{prefix}message" ORDER BY id LIMIT 1 FOR UPDATE'
+            ).fetchone()
+            await asyncio.sleep(2)
+
+            assert rows(prefix, f"visible_at > '{first_deadline}'::timestamptz + interval '0.5 seconds'") == 1
+
+    async def test_the_error_of_a_callback_reaches_the_caller_and_the_message_stays_unacked(self, connect):
+        conn = await connect()
+        queue = direct_queue()
+        await publish(conn, queue, {"n": 1})
+        channel = await conn.channel()
+
+        def fail(body, message):
+            raise RuntimeError("no database")
+
+        await channel.basic_consume(queue.name, callback=fail)
+        with pytest.raises(RuntimeError, match="no database"):
+            await channel.drain_events(timeout=5)
+        await channel.close()
+
+        assert [body for body, _ in await consume(conn, queue, 1)] == [{"n": 1}]
+
+    async def test_recover_without_requeue_is_refused(self, connect):
+        channel = await (await connect()).default_channel()
+
+        with pytest.raises(NotImplementedError):
+            await channel.basic_recover(requeue=False)
 
     async def test_a_channel_with_ack_and_no_ack_consumers_claims_from_either(self, connect):
         conn = await connect()
