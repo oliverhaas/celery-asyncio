@@ -78,6 +78,34 @@ class TestConsumeAfterAddQueue:
             await channel.queue_delete(second.name)
 
 
+class TestConsumeAfterAReconnect:
+    @pytest.mark.timeout(60)
+    async def test_a_consumer_whose_callback_reconnects_goes_on(self, connection):
+        received = []
+        queue = Queue(name("reconnect"))
+
+        async def callback(body, message):
+            received.append(body)
+            if body == "first" and received.count(body) == 1:
+                await connection.Producer().revive()
+            else:
+                await message.ack()
+
+        consumer = connection.Consumer([queue], callbacks=[callback])
+        await consumer.consume()
+        try:
+            await connection.Producer().publish("first", routing_key=queue.name)
+            await drain(connection, times=2)
+            await connection.Producer().publish("second", routing_key=queue.name)
+            await drain(connection)
+
+            assert received == ["first", "first", "second"]
+        finally:
+            await consumer.cancel()
+            channel = await connection.default_channel()
+            await channel.queue_delete(queue.name)
+
+
 class TestCancelByQueue:
     async def test_the_broker_stops_delivering_from_the_cancelled_queue(self, connection):
         received = []

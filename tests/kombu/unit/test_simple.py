@@ -53,6 +53,21 @@ class test_SimpleQueue:
                 conn.SimpleQueue("test_sq", durable=True)
 
 
+async def test_after_a_producer_reconnected_a_simple_queue_goes_on_without_its_old_messages(network_transports):
+    conn = Connection("network://")
+    queue = conn.SimpleQueue("sq")
+    await queue.put("first")
+    await queue.put("second")
+    assert (await queue.get(timeout=1)).payload == "first"
+    await conn.drain_events()
+
+    await conn.Producer().revive()
+    await queue.put("after")
+
+    assert (await queue.get(timeout=1)).payload == "after"
+    await conn.close()
+
+
 class test_SimpleBuffer:
     """Tests for SimpleBuffer class (transient messages)."""
 

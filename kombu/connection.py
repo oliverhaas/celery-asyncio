@@ -104,6 +104,10 @@ class Connection:
         self._transport: BaseTransport | None = None
         self._default_channel: Channel | None = None
         self._default_channel_lock = asyncio.Lock()
+        #: What consumes on the default channel, in the order it started to.
+        self._consumers: list[_Consumer] = []
+        #: The channel they all are on, None if that has to be checked.
+        self._consumers_channel: Channel | None = None
         # Held while the transport is opened or closed and while a channel is
         # opened on it. Taken after _default_channel_lock, never before it.
         self._lock = asyncio.Lock()
@@ -178,6 +182,7 @@ class Connection:
         """
         async with self._lock:
             await self._close()
+            self._consumers.clear()
 
     async def _close_session(self, session: object | None) -> None:
         """Close the connection if it still runs over `session`.
@@ -231,6 +236,29 @@ class Connection:
                     self._share_failure(known)
                     self._default_channel = await self.channel()
         return self._default_channel
+
+    def _add_consumer(self, consumer: _Consumer) -> None:
+        """Keep `consumer` consuming when the default channel is replaced."""
+        if consumer not in self._consumers:
+            self._consumers.append(consumer)
+        self._consumers_channel = None
+
+    def _remove_consumer(self, consumer: _Consumer) -> None:
+        if consumer in self._consumers:
+            self._consumers.remove(consumer)
+
+    async def _resume_consumers(self, channel: Channel) -> None:
+        """Move the consumers to `channel`, the new default channel.
+
+        A producer that reconnects closes the channel they were on.
+        """
+        self._consumers_channel = channel
+        try:
+            for consumer in tuple(self._consumers):
+                await consumer._register()
+        except BaseException:
+            self._consumers_channel = None
+            raise
 
     def Producer(
         self,
@@ -321,6 +349,8 @@ class Connection:
         """
 
         channel = await self.default_channel()
+        if channel is not self._consumers_channel:
+            await self._resume_consumers(channel)
         delivered = await channel.drain_events(timeout=timeout)
         if not delivered and timeout is not None:
             raise TimeoutError("timed out")

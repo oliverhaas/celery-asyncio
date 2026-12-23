@@ -2,12 +2,14 @@
 
 import asyncio
 from itertools import count
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from kombu import Connection, Exchange, Queue
 from kombu.exceptions import ChannelError, ConnectionError, ContentDisallowed, DecodeError
 from kombu.messaging import Consumer, Producer
+from kombu.simple import SimpleQueue
 from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.json import dumps as json_dumps
 
@@ -285,6 +287,38 @@ class RecordingChannel:
 
     async def basic_cancel(self, consumer_tag):
         self.cancelled.append(consumer_tag)
+
+
+class test_Consumer_registration:
+    async def test_two_calls_at_once_make_one_consumer(self):
+        channel = RecordingChannel()
+        basic_consume = channel.basic_consume
+
+        async def slow_basic_consume(**kwargs):
+            await asyncio.sleep(0)
+            return await basic_consume(**kwargs)
+
+        channel.basic_consume = slow_basic_consume
+        consumer = Consumer(channel, queues=[Queue("one")])
+        await asyncio.gather(consumer.consume(), consumer.consume())
+
+        assert channel.consumed == ["one"]
+
+
+class test_Consumer_with_a_connection_of_the_user:
+    async def test_it_needs_the_channel_only(self):
+        channel = RecordingChannel()
+
+        class Broker:
+            async def default_channel(self):
+                return channel
+
+        async with Consumer(Broker(), queues=[Queue("one")]) as consumer:
+            await consumer.qos(prefetch_count=2)
+            await SimpleQueue(Broker(), "two")._consume()
+
+        assert channel.ops == [("consume", "one"), ("qos", 2), ("consume", "two")]
+        assert channel.cancelled == ["tag-0"]
 
 
 class test_Consumer_consume:
@@ -628,6 +662,86 @@ class test_Producer_shared_connection:
         channel = await conn.default_channel()
         assert channel._transport is network_transports[1]
         assert [name for name, *_ in channel.calls] == ["declare_exchange", "publish", "publish"]
+        await conn.close()
+
+
+class test_Consumer_shared_connection:
+    async def _consuming(self, received, **options):
+        conn = Connection("network://")
+        consumer = conn.Consumer([Queue("q")], callbacks=[lambda body, _: received.append(body)], **options)
+        await consumer.consume()
+        return conn, consumer
+
+    async def test_it_goes_on_after_a_producer_reconnected(self, network_transports):
+        received = []
+        conn, consumer = await self._consuming(received, no_ack=True)
+        await consumer.qos(prefetch_count=7)
+        consumer.add_queue(Queue("not_consumed"))
+        await conn.drain_events()
+
+        await conn.Producer().revive()
+        channel = await conn.default_channel()
+        with patch.object(channel, "basic_qos", AsyncMock()) as basic_qos:
+            await conn.drain_events()
+        await conn.Producer().publish("after", routing_key="q")
+        await conn.drain_events()
+        await consumer.consume()
+
+        assert received == ["after"]
+        basic_qos.assert_awaited_once_with(prefetch_count=7)
+        assert [(queue, no_ack) for queue, _, no_ack in channel._consumers.values()] == [
+            ("q", True),
+            ("not_consumed", True),
+        ]
+        await conn.close()
+
+    async def test_a_resume_that_fails_is_tried_again_by_the_next_drain(self, network_transports):
+        received = []
+        conn, _ = await self._consuming(received)
+        await conn.Producer().revive()
+        channel = await conn.default_channel()
+
+        with (
+            patch.object(channel, "basic_consume", side_effect=ConnectionError("gone")),
+            pytest.raises(ConnectionError, match="gone"),
+        ):
+            await conn.drain_events()
+        await conn.Producer().publish("after", routing_key="q")
+        await conn.drain_events()
+
+        assert received == ["after"]
+        await conn.close()
+
+    async def test_a_cancel_while_it_is_resumed_leaves_nothing_registered(self, network_transports):
+        conn, consumer = await self._consuming([])
+        await conn.Producer().revive()
+        channel = await conn.default_channel()
+        basic_consume = channel.basic_consume
+
+        async def cancelled_meanwhile(**kwargs):
+            tag = await basic_consume(**kwargs)
+            await consumer.cancel()
+            return tag
+
+        with patch.object(channel, "basic_consume", cancelled_meanwhile):
+            await conn.drain_events()
+
+        assert channel._consumers == {}
+        await conn.close()
+
+    async def test_closing_the_connection_ends_it_until_it_consumes_again(self, network_transports):
+        conn, consumer = await self._consuming([])
+        await conn.close()
+        await consumer.qos(prefetch_count=1)
+        assert len(network_transports) == 1
+
+        await conn.drain_events()
+        channel = await conn.default_channel()
+        assert channel._consumers == {}
+
+        await consumer.consume()
+        await conn.drain_events()
+        assert len(channel._consumers) == 1
         await conn.close()
 
 

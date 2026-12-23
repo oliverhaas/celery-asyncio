@@ -383,6 +383,8 @@ class Consumer:
         else:
             self._connection = connection
             self._channel = channel
+        # As for a producer: the default channel is another one after a reconnect.
+        self._use_default_channel = self._channel is None
         self._queues = queues or []
         self._callbacks = callbacks or []
         # on_message receives just (message,): the raw message, no body decode.
@@ -391,7 +393,11 @@ class Consumer:
         self._no_ack = no_ack
         self._accept = prepare_accept_content(set(accept)) if accept else None
         self._prefetch_count = prefetch_count
-        self._consumer_tags: dict[str, str] = {}
+        #: The queues to consume from, by name. The tag is None as long as the
+        #: queue has no consumer on the current channel.
+        self._consumer_tags: dict[str, str | None] = {}
+        # Held while registering, so that a queue gets no second consumer.
+        self._register_lock = asyncio.Lock()
         self._running = False
         self._declared: set[str] = set()
         self.on_decode_error = on_decode_error
@@ -407,17 +413,29 @@ class Consumer:
 
     async def _ensure_channel(self) -> Channel:
         """Ensure we have a channel."""
-        if self._channel is None:
-            self._channel = await self._connection.default_channel()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute,not-callable]
-        return self._channel
+        # A closed connection would connect again to answer with a new one.
+        if self._channel is not None and (not self._use_default_channel or getattr(self._connection, "_closed", False)):
+            return self._channel
+        channel = await self._connection.default_channel()  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute,not-callable]
+        if channel is not self._channel:
+            self._channel = channel
+            self._running = False
+            self._declared.clear()
+            self._consumer_tags = dict.fromkeys(self._consumer_tags)
+        return channel
 
     async def declare(self) -> None:
         """Declare the queues that have not been declared yet."""
+        await self._declare(self._queues)
+
+    async def _declare(self, queues: list[Queue]) -> None:
         channel = await self._ensure_channel()
-        for queue in self._queues:
+        for queue in queues:
             if queue.name in self._declared:
                 continue
             await queue.declare(channel)
+            if channel is not self._channel:
+                return  # replaced meanwhile, and not declared on the new one
             self._declared.add(queue.name)
 
     async def consume(self) -> None:
@@ -427,24 +445,54 @@ class Consumer:
         queue and leaves the queues it is already consuming alone.
         """
         channel = await self._ensure_channel()
+        shared = channel is getattr(self._connection, "_default_channel", None)
+        if shared:
+            self._use_default_channel = True
 
-        if self._prefetch_count is not None and not self._running:
-            # Before the first basic_consume: the broker applies a prefetch
-            # count to the consumers registered after it, not before.
-            await self.qos(prefetch_count=self._prefetch_count)
+        added = [queue.name for queue in self._queues if queue.name not in self._consumer_tags]
+        self._consumer_tags.update(dict.fromkeys(added))
+        try:
+            await self._register()
+        except BaseException:
+            for name in added:
+                if self._consumer_tags.get(name) is None:
+                    self._consumer_tags.pop(name, None)
+            raise
 
-        await self.declare()
+        if shared:
+            self._connection._add_consumer(self)  # type: ignore[union-attr]  # ty: ignore[missing-union-attribute]
 
-        for queue in self._queues:
-            if queue.name in self._consumer_tags:
-                continue
-            self._consumer_tags[queue.name] = await channel.basic_consume(
-                queue=queue.name,
-                callback=self._on_message,
-                no_ack=self._no_ack,
-            )
+    async def _register(self) -> None:
+        """Register a consumer for each queue in `_consumer_tags` without one.
 
-        self._running = True
+        The connection calls this too, when its default channel is a new one.
+        """
+        async with self._register_lock:
+            channel = await self._ensure_channel()
+
+            if not self._running:
+                if self._prefetch_count is not None:
+                    # Before the first basic_consume: the broker applies a prefetch
+                    # count to the consumers registered after it, not before.
+                    await self.qos(prefetch_count=self._prefetch_count)
+                self._running = True
+
+            queues = [queue for queue in self._queues if queue.name in self._consumer_tags]
+            await self._declare(queues)
+
+            for queue in queues:
+                if self._consumer_tags.get(queue.name, "") is not None:
+                    continue
+                tag = await channel.basic_consume(
+                    queue=queue.name,
+                    callback=self._on_message,
+                    no_ack=self._no_ack,
+                )
+                if channel is self._channel and queue.name in self._consumer_tags:
+                    self._consumer_tags[queue.name] = tag
+                else:
+                    # Cancelled, or the channel replaced, during the call.
+                    await channel.basic_cancel(tag)
 
     async def _on_message(self, body: Any, message: Message) -> None:
         """Handle received message."""
@@ -477,14 +525,19 @@ class Consumer:
     async def cancel(self) -> None:
         """Cancel consuming."""
         self._running = False
+        if self._use_default_channel and hasattr(self._connection, "_remove_consumer"):
+            self._connection._remove_consumer(self)  # type: ignore[union-attr]  # ty: ignore[not-callable]
 
-        if self._channel:
-            for tag in self._consumer_tags.values():
+        # Name by name, as _register() may still add a tag meanwhile.
+        while self._consumer_tags:
+            name, tag = next(iter(self._consumer_tags.items()))
+            if tag is not None and self._channel is not None:
                 await self._channel.basic_cancel(tag)
-        self._consumer_tags.clear()
+            self._consumer_tags.pop(name, None)
 
     async def qos(self, prefetch_count: int = 0) -> None:
         """Set the prefetch count on this consumer's channel."""
+        self._prefetch_count = prefetch_count
         channel = await self._ensure_channel()
         await channel.basic_qos(prefetch_count=prefetch_count)
 

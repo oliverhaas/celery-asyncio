@@ -58,6 +58,8 @@ class SimpleQueue:
     ):
         self._connection = connection
         self._channel = channel
+        # As for a producer: the default channel is another one after a reconnect.
+        self._use_default_channel = channel is None
         self._buffer: deque[Message] = deque()
         self._consuming = False
         self._consumer_tag: str | None = None
@@ -90,16 +92,24 @@ class SimpleQueue:
 
     async def _ensure_channel(self) -> Channel:
         """Ensure we have a channel."""
-        if self._channel is None:
-            self._channel = await self._connection.default_channel()
-        return self._channel
+        # A closed connection would connect again to answer with a new one.
+        if self._channel is not None and (not self._use_default_channel or getattr(self._connection, "_closed", False)):
+            return self._channel
+        channel = await self._connection.default_channel()
+        if channel is not self._channel:
+            self._channel = channel
+            self._declared = self._consuming = False
+            self._consumer_tag = None
+            if not self._no_ack:
+                # The broker delivers again what was not acked on the old channel.
+                self._buffer.clear()
+        return channel
 
     async def _declare(self) -> None:
         """Declare exchange and queue."""
+        channel = await self._ensure_channel()
         if self._declared:
             return
-
-        channel = await self._ensure_channel()
 
         if self._exchange:
             await self._exchange.declare(channel)
@@ -113,10 +123,9 @@ class SimpleQueue:
 
     async def _consume(self) -> None:
         """Start consuming if not already."""
+        await self._declare()
         if self._consuming:
             return
-
-        await self._declare()
         channel = await self._ensure_channel()
 
         self._consumer_tag = await channel.basic_consume(
@@ -159,7 +168,7 @@ class SimpleQueue:
 
         producer = Producer(
             self._connection,
-            channel=self._channel,
+            channel=None if self._use_default_channel else self._channel,
             exchange=self._exchange,
             routing_key=routing_key or self._routing_key,
             serializer=serializer or self._serializer,
@@ -192,12 +201,11 @@ class SimpleQueue:
         if not block:
             return await self.get_nowait()
 
-        await self._consume()
-
         start_time = asyncio.get_event_loop().time()
         remaining = timeout
 
         while True:
+            await self._consume()
             if self._buffer:
                 return self._buffer.popleft()
 

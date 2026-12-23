@@ -295,7 +295,9 @@ class MockChannel(BaseChannel):
             message = self._make_message(data, delivery_tag, queue_name, tag, no_ack)
 
             decoded = message.decode()
-            callback(decoded, message)
+            result = callback(decoded, message)
+            if asyncio.iscoroutine(result):
+                await result
             return True
 
         return False
