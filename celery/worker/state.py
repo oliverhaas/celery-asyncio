@@ -213,7 +213,9 @@ def task_ready(request, successful=False):
     with _lock:
         if successful:
             successful_requests.add(request.id)
-        requests.pop(request.id, None)
+        # A retry or a redelivery has the same id, and can be here before this run is reported.
+        if requests.get(request.id) is request:
+            del requests[request.id]
         active_requests.discard(request)
         reserved_requests.discard(request)
 

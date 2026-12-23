@@ -208,6 +208,17 @@ class test_state:
             state.task_ready(request)
         assert len(state.active_requests) == 0
 
+    def test_a_finished_request_leaves_the_entry_of_its_own_retry(self):
+        request, retry = Mock(id="same-id"), Mock(id="same-id")
+        state.task_reserved(request)
+        state.task_reserved(retry)
+
+        state.task_ready(request)
+        assert state.requests["same-id"] is retry
+
+        state.task_ready(retry)
+        assert "same-id" not in state.requests
+
 
 class test_state_configuration:
     @staticmethod

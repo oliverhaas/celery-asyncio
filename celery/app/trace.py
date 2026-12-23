@@ -69,6 +69,7 @@ __all__ = (
     "reset_worker_optimizations",
 )
 
+from celery.worker.state import _lock as _state_lock
 from celery.worker.state import successful_requests
 
 logger = get_logger(__name__)
@@ -762,7 +763,8 @@ def build_tracer(
                                 finally:
                                     pop_task()
                                     pop_request()
-                            successful_requests.add(task_request.id)
+                            with _state_lock:
+                                successful_requests.add(task_request.id)
                         except MemoryError:
                             raise
                         except Exception as exc:
@@ -1224,7 +1226,8 @@ def build_async_tracer(
                                 finally:
                                     pop_task()
                                     pop_request()
-                            successful_requests.add(task_request.id)
+                            with _state_lock:
+                                successful_requests.add(task_request.id)
                         except MemoryError:
                             raise
                         except Exception as exc:
