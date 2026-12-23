@@ -14,7 +14,7 @@ from click.types import IntParamType, StringParamType
 from celery import concurrency
 from celery.bin.base import COMMA_SEPARATED_LIST, LOG_LEVEL, CeleryDaemonCommand, CeleryOption, handle_preload_options
 from celery.concurrency.base import BasePool
-from celery.exceptions import SecurityError
+from celery.exceptions import SecurityError, WorkerTerminate
 from celery.platforms import EX_FAILURE, EX_OK, detached, maybe_drop_privileges
 from celery.utils.log import get_logger
 from celery.utils.nodenames import default_nodename, host_format, node_format
@@ -161,7 +161,7 @@ def detach(
 
 
 def exit_past_stuck_threads(pool, exitcode):
-    """Exit now if threads that a hard time limit gave up on are still running.
+    """Exit now if threads that the pool gave up on are still running.
 
     The interpreter joins them at exit, which holds the exit, and any restart, until they return.
     """
@@ -169,6 +169,11 @@ def exit_past_stuck_threads(pool, exitcode):
     if not stuck:
         return
     logger.warning("Exiting past %d stuck thread(s)", stuck)
+    exit_now(exitcode)
+
+
+def exit_now(exitcode):
+    """Run the exit handlers and exit, without waiting for any thread."""
     atexit._run_exitfuncs()
     for stream in (sys.stdout, sys.stderr):
         if stream is not None:
@@ -401,7 +406,12 @@ def worker(
             quiet=ctx.obj.quiet,
             **kwargs,
         )
-        asyncio.run(worker.start())
+        with asyncio.Runner() as runner:
+            try:
+                runner.run(worker.start())
+            except WorkerTerminate as exc:
+                # Ctrl+C once more during a cold shutdown: the runner and the interpreter would wait for the tasks.
+                exit_now(exc.code)
         exit_past_stuck_threads(worker.pool, worker.exitcode)
         ctx.exit(worker.exitcode)
     except SecurityError as e:

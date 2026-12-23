@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 from unittest.mock import Mock, patch
@@ -6,7 +7,7 @@ import pytest
 from click.testing import CliRunner
 
 from celery.app.log import Logging
-from celery.apps.worker import Worker
+from celery.apps.worker import Worker, on_hard_shutdown
 from celery.bin.celery import celery
 from celery.bin.worker import exit_past_stuck_threads, strip_detach_options
 
@@ -126,6 +127,22 @@ def test_the_worker_exits_past_stuck_threads(cli_runner: CliRunner, restore_app_
         worker = run_worker(cli_runner, [])
 
     exit_past.assert_called_once_with(worker.pool, worker.exitcode)
+
+
+@pytest.mark.usefixtures("logging_already_set_up")
+def test_a_forced_shutdown_exits_without_waiting_for_the_tasks(cli_runner: CliRunner, restore_app_conf):
+    async def interrupted(worker):
+        asyncio.get_running_loop().call_soon(on_hard_shutdown, worker)
+        await asyncio.sleep(30)
+
+    with (
+        patch.object(Worker, "start", interrupted),
+        patch("atexit._run_exitfuncs"),
+        patch("os._exit", side_effect=SystemExit) as exit_,
+    ):
+        cli_runner.invoke(celery, ["-A", "tests.unit.bin.proj.app", "worker"])
+
+    exit_.assert_called_once_with(1)
 
 
 @pytest.mark.parametrize(("exitcode", "status"), [(3, 3), (None, 0), ("broken", 1)])

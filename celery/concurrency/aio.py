@@ -183,6 +183,8 @@ class LoopWorker:
         self._ready = threading.Event()
         self._tasks: dict[asyncio.Task, AsyncApplyResult | None] = {}
         self._stopped = False
+        #: Runs the blocking calls made on the loop, such as asyncio.to_thread() in a task.
+        self.executor = ThreadPoolExecutor(thread_name_prefix=f"celery-loop-worker-{index}")
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -195,6 +197,7 @@ class LoopWorker:
 
     def _run_loop(self) -> None:
         self._loop = asyncio.new_event_loop()
+        self._loop.set_default_executor(self.executor)
         asyncio.set_event_loop(self._loop)
         self._app.set_current()
         # Signalled from inside the loop so that start() returns once
@@ -667,6 +670,7 @@ class TaskPool(BasePool):
         self._jobs_lock = Lock()
         self._stuck_thread_count = 0
         self._stuck_lock = Lock()
+        self._left_threads: list[threading.Thread] = []
         self._accept_content: set | None = None
 
     def on_start(self) -> None:
@@ -693,6 +697,8 @@ class TaskPool(BasePool):
             f.cancel()
         for w in self._loop_workers:
             w.stop()
+            w.executor.shutdown(wait=False)
+        blocking_calls = [thread for w in self._loop_workers for thread in w.executor._threads]
         self._loop_workers.clear()
         with self._jobs_lock:
             self._async_jobs.clear()
@@ -706,16 +712,25 @@ class TaskPool(BasePool):
         executor, self._executor = self._executor, None
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
+        # A cancelled async task leaves its asyncio.to_thread() call running, and nothing can stop that.
+        deadline = time.monotonic() + self.stuck_thread_grace
+        for thread in blocking_calls:
+            thread.join(max(0, deadline - time.monotonic()))
+        self._left_threads += [thread for thread in blocking_calls if thread.is_alive()]
 
     @property
     def stuck_threads(self) -> int:
-        """How many threads that a hard time limit gave up on are still running."""
+        """How many threads that a hard time limit or the stop of the pool gave up on are still running."""
+        return self._stuck_sync_threads + sum(thread.is_alive() for thread in self._left_threads)
+
+    @property
+    def _stuck_sync_threads(self) -> int:
         return sum(job.stuck for job in list(self._active_futures.values()))
 
     @property
     def sync_threads_all_stuck(self) -> bool:
         """Whether a hard time limit gave up on every sync thread, so no queued sync task can start."""
-        return self.stuck_threads >= self._sync_worker_count
+        return self._stuck_sync_threads >= self._sync_worker_count
 
     def restart(self) -> None:
         self.on_stop()

@@ -1406,6 +1406,32 @@ class test_async_task_shutdown(AioPoolCase):
         assert isinstance(rec.failure, Terminated)
         assert not [record for record in caplog.records if record.name == "asyncio"]
 
+    def test_the_stop_leaves_a_blocking_call_of_a_cancelled_job_behind(self):
+        started, release = threading.Event(), threading.Event()
+
+        def block():
+            started.set()
+            release.wait(10)
+
+        @self.app.task(name="aio.blocks_a_thread", shared=False)
+        async def blocks_a_thread():
+            await asyncio.to_thread(block)
+
+        pool = self.start_pool()
+        pool.stuck_thread_grace = 0.1
+        rec = Recorder()
+        self.apply(pool, "aio.blocks_a_thread", rec)
+        assert started.wait(10)
+        try:
+            pool.stop()
+
+            assert isinstance(rec.failure, Terminated)
+            assert pool.stuck_threads == 1
+            assert not pool.sync_threads_all_stuck
+        finally:
+            release.set()
+        assert wait_until(lambda: pool.stuck_threads == 0)
+
     @pytest.mark.parametrize("error", [None, OSError("rollback failed")])
     def test_a_cancelled_job_does_not_report_how_its_body_ends(self, error):
         started = threading.Event()
