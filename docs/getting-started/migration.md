@@ -347,6 +347,8 @@ results that workers of the other version store.
 - `get()` over Redis polls. It reads the result again after 2 ms, then less and
   less often, up to every `interval` seconds, which is 0.5 by default.
   `on_message` gets the states that a read finds, so it can miss a short one
+- `on_message` of a group gets each member once, when it has finished. Celery
+  also reports `STARTED`, and leaves out a member that finished before the wait
 
 ### Signatures and canvases
 
