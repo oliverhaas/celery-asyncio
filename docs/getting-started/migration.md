@@ -366,8 +366,9 @@ await result.aget(timeout=10)
   client that threads can share
 - An `acks_late` task that raises `MemoryError` fails and is acknowledged. Celery
   stops the worker and leaves the message for the next one
-- A task that raises `CancelledError` fails with `WorkerLostError`. In Celery it
-  fails with the `CancelledError`
+- A task that raises `CancelledError` fails with a `TaskError` that names it. In
+  Celery it fails with the `CancelledError`, which would cancel the task that
+  awaits the result here
 - `celery purge` has a space after `WARNING:`, and
   `beat.cron_starting_deadline=60` after `--` on the command line is read as a
   number. Celery raises a `KeyError`

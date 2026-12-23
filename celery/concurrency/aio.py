@@ -410,13 +410,18 @@ class _TaskExited(Exception):
         self.exc = exc
 
 
-def _worker_lost(exc: BaseException) -> Any:
-    """Build the WorkerLostError info a task that exits its worker reports."""
-    from celery.exceptions import ExceptionInfo, WorkerLostError, reraise
+def _escaped_info(exc: BaseException) -> Any:
+    """Build the failure info for an exception that the tracer let through."""
+    from celery.exceptions import ExceptionInfo, TaskError, WorkerLostError, reraise
 
+    if isinstance(exc, Exception):
+        return ExceptionInfo((type(exc), exc, exc.__traceback__))
     try:
+        if isinstance(exc, asyncio.CancelledError):
+            # Stored as it is, it would cancel the client that reads the result.
+            raise TaskError(f"The task raised {exc!r}") from exc
         reraise(WorkerLostError, WorkerLostError(repr(exc)), exc.__traceback__)
-    except WorkerLostError:
+    except TaskError, WorkerLostError:
         return ExceptionInfo()
 
 
@@ -700,8 +705,7 @@ class TaskPool(BasePool):
             f.cancel()
         for w in self._loop_workers:
             w.stop()
-            w.executor.shutdown(wait=False)
-        blocking_calls = [thread for w in self._loop_workers for thread in w.executor._threads]
+        loop_workers = self._loop_workers[:]
         self._loop_workers.clear()
         with self._jobs_lock:
             self._async_jobs.clear()
@@ -715,7 +719,9 @@ class TaskPool(BasePool):
         executor, self._executor = self._executor, None
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
-        # A cancelled async task leaves its asyncio.to_thread() call running, and nothing can stop that.
+        # A cancelled async task leaves its asyncio.to_thread() call running, and nothing can stop that. A loop that
+        # did not stop in time still reports its tasks through its executor, so that is not shut down here.
+        blocking_calls = [thread for w in loop_workers for thread in list(w.executor._threads)]
         deadline = time.monotonic() + self.stuck_thread_grace
         for thread in blocking_calls:
             thread.join(max(0, deadline - time.monotonic()))
@@ -938,23 +944,19 @@ class TaskPool(BasePool):
                 # here leaves the task looking like it completed and stalls shutdown.
                 raise
             # The task or a library raised it, which fails the task as it fails a sync one.
-            await call_in_thread(
-                self._handle_task_exit, uuid, error_callback, exc, callback, outcomes, drop_cancel=True
-            )
+            await call_in_thread(self._report_escaped, uuid, error_callback, exc, callback, outcomes, drop_cancel=True)
         except GeneratorExit:
             # The loop closes under a task that caught every cancel.
             self._report_terminated(uuid, error_callback)
             raise
         except _TaskExited as exited:
             await call_in_thread(
-                self._handle_task_exit, uuid, error_callback, exited.exc, callback, outcomes, drop_cancel=True
+                self._report_escaped, uuid, error_callback, exited.exc, callback, outcomes, drop_cancel=True
             )
         except (SystemExit, KeyboardInterrupt) as exc:
-            await call_in_thread(self._handle_task_exit, uuid, error_callback, exc, callback, (), drop_cancel=True)
-        except Exception:
-            from celery.exceptions import ExceptionInfo
-
-            await call_in_thread(self._report_failure, uuid, error_callback, ExceptionInfo(), drop_cancel=True)
+            await call_in_thread(self._report_escaped, uuid, error_callback, exc, callback, (), drop_cancel=True)
+        except Exception as exc:
+            await call_in_thread(self._report_escaped, uuid, error_callback, exc, callback, outcomes, drop_cancel=True)
 
     def _cancel_requested(self, uuid: str) -> bool:
         """Whether the pool cancelled the job of the calling asyncio task."""
@@ -965,7 +967,7 @@ class TaskPool(BasePool):
             job = self._async_jobs.get(uuid)
         return job is not None and job.terminated
 
-    def _handle_task_exit(
+    def _report_escaped(
         self,
         uuid: str | None,
         error_callback: Callable | None,
@@ -973,18 +975,21 @@ class TaskPool(BasePool):
         callback: Callable | None,
         outcomes: Sequence[tuple[int, Any, float | None]],
     ) -> None:
-        """Report a task that tried to exit the worker.
+        """Report a task with an exception that the tracer let through.
 
         Upstream reports a task that takes its worker down as WorkerLostError,
         and a shutdown request is handed to the thread that can carry it out.
-        A task that exits after its success, failure or retry is stored, from
+        A task that raises after its success, failure or retry is stored, from
         a handler, a signal receiver or the process cleanup, is reported with
-        that outcome: a lost worker would store a second failure, run its
-        errbacks again, count its chord part again, and requeue it.
+        that outcome: another one would store a second failure, run its
+        errbacks again, count its chord part again, and can requeue it.
         """
+        from celery.exceptions import Reject
+
         self._request_worker_exit(exc)
-        if not outcomes or callback is None:
-            self._report_failure(uuid, error_callback, _worker_lost(exc))
+        # A Reject says what happens to the message, whatever is stored.
+        if not outcomes or callback is None or isinstance(exc, Reject):
+            self._report_failure(uuid, error_callback, _escaped_info(exc))
             return
         logger.warning("Task %s raised %r after its outcome was stored", uuid, exc, exc_info=exc)
         try:
@@ -1245,7 +1250,6 @@ class TaskPool(BasePool):
         job: SyncJob,
     ) -> Any:
         from celery.app.trace import sync_body_window, task_outcome
-        from celery.exceptions import ExceptionInfo
 
         self.app.set_current()
         uuid = args[1] if len(args) > 1 else None
@@ -1270,13 +1274,10 @@ class TaskPool(BasePool):
         except _TaskTimedOut:
             # Already reported by the hard limit.
             return None
-        except Exception:
+        except BaseException as exc:
             # Nothing reads the future, so an exception that escapes the
             # tracer is only reported if it is reported from here.
-            self._report_failure(uuid, error_callback, ExceptionInfo())
-            return None
-        except BaseException as exc:
-            self._handle_task_exit(uuid, error_callback, exc, callback, outcomes)
+            self._report_escaped(uuid, error_callback, exc, callback, outcomes)
             return None
         finally:
             task_outcome.reset(outcome_token)

@@ -7,13 +7,14 @@ import time
 import types
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from itertools import count
 from unittest.mock import Mock, call, patch
 
 import pytest
 
 from celery import concurrency, signals, states
-from celery.app.trace import trace_task_ret
+from celery.app.trace import build_tracer, fast_trace_task, trace_task_ret
 from celery.concurrency.aio import (
     ApplyResult,
     AsyncApplyResult,
@@ -29,6 +30,7 @@ from celery.exceptions import (
     Reject,
     Retry,
     SoftTimeLimitExceeded,
+    TaskError,
     Terminated,
     WorkerLostError,
     WorkerShutdown,
@@ -133,11 +135,22 @@ class AioPoolCase:
         self._pools.append(pool)
         return pool
 
-    def apply(self, pool, name, recorder, args=(), kwargs=None, task_id=None, request=None, **options):
+    def apply(
+        self,
+        pool,
+        name,
+        recorder,
+        args=(),
+        kwargs=None,
+        task_id=None,
+        request=None,
+        target=trace_task_ret,
+        **options,
+    ):
         task_id = task_id or uuid()
         request = {"id": task_id, "task": name, "hostname": "testhost", "delivery_info": {}, **(request or {})}
         pool.apply_async(
-            trace_task_ret,
+            target,
             args=(name, task_id, request, (args, kwargs or {}, {}), None, None),
             accept_callback=recorder.on_accepted,
             timeout_callback=recorder.on_timeout,
@@ -1438,6 +1451,34 @@ class test_async_task_shutdown(AioPoolCase):
             release.set()
         assert wait_until(lambda: pool.stuck_threads == 0)
 
+    def test_a_report_that_outlasts_the_stop_of_its_loop_arrives(self):
+        failing, release = threading.Event(), threading.Event()
+
+        def fail_slowly(task, *args):
+            failing.set()
+            release.wait(10)
+
+        @self.app.task(name="aio.fails_slowly", shared=False, on_failure=fail_slowly)
+        async def fails_slowly():
+            raise KeyError("boom")
+
+        pool = self.start_pool()
+        pool.stuck_thread_grace = 0.1
+        loop_worker = pool._loop_workers[0]
+        rec = Recorder()
+        self.apply(pool, "aio.fails_slowly", rec)
+        assert failing.wait(10)
+        try:
+            with patch.object(loop_worker, "stop"):
+                pool.stop()
+            release.set()
+
+            assert rec.done.wait(10)
+            assert isinstance(rec.result[1].exception, KeyError)
+        finally:
+            release.set()
+            loop_worker.stop()
+
     @pytest.mark.parametrize("error", [None, OSError("rollback failed")])
     def test_a_cancelled_job_does_not_report_how_its_body_ends(self, error):
         started = threading.Event()
@@ -1532,8 +1573,16 @@ class test_flush(AioPoolCase):
 
 class test_async_task_exits(AioPoolCase):
     @pytest.mark.parametrize("in_child", [False, True])
-    @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt, CustomBaseException, asyncio.CancelledError])
-    def test_a_task_exiting_leaves_its_loop_worker_running(self, exc_type, in_child):
+    @pytest.mark.parametrize(
+        ("exc_type", "reported"),
+        [
+            (SystemExit, WorkerLostError),
+            (KeyboardInterrupt, WorkerLostError),
+            (CustomBaseException, WorkerLostError),
+            (asyncio.CancelledError, TaskError),
+        ],
+    )
+    def test_a_task_exiting_leaves_its_loop_worker_running(self, exc_type, reported, in_child):
         async def leave():
             raise exc_type("from the task")
 
@@ -1549,7 +1598,7 @@ class test_async_task_exits(AioPoolCase):
         rec = Recorder()
         self.apply(pool, "aio.exiting", rec)
         assert rec.done.wait(10)
-        assert isinstance(rec.failure, WorkerLostError)
+        assert type(rec.failure) is reported
         assert pool._loop_workers[0]._thread.is_alive()
 
         after = Recorder()
@@ -1583,7 +1632,8 @@ class test_async_task_exits(AioPoolCase):
             worker_state.should_terminate = None
 
     @pytest.mark.parametrize(
-        ("exc", "expected_stop"), [(SystemExit(), None), (WorkerShutdown(3), 3), (CustomBaseException(), None)]
+        ("exc", "expected_stop"),
+        [(SystemExit(), None), (WorkerShutdown(3), 3), (CustomBaseException(), None), (MemoryError(), None)],
     )
     def test_a_task_exiting_after_it_succeeded_is_reported_as_succeeded(self, exc, expected_stop):
         def exit_on_success(self, retval, task_id, args, kwargs):
@@ -1604,6 +1654,21 @@ class test_async_task_exits(AioPoolCase):
             assert worker_state.should_stop == expected_stop
         finally:
             worker_state.should_stop = None
+
+    def test_a_reject_after_the_success_still_decides_over_the_message(self):
+        def reject(self, retval, task_id, args, kwargs):
+            raise Reject("put it back", requeue=True)
+
+        @self.app.task(name="aio.rejects_after_success", shared=False, on_success=reject)
+        async def rejects_after_success():
+            return "done"
+
+        pool = self.start_pool()
+        rec = Recorder()
+        self.apply(pool, "aio.rejects_after_success", rec)
+        assert rec.done.wait(10)
+        assert isinstance(rec.failure, Reject)
+        assert rec.results == []
 
     @pytest.mark.parametrize(
         ("handler", "error", "state"),
@@ -1633,6 +1698,31 @@ class test_async_task_exits(AioPoolCase):
 
 
 class test_sync_task_exits(AioPoolCase):
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_a_cancelled_error_of_the_task_fails_it_for_good(self, is_async):
+        def cancels():
+            raise asyncio.CancelledError("from a library")
+
+        async def cancels_on_the_loop():
+            cancels()
+
+        options = {"name": "aio.cancels", "shared": False, "acks_late": True, "reject_on_worker_lost": True}
+        self.app.task(cancels_on_the_loop if is_async else cancels, **options)
+
+        pool = self.start_pool(sync_workers=1)
+        message = self.TaskMessage("aio.cancels", args=(), kwargs={})
+        req = Request(message, app=self.app, on_ack=Mock(), on_reject=Mock())
+        reported = threading.Event()
+        req.on_failure = report_when_done(req.on_failure, reported)
+        req.execute_using_pool(pool)
+        assert reported.wait(10)
+
+        req._on_ack.assert_called_once()
+        req._on_reject.assert_not_called()
+        assert self.meta(req.id)["status"] == states.FAILURE
+        assert type(self.meta(req.id)["result"]) is TaskError
+        assert "from a library" in str(self.meta(req.id)["result"])
+
     @pytest.mark.parametrize("exc_type", [SystemExit, KeyboardInterrupt, CustomBaseException])
     def test_a_task_exiting_is_reported_as_worker_lost(self, exc_type):
         @self.app.task(name="sync.exiting", shared=False)
@@ -1668,6 +1758,24 @@ class test_sync_task_exits(AioPoolCase):
             assert worker_state.should_stop == expected_stop
         finally:
             worker_state.should_stop = None
+
+    def test_a_task_out_of_memory_after_it_succeeded_is_reported_as_succeeded(self):
+        def exhaust_the_memory(self, retval, task_id, args, kwargs):
+            raise MemoryError
+
+        @self.app.task(name="sync.exhausts_the_memory", shared=False, on_success=exhaust_the_memory)
+        def exhausts_the_memory():
+            return "done"
+
+        exhausts_the_memory.__trace__ = build_tracer(exhausts_the_memory.name, exhausts_the_memory, app=self.app)
+        worker_trace = partial(fast_trace_task, _loc=(self.app.tasks, None, "testhost"))
+
+        pool = self.start_pool(sync_workers=1)
+        rec = Recorder()
+        self.apply(pool, "sync.exhausts_the_memory", rec, target=worker_trace)
+        assert rec.done.wait(10)
+        assert rec.failures == []
+        assert rec.result[:2] == (0, "'done'")
 
     @pytest.mark.parametrize(
         ("handler", "error", "state"),

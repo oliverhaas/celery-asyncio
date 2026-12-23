@@ -391,10 +391,13 @@ result.
 ### Worker loss
 
 A task that raises `SystemExit` or `KeyboardInterrupt` fails with
-`WorkerLostError`, as a task that ends its worker process does upstream. So does
-one that ends with a `CancelledError` of its own or of a library. A task that the
-worker cancelled, for `revoke(terminate=True)`, a time limit or a shutdown, is
-reported as that.
+`WorkerLostError`, as a task that ends its worker process does upstream.
+
+A task that ends with a `CancelledError` of its own or of a library is no lost
+worker. It fails with a `TaskError` that names the `CancelledError`, and
+`task_reject_on_worker_lost` does not requeue it. A task that the worker
+cancelled, for `revoke(terminate=True)`, a time limit or a shutdown, is reported
+as that.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
