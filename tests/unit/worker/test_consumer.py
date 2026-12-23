@@ -23,6 +23,7 @@ from kombu import Consumer as KombuConsumer
 from kombu import Message, Queue
 from kombu.common import Broadcast, QoS
 from kombu.exceptions import ContentDisallowed, DecodeError, OperationalError
+from kombu.transport.memory import Transport as MemoryTransport
 from kombu.utils.limits import TokenBucket
 
 from celery import bootsteps, signals
@@ -754,7 +755,7 @@ class test_Consumer(ConsumerTestCase):
         c.app.connection_for_read = lambda **_: KombuConnection("memory://")
 
         with (
-            patch.object(KombuConnection, "connect", side_effect=ConnectionError("refused")),
+            patch.object(MemoryTransport, "connect", side_effect=ConnectionError("refused")),
             pytest.raises(OperationalError, match="refused"),
         ):
             await c.connect()

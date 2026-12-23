@@ -214,16 +214,17 @@ asyncio.run(main())
 
         assert intervals == [0.01]
 
-    async def test_ensure_connection_can_be_stopped_during_a_wait(self):
+    async def test_ensure_connection_can_be_stopped_during_a_wait(self, monkeypatch):
         conn = Connection("memory://")
-        conn.connect = AsyncMock(side_effect=OSError("broker down"))
+        connect = AsyncMock(side_effect=OSError("broker down"))
+        monkeypatch.setattr(MemoryTransport, "connect", connect)
         stop = Mock(side_effect=[None, SystemExit])
 
         async with asyncio.timeout(20):
             with pytest.raises(SystemExit):
                 await conn.ensure_connection(interval_start=30, callback=stop)
 
-        conn.connect.assert_awaited_once()
+        connect.assert_awaited_once()
 
     async def test_ensure_connection_does_not_retry_a_bad_argument(self, monkeypatch):
         conn = Connection("memory://")
