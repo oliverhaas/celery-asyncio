@@ -191,8 +191,10 @@ class Connection:
         return _scheme_of(self._url)
 
     @property
-    def transport(self) -> BaseTransport | None:
-        """Get the transport."""
+    def transport(self) -> BaseTransport:
+        """The transport, which only connects with :meth:`connect`."""
+        if self._transport is None:
+            self._transport = self._transport_cls(url=self._url, **self._options_with_timeout())
         return self._transport
 
     @property
@@ -234,10 +236,8 @@ class Connection:
         self._closed = False
         others = len(self.alt) - 1
         while True:
-            if self._transport is None:
-                self._transport = self._transport_cls(url=self._url, **self._options_with_timeout())
             try:
-                await self._transport.connect()
+                await self.transport.connect()
             except Exception as exc:
                 if others <= 0 or not isinstance(exc, (*self.connection_errors, OSError)):
                     self._failure = exc

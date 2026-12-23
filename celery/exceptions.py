@@ -12,6 +12,12 @@ from typing import TYPE_CHECKING
 from click import ClickException
 from kombu.exceptions import OperationalError
 
+try:
+    # OpenTelemetry finds the exception of a failed task only in an instance of this class.
+    from billiard.einfo import ExceptionInfo as _BilliardExceptionInfo
+except ImportError:
+    _BilliardExceptionInfo = object
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -338,7 +344,7 @@ class CeleryCommandException(ClickException):
 # =============================================================================
 
 
-class ExceptionInfo:
+class ExceptionInfo(_BilliardExceptionInfo):
     """Exception wrapping an exception and its traceback.
 
     This stores exception information for later reporting.

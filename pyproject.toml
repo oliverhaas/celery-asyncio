@@ -568,6 +568,7 @@ ignore_missing_imports = true
 module = [
   "aio_pika.*",
   "aiormq.*",
+  "billiard.*",
   "brotli.*",
   "click_plugins.*",
   "django.*",

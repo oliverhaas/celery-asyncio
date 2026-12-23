@@ -25,7 +25,7 @@ class test_Connection:
         assert conn._url == "redis://localhost:6379"
         assert conn._scheme == "redis"
         assert not conn.is_connected
-        assert conn.transport is None
+        assert conn.transport.driver_type == "redis"
 
     def test_init_memory(self):
         conn = Connection("memory://")
@@ -84,7 +84,6 @@ asyncio.run(main())
         assert conn.is_connected
         await conn.close()
         assert not conn.is_connected
-        assert conn.transport is None
 
     async def test_close_idempotent(self):
         conn = Connection("memory://")
@@ -288,7 +287,6 @@ asyncio.run(main())
         from kombu.transport.valkey_redis import Transport
 
         conn = Connection("redis://localhost:6379")
-        assert conn.transport is None
         assert conn.connection_errors == Transport.connection_errors
         assert conn.channel_errors == Transport.channel_errors
         assert conn.resource_locked_errors == Transport.resource_locked_errors
@@ -492,7 +490,6 @@ class test_Connection_close:
         assert conn.is_connected
 
         await conn.close()
-        assert conn.transport is None
         assert not conn.is_connected
 
 
