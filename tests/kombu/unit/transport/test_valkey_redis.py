@@ -2469,7 +2469,10 @@ class TestPersistentConsumerTasks:
         with pytest.raises(RedisConnectionError, match="connection lost"):
             await ch.drain_events(timeout=0.01)
 
-    async def test_both_iterations_failing_reports_the_second_one(self, caplog):
+    @pytest.mark.parametrize(
+        ("error", "traceback"), [(RedisConnectionError("connection lost"), False), (KeyError("body"), True)]
+    )
+    async def test_both_iterations_failing_reports_the_second_one(self, caplog, error, traceback):
         ch = _make_channel(block_timeout=0.05)
         ch._consumers["tag1"] = ("q1", MagicMock(), True)
         ch._exchanges["fan"] = {"type": "fanout"}
@@ -2478,16 +2481,16 @@ class TestPersistentConsumerTasks:
         ch._consumers["tag2"] = ("fq1", MagicMock(), True)
 
         async def fail(*args, **kwargs):
-            raise RedisConnectionError("connection lost")
+            raise error
 
         ch._consume_regular = fail
         ch._xread_wait = fail
 
         with caplog.at_level("WARNING", logger="kombu.transport.valkey_redis"):
-            with pytest.raises(RedisConnectionError):
+            with pytest.raises(type(error)):
                 await ch.drain_events(timeout=1.0)
 
-        assert [rec.message for rec in caplog.records] == ["Consumer iteration failed."]
+        assert [(rec.args, bool(rec.exc_info)) for rec in caplog.records] == [((error,), traceback)]
 
 
 class TestPeriodicTasks:
@@ -2720,14 +2723,35 @@ class TestClosePeriodicTasks:
         # Should not raise
         await ch.close()
 
-    async def test_close_requeue_error_logged(self):
+    async def test_close_logs_one_line_for_all_messages_it_cannot_return(self, caplog):
         ch = _make_channel()
-        ch._requeue_by_tag = AsyncMock(side_effect=ConnectionError("lost"))
-        ch._delivered["tag1"] = ("q1", MagicMock())
+        lost = ConnectionError("lost")
+        ch._requeue_by_tag = AsyncMock(side_effect=lost)
+        ch._delivered.update({tag: ("q1", MagicMock()) for tag in ("tag1", "tag2")})
 
-        # Should not raise despite requeue failure
         await ch.close()
-        assert len(ch._delivered) == 0
+
+        assert [record.args for record in caplog.records] == [(2, lost)]
+        assert ch._delivered == {}
+
+    async def test_a_close_without_a_connection_logs_no_traceback(self, caplog):
+        ch = _make_channel()
+        ch._prefetch_buffer.append(("events", "tag", b"{}", 0, 1.0))
+        ch._fanout_queues["pidbox"] = ("celery.pidbox", "")
+        ch.active_fanout_queues.add("pidbox")
+        for queue in ("events", "pidbox"):
+            ch.auto_delete_queues.add(queue)
+            ch._consumers[queue] = (queue, MagicMock(), False)
+        lost = redis.exceptions.ConnectionError("lost")
+        ch.client.zadd = AsyncMock(side_effect=lost)
+        ch._delete_queue_script = AsyncMock(side_effect=lost)
+
+        await ch.close()
+
+        assert [(record.args, record.exc_info) for record in caplog.records] == [
+            ((1, "'events'", lost), None),
+            (("events", lost), None),
+        ]
 
     async def test_close_auto_delete_error_ignored(self):
         ch = _make_channel()
@@ -2966,46 +2990,27 @@ class TestFailingCallback:
         ch.client.zadd = AsyncMock()
         return ch
 
-    async def test_the_message_goes_back_through_the_counting_requeue(self):
+    async def test_the_message_stays_with_the_consumer(self):
         ch = self._channel_with_a_broken_callback()
-        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
+        payload = json.dumps({"body": "hi", "properties": {}, "headers": {}})
 
-        assert await ch._deliver_to_consumer("q1", msg) is True
+        with pytest.raises(ValueError, match="bad task"):
+            await ch._deliver_claimed("q1", "dtag1", payload, 0, 1000.0)
 
-        ch._requeue_by_tag.assert_awaited_once_with("dtag1")
+        assert "dtag1" in ch._delivered
+        ch._requeue_by_tag.assert_not_called()
         ch.client.zadd.assert_not_called()
-        assert "dtag1" not in ch._delivered
 
-    async def test_the_failure_is_logged_with_its_traceback(self, caplog):
-        ch = self._channel_with_a_broken_callback()
-        msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
-
-        with caplog.at_level(logging.ERROR, logger="kombu.transport.valkey_redis"):
-            await ch._deliver_to_consumer("q1", msg)
-
-        record = next(r for r in caplog.records if r.levelno == logging.ERROR)
-        assert "dtag1" in record.getMessage()
-        assert record.exc_info is not None
-        assert isinstance(record.exc_info[1], ValueError)
-
-    async def test_a_fanout_delivery_has_nothing_to_requeue(self):
+    async def test_a_fanout_delivery_leaves_nothing_behind(self):
         ch = self._channel_with_a_broken_callback(no_ack=True)
         ch._fanout_tags.add("dtag1")
         msg = ch._create_message("q1", b'{"body": "hi", "properties": {}, "headers": {}}', "dtag1")
 
-        assert await ch._deliver_to_consumer("q1", msg) is True
+        with pytest.raises(ValueError, match="bad task"):
+            await ch._deliver_to_consumer("q1", msg)
 
-        ch._requeue_by_tag.assert_not_called()
-        assert "dtag1" not in ch._fanout_tags
-
-    async def test_the_claimed_path_does_not_restore_on_top_of_the_requeue(self):
-        ch = self._channel_with_a_broken_callback()
-        payload = json.dumps({"body": "hi", "properties": {}, "headers": {}})
-
-        assert await ch._deliver_claimed("q1", "dtag1", payload, 0, 1000.0) is True
-
-        ch._requeue_by_tag.assert_awaited_once_with("dtag1")
-        ch.client.zadd.assert_not_called()
+        assert not ch._fanout_tags
+        assert not ch._delivered
 
     async def test_a_cancelled_delivery_still_restores_without_counting(self):
         ch = _make_channel()
@@ -3321,6 +3326,8 @@ class TestPrefetchWindow:
 
     def _channel(self):
         ch = Channel.__new__(Channel)
+        ch._channel_id = "c1"
+        ch._lost_claim = None
         ch._global_keyprefix = ""
         ch._visibility_timeout = 100
         ch._requeue_check_interval = 10

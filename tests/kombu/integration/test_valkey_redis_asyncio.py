@@ -316,6 +316,42 @@ class TestConsumer:
 
         await channel.queue_purge(queue_name)
 
+    async def test_a_content_type_only_the_consumer_accepts_is_delivered_without_a_warning(
+        self, connection, channel, caplog
+    ):
+        caplog.set_level("WARNING", logger="kombu")
+        queue_name = f"test_consumer_accept_{uuid4()}"
+        await connection.Producer(channel=channel).publish({"n": 1}, routing_key=queue_name, serializer="pickle")
+        received = []
+        consumer = connection.Consumer(
+            [Queue(queue_name)],
+            channel=channel,
+            callbacks=[lambda body, message: received.append(body)],
+            accept=["pickle"],
+            no_ack=True,
+        )
+        await consumer.consume()
+
+        await channel.drain_events(timeout=5)
+
+        assert received == [{"n": 1}]
+        assert caplog.messages == []
+
+    async def test_consumer_arguments_of_another_broker_are_accepted(self, channel):
+        queue_name = f"test_consumer_arguments_{uuid4()}"
+        await channel.publish(JSON_MESSAGE, exchange="", routing_key=queue_name)
+        received = []
+        await channel.basic_consume(
+            queue_name,
+            callback=lambda body, message: received.append(message),
+            no_ack=True,
+            arguments={"x-priority": 5},
+        )
+
+        assert await channel.drain_events(timeout=5)
+
+        assert len(received) == 1
+
 
 class TestSimpleQueue:
     """Test SimpleQueue class."""
@@ -497,6 +533,26 @@ async def load_bindings(channel, exchange):
 
 
 class TestFanoutDelivery:
+    async def test_a_failing_callback_does_not_cost_another_queue_of_the_exchange_its_message(self, channel):
+        exchange = Exchange(f"fanout-{uuid4()}", type="fanout")
+        await channel.declare_exchange(exchange)
+        seen = []
+
+        def explode(body, message):
+            seen.append(message.delivery_info["routing_key"])
+            raise ValueError("bad event")
+
+        for name in ("one", "two"):
+            await channel.declare_queue(Queue(name, exchange))
+            await channel.basic_consume(name, callback=explode, no_ack=True)
+        await channel.publish(JSON_MESSAGE, exchange=exchange.name, routing_key="")
+
+        with pytest.raises(ValueError, match="bad event"):
+            await channel.drain_events(timeout=5)
+
+        assert sorted(seen) == ["one", "two"]
+        await channel.client.delete(channel._fanout_stream_key(exchange.name))
+
     async def test_every_queue_of_an_exchange_gets_the_message(self, channel):
         exchange = Exchange(f"fanout-{uuid4()}", type="fanout")
         await channel.declare_exchange(exchange)
@@ -781,8 +837,10 @@ class TestDeliveryTracking:
 
         await channel.queue_purge(queue_name)
 
-    async def test_acks_sent_together_remove_every_message(self, channel):
+    @pytest.mark.parametrize("task_factory", [None, asyncio.eager_task_factory])
+    async def test_acks_sent_together_remove_every_message(self, channel, task_factory):
         """Acks made at once share one script call and each still does its whole job."""
+        asyncio.get_running_loop().set_task_factory(task_factory)
         queue_name = "test_acks_sent_together"
         await channel.queue_purge(queue_name)
         for _ in range(5):
@@ -1030,12 +1088,7 @@ class TestDeliveryTracking:
             assert await channel.client.exists(channel._message_key(second.delivery_tag)) == 0
             assert await channel.get(queue_name, no_ack=False) is None
 
-    async def test_a_failing_callback_stops_at_the_delivery_limit(self):
-        """A consumer callback that raises used to redeliver forever.
-
-        The message was put back with a plain ZADD, so delivery_count never
-        moved and the limit never applied.
-        """
+    async def test_the_error_of_a_callback_reaches_the_caller_and_counts_when_the_channel_closes(self):
         queue_name = "test_failing_callback_limit"
         seen: list[int] = []
 
@@ -1047,11 +1100,13 @@ class TestDeliveryTracking:
             channel = await conn.channel()
             await channel.queue_purge(queue_name)
             await channel.publish(JSON_MESSAGE, exchange="", routing_key=queue_name)
-            await channel.basic_consume(queue_name, callback=explode)
-
-            for _ in range(10):
-                if not await channel.drain_events(timeout=0):
-                    break
+            for _ in range(3):
+                consumer = await conn.channel()
+                await consumer.basic_consume(queue_name, callback=explode)
+                with pytest.raises(ValueError, match="bad task"):
+                    await consumer.drain_events(timeout=5)
+                assert not await consumer.drain_events(timeout=0)
+                await consumer.close()
 
             assert seen == [0, 1, 2]
             assert await channel.client.zcard(channel._queue_key(queue_name)) == 0
@@ -1304,6 +1359,7 @@ async def own_db():
 class TestDatabaseOfCelery:
     async def test_the_messages_that_wait_there_are_named_once(self, own_db, caplog, monkeypatch):
         monkeypatch.setattr(valkey_redis, "_searched_queues", set())
+        caplog.set_level("WARNING", logger="kombu")
         first, second = [await conn.default_channel() for conn in own_db]
         prefix = first._global_keyprefix
         await first.client.rpush(f"{prefix}tasks", "a", "b")
@@ -1536,6 +1592,69 @@ class TestPrefetchWindow:
 
         assert [message.payload for message in delivered] == [{"n": 0}, {"n": 0}]
         await delivered[1].ack()
+
+    @staticmethod
+    def _lose_the_answer(channel, monkeypatch, *, ran):
+        script = channel._consume_script
+
+        async def cut(**kwargs):
+            monkeypatch.setattr(channel, "_consume_script", script)
+            if ran:
+                await script(**kwargs)
+            raise RedisConnectionError("Connection closed by server.")
+
+        monkeypatch.setattr(channel, "_consume_script", cut)
+
+    @pytest.mark.parametrize("fast_mode", [True, False])
+    @pytest.mark.parametrize("closes", [True, False])
+    async def test_messages_whose_claim_lost_its_answer_come_at_once(
+        self, connection, channel, monkeypatch, closes, fast_mode
+    ):
+        queue_name = f"test_lost_claim_{uuid4()}"
+        await self._publish(channel, queue_name, 3)
+        await channel._get_consume_script()
+        received = []
+
+        def on_message(body, message):
+            received.append(body["n"])
+
+        await channel.basic_consume(queue_name, callback=on_message)
+        await channel.basic_qos(prefetch_count=3)
+        channel._consume_fast_mode = fast_mode
+        self._lose_the_answer(channel, monkeypatch, ran=True)
+        with pytest.raises(RedisConnectionError):
+            await channel.drain_events(timeout=5)
+
+        reader = channel
+        if closes:
+            await channel.close()
+            reader = await connection.channel()
+            await reader.basic_consume(queue_name, callback=on_message)
+        while await reader.drain_events(timeout=0):
+            pass
+
+        assert sorted(received) == [0, 1, 2]
+
+    async def test_a_claim_that_never_ran_leaves_the_messages_of_others_alone(self, connection, channel, monkeypatch):
+        queue_name = f"test_claim_not_run_{uuid4()}"
+        await self._publish(channel, queue_name, 1)
+        first = await self._consume_one(channel, queue_name)
+        await first.requeue()
+        other = await connection.channel()
+        await self._consume_one(other, queue_name)
+        self._lose_the_answer(channel, monkeypatch, ran=False)
+        with pytest.raises(RedisConnectionError):
+            await channel._fast_consume([queue_name])
+
+        await channel.close()
+
+        assert await other.client.zcard(other._queue_key(queue_name)) == 0
+
+    async def _consume_one(self, channel, queue_name):
+        received = []
+        await channel.basic_consume(queue_name, callback=lambda body, message: received.append(message))
+        assert await channel._fast_consume([queue_name])
+        return received[0]
 
     async def test_a_cancel_puts_the_unread_batch_back(self, channel):
         queue_name = "test_prefetch_cancel"

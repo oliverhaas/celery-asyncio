@@ -11,8 +11,9 @@
 --       [3] = seconds until the visibility deadline, by the clock of the server,
 --       [4] = messages_index_prefix, [5] = max messages to return,
 --       [6] = '1' to delete what is returned, for a caller that will not ack it,
---       [7..6+N] = queue_name_1, queue_name_2, ... (raw names, in KEYS order)
---       [7+N..9+N] = optional: key, score and tag of a message that BZMPOP took off
+--       [7] = key that notes what this call took, or '', [8] = id of this call,
+--       [9..8+N] = queue_name_1, queue_name_2, ... (raw names, in KEYS order)
+--       [9+N..11+N] = optional: key, score and tag of a message that BZMPOP took off
 --             its queue. It goes back first, so that it is claimed like any other.
 -- Returns: a flat {queue_name, delivery_tag, payload, delivery_count, score, ...}
 -- of up to `max messages` groups, or nil when nothing was available at all. The
@@ -28,10 +29,11 @@ local delete = ARGV[6] == '1'
 local num_queues = #KEYS
 local max_attempts = 100 + wanted
 local out = {}
+local note = {ARGV[8]}
 local found = 0
 
-if ARGV[7 + num_queues] then
-    redis.call('ZADD', ARGV[7 + num_queues], 'NX', ARGV[8 + num_queues], ARGV[9 + num_queues])
+if ARGV[9 + num_queues] then
+    redis.call('ZADD', ARGV[9 + num_queues], 'NX', ARGV[10 + num_queues], ARGV[11 + num_queues])
 end
 
 for _attempt = 1, max_attempts do
@@ -60,7 +62,7 @@ for _attempt = 1, max_attempts do
     end
 
     local tag = result[1]
-    local queue_name = ARGV[6 + best_idx]
+    local queue_name = ARGV[8 + best_idx]
 
     -- Fetch message data
     local message_key = global_keyprefix .. message_key_prefix .. tag
@@ -84,6 +86,7 @@ for _attempt = 1, max_attempts do
         out[#out + 1] = fields[1]
         out[#out + 1] = fields[2] or '0'
         out[#out + 1] = result[2]
+        note[#note + 1] = tag
         found = found + 1
         if found >= wanted then
             break
@@ -96,6 +99,12 @@ end
 
 if found == 0 then
     return nil  -- Nothing available
+end
+
+-- When this answer gets lost with the connection, the channel can still give the
+-- messages back. It asks within seconds, or not at all.
+if ARGV[7] ~= '' then
+    redis.call('SET', ARGV[7], table.concat(note, ' '), 'EX', 60)
 end
 
 return out

@@ -88,7 +88,7 @@ from ssl import CERT_NONE
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kombu.exceptions import ConnectionError, InconsistencyError, OperationalError
+from kombu.exceptions import ConnectionError, ContentDisallowed, InconsistencyError, OperationalError
 from kombu.log import get_logger
 from kombu.message import Message
 from kombu.transport._valkey_redis_compat import (
@@ -149,6 +149,7 @@ MESSAGE_KEY_PREFIX = "message:"
 MESSAGES_INDEX_PREFIX = "messages_index:"
 MESSAGES_RENEWED_PREFIX = "messages_renewed:"
 QUEUE_CONSUMERS_PREFIX = "queue_consumers:"
+LAST_CLAIM_PREFIX = "last_claim:"
 PUBLISHED_KEY = "published"
 BINDING_KEY_PREFIX = "_kombu.binding."
 
@@ -300,6 +301,11 @@ def _is_wrongtype(exc: Exception) -> bool:
     return "WRONGTYPE" in str(exc)
 
 
+def _unless_connection_lost(exc: BaseException) -> BaseException | None:
+    """The error to log with its traceback, which says nothing about a lost connection."""
+    return None if isinstance(exc, _redis_connection_errors) else exc
+
+
 def _parse_db_from_url(url: str) -> str:
     """Extract database number from Redis URL."""
     # The client libraries parse the URL as well, but show the password when that fails.
@@ -420,11 +426,15 @@ class Channel:
         # Message tracking
         self._delivered: dict[str, tuple[str, Message]] = {}  # tag → (queue, msg)
         self._fanout_tags: set[str] = set()
+        # The unacked messages whose callback raised.
+        self._failed_tags: set[str] = set()
         self._prefetch_count = 0
         self._prefetch_buffer: deque[tuple[str, str, bytes, int, float]] = deque()
         # Messages a consume round-trip is fetching that are not in _delivered
         # or the buffer yet. They count against the prefetch window already.
         self._claims_in_flight = 0
+        # The id of a claim whose answer never came, and the tag that BZMPOP had popped for it.
+        self._lost_claim: tuple[str, str | None] | None = None
         # Set whenever the prefetch window can have room again; a consume
         # iteration facing a full window waits on it.
         self._slot_freed = asyncio.Event()
@@ -514,6 +524,9 @@ class Channel:
 
     def _messages_index_key(self, queue: str) -> str:
         return self._prefixed(f"{MESSAGES_INDEX_PREFIX}{queue}")
+
+    def _last_claim_key(self) -> str:
+        return self._prefixed(f"{LAST_CLAIM_PREFIX}{self._channel_id}")
 
     def _messages_renewed_key(self, queue: str) -> str:
         return self._prefixed(f"{MESSAGES_RENEWED_PREFIX}{queue}")
@@ -1002,9 +1015,12 @@ class Channel:
         """Stop to consume an auto-delete queue, and delete it if nobody else consumes it."""
         try:
             await self._remove_queue(queue, set(self._binding_members.get(queue, ())), leaving=self._channel_id)
-        except Exception:
+        except Exception as exc:
             # Reported rather than raised, as the rest of a shutdown still has to happen.
-            logger.warning("Could not delete auto-delete queue %r.", queue, exc_info=True)
+            # After a lost connection x-expires or the next consumer that leaves does it.
+            logger.warning(
+                "Could not delete auto-delete queue %r: %s", queue, exc, exc_info=_unless_connection_lost(exc)
+            )
 
     # ---- publish -----------------------------------------------------------
 
@@ -1475,7 +1491,7 @@ class Channel:
             else:
                 # Both iterations failed in the same wait. Only one can be
                 # raised, so the other is reported here.
-                logger.warning("Consumer iteration failed.", exc_info=error)
+                logger.warning("Consumer iteration failed: %r", error, exc_info=_unless_connection_lost(error))
         if failure is not None:
             if isinstance(failure, _redis_channel_errors) and str(failure).startswith("UNBLOCKED"):
                 # The server ended the blocking read (the node became a replica, or CLIENT UNBLOCK ... ERROR).
@@ -1612,6 +1628,8 @@ class Channel:
 
     async def _fast_consume(self, queues: list[str]) -> bool:
         """FAST mode: atomic Lua script for non-blocking consume."""
+        if self._lost_claim:
+            await self._return_lost_claim(*self._lost_claim)
         if await self._deliver_buffered():
             return True
         if self._room() == 0 or not await self._claim(queues):
@@ -1627,6 +1645,7 @@ class Channel:
         room = self._room()
         batch = 1 if room is None else min(max(room, 1), MAX_CONSUME_BATCH)
         queue_keys = [self._queue_key(q) for q in queues]
+        claim_id = str(uuid.uuid4())
 
         self._claims_in_flight += batch
         try:
@@ -1642,10 +1661,15 @@ class Channel:
                     batch,
                     # Not even for a no_ack consumer: it can go before it gets the message.
                     0,
+                    self._last_claim_key(),
+                    claim_id,
                     *queues,
                     *(popped or ()),
                 ],
             )
+        except BaseException:
+            self._lost_claim = (claim_id, popped[2] if popped else None)
+            raise
         finally:
             # The script can claim fewer than it was asked for.
             self._claims_in_flight -= batch
@@ -1657,6 +1681,18 @@ class Channel:
         # Buffered before anything awaits, so the window never loses count.
         self._prefetch_buffer.extend(self._parse_consume_result(result[i : i + 5]) for i in range(0, len(result), 5))
         return True
+
+    async def _return_lost_claim(self, claim_id: str, popped: str | None) -> None:
+        """Put back what a claim took although its answer got lost.
+
+        ``popped`` is back on its queue already, so another worker can have it.
+        """
+        noted_id, *tags = (await self.client.get(self._last_claim_key()) or b"-").decode().split()
+        self._lost_claim = None
+        if noted_id == claim_id:
+            for delivery_tag in tags:
+                if delivery_tag != popped:
+                    await self._requeue_by_tag(delivery_tag, leftmost=True, counted=False)
 
     async def _deliver_buffered(self) -> bool:
         """Hand out the next claimed message waiting in the buffer."""
@@ -1677,6 +1713,10 @@ class Channel:
         message = self._create_message(queue_name, payload, delivery_tag, delivery_count)
         try:
             delivered = await self._deliver_to_consumer(queue_name, message)
+        except Exception:
+            # The consumer has it. As in kombu, its error goes to the caller of
+            # drain_events and the message stays unacked.
+            raise
         except BaseException:
             # The script already popped this tag, so a cancellation here would hide
             # the message until the visibility timeout. Put it back uncounted: nobody saw it.
@@ -1712,14 +1752,15 @@ class Channel:
         try:
             for queue, tags in scores.items():
                 await self.client.zadd(self._queue_key(queue), tags)
-        except Exception:
+        except Exception as exc:
             # Reported rather than raised so the cancellation is not masked; the
             # messages stay in messages_index and the sweep re-enqueues them.
             logger.warning(
-                "Could not put %d message(s) back on %s; the visibility timeout restores them.",
+                "Could not put %d message(s) back on %s; the visibility timeout restores them: %s",
                 sum(map(len, scores.values())),
                 ", ".join(map(repr, scores)),
-                exc_info=True,
+                exc,
+                exc_info=_unless_connection_lost(exc),
             )
 
     async def _slow_consume(self, queues: list[str], timeout: float) -> bool:
@@ -1829,16 +1870,23 @@ class Channel:
                     if queue in self.active_fanout_queues and self._fanout_stream_key(exchange) == stream_key
                 ]
                 delivered = False
+                failure: Exception | None = None
                 for queue in queues:
                     delivery_tag = self._next_delivery_tag()
                     message = self._create_message(queue, payload, delivery_tag)
                     message.properties["delivery_tag"] = delivery_tag
                     self._fanout_tags.add(delivery_tag)
-                    if await self._deliver_to_consumer(queue, message):
-                        delivered = True
-                    else:
-                        # Nothing to restore to, as the stream offset has moved.
-                        self._fanout_tags.discard(delivery_tag)
+                    try:
+                        if await self._deliver_to_consumer(queue, message):
+                            delivered = True
+                        else:
+                            # Nothing to restore to, as the stream offset has moved.
+                            self._fanout_tags.discard(delivery_tag)
+                    except Exception as error:
+                        # The other queues first, as nobody reads this again.
+                        failure = failure or error
+                if failure is not None:
+                    raise failure
                 return delivered
 
         return False
@@ -1908,6 +1956,9 @@ class Channel:
 
                 try:
                     body = message.decode()
+                except ContentDisallowed:
+                    # Only the consumer knows what it accepts, and decodes it again.
+                    body = message.body
                 except Exception:
                     # The consumer gets the raw body; the transport cannot know
                     # which content types this consumer accepts.
@@ -1924,44 +1975,16 @@ class Channel:
                     result = callback(body, message)
                     if asyncio.iscoroutine(result):
                         await result
-                except Exception as error:
-                    await self._on_callback_failure(queue, delivery_tag, error)
-                if no_ack:
-                    # No ack will come to drop the tag, and gossip gets one per event.
-                    self._fanout_tags.discard(delivery_tag)
+                except Exception:
+                    if delivery_tag in self._delivered:
+                        self._failed_tags.add(delivery_tag)
+                    raise
+                finally:
+                    if no_ack:
+                        # No ack will come to drop the tag, and gossip gets one per event.
+                        self._fanout_tags.discard(delivery_tag)
                 return True
         return False
-
-    async def _on_callback_failure(
-        self,
-        queue: str,
-        delivery_tag: str,
-        error: Exception,
-    ) -> None:
-        """Requeue a message whose consumer callback raised.
-
-        The attempt counts as a delivery, so the message goes back through the
-        requeue script rather than a plain ZADD: it increments
-        ``delivery_count``, which is what makes ``delivery_limit`` drop a
-        payload that breaks the callback every single time. Without the
-        increment such a message circulates forever.
-
-        It goes back at its own priority score rather than at the head, so the
-        rest of the queue is served before the next attempt.
-        """
-        logger.error(
-            "Consumer callback for queue %r raised on message %s; requeuing it.",
-            queue,
-            delivery_tag,
-            exc_info=error,
-        )
-        self._forget_delivery(delivery_tag)
-        if delivery_tag in self._fanout_tags:
-            # A fanout delivery has no message hash to requeue from and the
-            # stream offset has already moved past it.
-            self._fanout_tags.discard(delivery_tag)
-            return
-        await self._requeue_by_tag(delivery_tag)
 
     # ---- ack / reject / recover -------------------------------------------
 
@@ -1971,6 +1994,7 @@ class Channel:
         Callers run it before their own round-trip to Redis, so an iteration
         waiting for room claims the next message meanwhile.
         """
+        self._failed_tags.discard(delivery_tag)
         entry = self._delivered.pop(delivery_tag, None)
         if entry is not None:
             self._slot_freed.set()
@@ -2006,7 +2030,8 @@ class Channel:
             # retrieved.
             done.add_done_callback(_consume_outcome)
             batch = self._ack_batch = ([], done)
-            flush = loop.create_task(self._flush_acked(batch))
+            # Not loop.create_task: an eager task would send the batch before anybody has joined it.
+            flush = asyncio.Task(self._flush_acked(batch), loop=loop)
             self._ack_flushes.add(flush)
             flush.add_done_callback(partial(self._acked_flushed, batch))
         batch[0].append((queue, delivery_tag))
@@ -2098,6 +2123,7 @@ class Channel:
                 await self._requeue_by_tag(delivery_tag, leftmost=True)
         self._delivered.clear()
         self._fanout_tags.clear()
+        self._failed_tags.clear()
         self._slot_freed.set()
 
     async def _requeue_by_tag(
@@ -2113,7 +2139,7 @@ class Channel:
         the messages_index with a new queue_at score. It also enforces
         ``delivery_limit``, since a consumer rejecting in a tight loop never
         lets the sweep see the message come due. ``counted=False`` leaves that
-        limit alone, for messages that go back because the channel closes.
+        limit alone, for messages that only go back because the channel closes.
 
         Returns False when the message was not found or was dropped at the
         delivery limit.
@@ -2432,6 +2458,8 @@ class Channel:
                 MESSAGES_INDEX_PREFIX,
                 1,
                 1 if no_ack else 0,
+                "",
+                "",
                 queue,
             ],
         )
@@ -2524,16 +2552,26 @@ class Channel:
         # basic_ack runs on the same loop, so a tag can be acked mid-drain;
         # skipping it then keeps the intent explicit rather than relying on the
         # requeue script's missing-hash guard to no-op.
-        for delivery_tag, (queue, _) in list(self._delivered.items()):
+        errors = []
+        if self._lost_claim:
+            try:
+                await self._return_lost_claim(*self._lost_claim)
+            except Exception as exc:
+                errors.append(exc)
+        for delivery_tag in list(self._delivered):
             if delivery_tag not in self._fanout_tags and delivery_tag in self._delivered:
                 try:
-                    await self._requeue_by_tag(delivery_tag, leftmost=True, counted=False)
-                except Exception:
-                    logger.warning(
-                        "Failed to requeue %s to %s",
-                        delivery_tag,
-                        queue,
-                    )
+                    # One that always fails must reach the delivery limit some day.
+                    failed = delivery_tag in self._failed_tags
+                    await self._requeue_by_tag(delivery_tag, leftmost=True, counted=failed)
+                except Exception as exc:
+                    errors.append(exc)
+        if errors:
+            logger.warning(
+                "Could not return all unacked messages, the visibility timeout restores them. %d error(s), the first: %r",
+                len(errors),
+                errors[0],
+            )
 
         for queue in self._regular_queues():
             if self._shares_auto_delete(queue):
