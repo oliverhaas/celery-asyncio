@@ -384,6 +384,7 @@ class TestRefusal:
             pytest.param(lambda name: {"exchange": f"{name}-missing"}, "no exchange", id="exchange"),
             pytest.param(lambda name: {"body": "x" * 17_000_000}, "larger than", id="size"),
             pytest.param(lambda name: {"expiration": -5}, "PRECONDITION_FAILED", id="expiration"),
+            pytest.param(lambda name: {"user_id": "nobody"}, "user_id property", id="user_id"),
         ],
     )
     async def test_only_the_refused_publish_fails_and_the_others_arrive_once(self, connection, bound, refused, error):
@@ -402,6 +403,27 @@ class TestRefusal:
         assert results == [None] * 59
         assert retries == []
         assert sorted(await self.arrived(connection, bound)) == [i for i in range(60) if i != 30]
+
+    async def test_an_exchange_that_has_refused_a_publish_disturbs_no_other(self, connection, bound):
+        async with Connection(AMQP_URL) as other:
+            admin = (await other.default_channel())._aio_channel
+            internal = await admin.declare_exchange(f"{bound.name}-internal", auto_delete=False, internal=True)
+        async with connection.Producer(auto_declare=False) as producer:
+            with pytest.raises(connection.refused_errors, match="internal exchange"):
+                await producer.publish(0, exchange=internal.name, routing_key="k")
+
+            results = await asyncio.gather(
+                *(
+                    producer.publish(i, exchange=bound.exchange if i % 2 else internal.name, routing_key="k")
+                    for i in range(60)
+                ),
+                return_exceptions=True,
+            )
+            await producer.channel.exchange_delete(internal.name)
+
+        assert results[1::2] == [None] * 30
+        assert all("internal exchange" in str(error) for error in results[::2])
+        assert sorted(await self.arrived(connection, bound)) == list(range(1, 60, 2))
 
     async def test_an_exchange_deleted_by_somebody_else_comes_back_with_its_bindings(self, connection, bound):
         async with connection.Producer(auto_declare=False) as producer, Connection(AMQP_URL) as other:

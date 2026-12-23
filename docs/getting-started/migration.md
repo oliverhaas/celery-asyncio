@@ -397,6 +397,8 @@ results that workers of the other version store.
 - `Connection.as_uri()` shows the virtual host as it was written, so `%2F` stays
   `%2F`
 - Workers also look for each other at start (mingle) on Valkey and PostgreSQL
+- A worker opens about 11 AMQP channels on RabbitMQ over its connections. With a
+  smaller `max-channels` limit for its user, RabbitMQ closes them again
 - `worker_process_init` is sent once for each loop worker, in its thread, and
   not in the threads of the sync tasks. Code that opens one global connection
   there runs `worker_loop_workers` times, so open it in `worker_init`, and use a

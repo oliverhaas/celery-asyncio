@@ -176,6 +176,9 @@ _REPLACE_DELAY = 0.25
 #: above ``max_message_size``, 16 MiB by default.
 _LARGE_BODY = 1024 * 1024
 
+#: How many exchanges that refuse a publish are remembered.
+_MAX_REFUSING_EXCHANGES = 1000
+
 #: The longest expiration RabbitMQ takes, in milliseconds.
 _MAX_EXPIRATION = 2**32 - 1
 
@@ -206,6 +209,37 @@ def _envelope_body_to_bytes(
     if content_encoding in _BINARY_CONTENT_ENCODINGS:
         return body.encode("utf-8")
     return body.encode(content_encoding)
+
+
+def _to_aio_message(envelope: Mapping[str, Any]) -> aio_pika.Message:
+    """Build the message for aio-pika from the envelope of kombu."""
+    content_encoding = envelope.get("content-encoding", "utf-8")
+    properties = envelope.get("properties", {})
+    headers = envelope.get("headers", {})
+
+    msg_kwargs: dict[str, Any] = {
+        "body": _envelope_body_to_bytes(envelope.get("body", ""), content_encoding, headers),
+        "content_type": envelope.get("content-type", "application/json"),
+        "content_encoding": content_encoding,
+        "headers": headers or None,
+    }
+
+    if "priority" in properties:
+        msg_kwargs["priority"] = int(properties["priority"])
+    if "delivery_mode" in properties:
+        msg_kwargs["delivery_mode"] = aio_pika.DeliveryMode(int(properties["delivery_mode"]))
+    if "expiration" in properties:
+        msg_kwargs["expiration"] = timedelta(milliseconds=int(properties["expiration"]))
+    if "timestamp" in properties:
+        msg_kwargs["timestamp"] = datetime.fromtimestamp(
+            float(properties["timestamp"]),
+            tz=UTC,
+        )
+    for name in ("correlation_id", "reply_to", "message_id", "app_id", "user_id", "type"):
+        if name in properties:
+            msg_kwargs[name] = properties[name]
+
+    return aio_pika.Message(**msg_kwargs)
 
 
 def _log_unconfirmed_loss(_sender: Any, exc: BaseException | None = None) -> None:
@@ -324,6 +358,8 @@ class Channel:
         # Publishes that the broker may refuse, one at a time.
         self._single = _Lane()
         self._known_exchanges: set[str] = set()
+        # Those that this user may not publish to, or not with each routing key.
+        self._refusing_exchanges: set[str] = set()
 
         # The prefetch window bounds the incoming buffer; without one aiormq
         # runs a task per delivery, so the bound below is all that limits a deep queue.
@@ -407,6 +443,7 @@ class Channel:
             return
         self._undeclared = True
         self._known_exchanges.clear()
+        self._refusing_exchanges.clear()  # the permissions may be others by now
         for lane in (self._admin, self._shared, self._single):
             lane.aio_channel = None
         if self._lost_connection:
@@ -881,37 +918,7 @@ class Channel:
         await self._ensure_declared()
         envelope = json_loads(message)
 
-        content_type = envelope.get("content-type", "application/json")
-        content_encoding = envelope.get("content-encoding", "utf-8")
-        properties = envelope.get("properties", {})
-        headers = envelope.get("headers", {})
-
-        body_bytes = _envelope_body_to_bytes(envelope.get("body", ""), content_encoding, headers)
-
-        # Build aio-pika Message
-        msg_kwargs: dict[str, Any] = {
-            "body": body_bytes,
-            "content_type": content_type,
-            "content_encoding": content_encoding,
-            "headers": headers or None,
-        }
-
-        if "priority" in properties:
-            msg_kwargs["priority"] = int(properties["priority"])
-        if "delivery_mode" in properties:
-            msg_kwargs["delivery_mode"] = aio_pika.DeliveryMode(int(properties["delivery_mode"]))
-        if "expiration" in properties:
-            msg_kwargs["expiration"] = timedelta(milliseconds=int(properties["expiration"]))
-        if "timestamp" in properties:
-            msg_kwargs["timestamp"] = datetime.fromtimestamp(
-                float(properties["timestamp"]),
-                tz=UTC,
-            )
-        for name in ("correlation_id", "reply_to", "message_id", "app_id", "user_id", "type"):
-            if name in properties:
-                msg_kwargs[name] = properties[name]
-
-        aio_message = aio_pika.Message(**msg_kwargs)
+        aio_message = _to_aio_message(envelope)
 
         # AMQP (and py-amqp before us) defaults `mandatory` to off, aio-pika
         # defaults it to on.
@@ -926,8 +933,15 @@ class Channel:
 
         # The exchange is looked for last: one that is put back meanwhile has no
         # bindings yet, and the broker would confirm the message and drop it.
+        properties = envelope.get("properties", {})
         expiration = int(properties.get("expiration", 0))
-        if len(body_bytes) < _LARGE_BODY and 0 <= expiration <= _MAX_EXPIRATION:
+        may_be_refused = (
+            len(aio_message.body) >= _LARGE_BODY
+            or not 0 <= expiration <= _MAX_EXPIRATION
+            or "user_id" in properties  # only that of the connection is accepted
+            or exchange in self._refusing_exchanges
+        )
+        if not may_be_refused:
             async with self._shared.lock:
                 aio_channel = await self._open_lane(self._shared)
                 await self._find_exchange(exchange)
@@ -950,6 +964,11 @@ class Channel:
                 answer = await send(aio_channel)
         except aiormq_exc.ChannelNotFoundEntity:
             self._known_exchanges.discard(exchange)
+            raise
+        except aiormq_exc.ChannelAccessRefused:
+            if len(self._refusing_exchanges) >= _MAX_REFUSING_EXCHANGES:
+                self._refusing_exchanges.clear()
+            self._refusing_exchanges.add(exchange)
             raise
         await self._check_routed(answer, exchange, routing_key, kwargs.get("on_return"))
 
