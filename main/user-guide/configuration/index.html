@@ -2178,9 +2178,9 @@ same database, and these commands:</p>
 <p>A rule that names each command needs these for the broker: <code>BZMPOP</code>, <code>CLIENT</code>,
 <code>DEL</code>, <code>EVALSHA</code>, <code>EXEC</code>, <code>EXISTS</code>, <code>EXPIRE</code>, <code>GET</code>, <code>HELLO</code>, <code>HGET</code>, <code>HINCRBY</code>,
 <code>HMGET</code>, <code>HSET</code>, <code>LLEN</code>, <code>MULTI</code>, <code>PEXPIRE</code>, <code>PING</code>, <code>PTTL</code>, <code>RENAME</code>, <code>SCAN</code>,
-<code>SCRIPT</code>, <code>SELECT</code>, <code>SET</code>, <code>SMEMBERS</code>, <code>SREM</code>, <code>TIME</code>, <code>TYPE</code>, <code>XADD</code>, <code>XREAD</code>,
-<code>XREVRANGE</code>, <code>ZADD</code>, <code>ZCARD</code>, <code>ZMSCORE</code>, <code>ZPOPMIN</code>, <code>ZRANGE</code>, <code>ZRANGEBYSCORE</code>,
-<code>ZREM</code>, <code>ZREMRANGEBYRANK</code>, <code>ZREMRANGEBYSCORE</code>, <code>ZSCAN</code> and <code>ZSCORE</code>.</p>
+<code>SCRIPT</code>, <code>SELECT</code>, <code>SET</code>, <code>TIME</code>, <code>TYPE</code>, <code>XADD</code>, <code>XREAD</code>, <code>XREVRANGE</code>, <code>ZADD</code>,
+<code>ZCARD</code>, <code>ZMSCORE</code>, <code>ZPOPMIN</code>, <code>ZRANGE</code>, <code>ZRANGEBYSCORE</code>, <code>ZREM</code>,
+<code>ZREMRANGEBYRANK</code>, <code>ZREMRANGEBYSCORE</code>, <code>ZSCAN</code> and <code>ZSCORE</code>.</p>
 <p>A worker also reads the length of the lists in which Celery keeps tasks, to warn
 about <a href="../../getting-started/migration/#an-existing-redis-or-valkey-broker">tasks that nobody delivers</a>. Without the
 permission for the key <code>{queue}*</code> there is no warning, and all else works.</p>
@@ -2758,7 +2758,7 @@ Left unset, or set to <code>"auto"</code>, the concurrency is the pool's slots,
 <tr>
 <td><code>worker_warm_shutdown_timeout</code></td>
 <td>None</td>
-<td>Seconds a warm shutdown (<code>SIGTERM</code>, the first <code>SIGINT</code>) lets the running async tasks finish before it cancels them. <code>None</code> takes <code>worker_soft_shutdown_timeout</code>, <code>float("inf")</code> has no limit, as in classic Celery</td>
+<td>Seconds a warm shutdown (<code>SIGTERM</code>, the first <code>SIGINT</code>) lets the running async tasks finish before it cancels them. <code>None</code> has no limit, as in classic Celery, and 0 cancels straight away. Sync tasks always finish</td>
 </tr>
 <tr>
 <td><code>worker_deduplicate_successful_tasks</code></td>

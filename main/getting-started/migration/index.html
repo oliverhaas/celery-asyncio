@@ -2079,10 +2079,9 @@ warning that names them.</p>
 (<code>flock</code>) hold between them, or one host delivers the messages again that another
 one is working on.</p>
 <h3 id="an-existing-redis-or-valkey-broker">An existing Redis or Valkey broker<a class="headerlink" href="#an-existing-redis-or-valkey-broker" title="Permanent link">&para;</a></h3>
-<p>Celery and celery-asyncio store their queues in Redis in different ways, so they
-cannot share a broker database. Neither sees the tasks of the other. As soon as
-celery-asyncio has declared a queue there, Celery fails with a <code>WRONGTYPE</code> error
-when it starts or sends a task. RabbitMQ has no such limit.</p>
+<p>Celery and celery-asyncio store their queues in Redis in different ways. They can
+use the same database, but neither sees the tasks of the other, nor answers its
+<code>inspect</code> and <code>control</code> commands. On RabbitMQ they share the queues.</p>
 <p>To switch in one step:</p>
 <ol>
 <li>Stop beat and all programs that send tasks</li>
@@ -2090,14 +2089,15 @@ when it starts or sends a task. RabbitMQ has no such limit.</p>
    <code>countdown</code> or an <code>eta</code>, and stop them</li>
 <li>Start the workers, beat and the other programs with celery-asyncio</li>
 </ol>
-<p>To switch without a break, give celery-asyncio another database, such as
-<code>redis://localhost:6379/5</code>. Move the programs that send tasks one by one, and stop
-the workers of Celery when their queues are empty.</p>
+<p>To switch without a break, run the workers of both side by side. Move beat and the
+programs that send tasks one by one, and stop the workers of Celery when their
+queues are empty.</p>
 <p>A program that declares a queue in which Celery left tasks logs a warning with
-their number. To deliver them, stop all programs of celery-asyncio, delete the
-keys <code>_kombu.binding.*</code>, and let the workers of Celery finish the tasks. The same
-steps lead back to Celery, but it does not see the tasks that wait in the queues
-of celery-asyncio.</p>
+their number. A worker of Celery delivers them. The way back to Celery works the
+same way: let the workers of celery-asyncio empty their queues first.</p>
+<p>When Celery fails with a <code>WRONGTYPE</code> error, celery-asyncio 6.0.0a9 or an older
+version used the database before. Stop the programs that still run it, and delete
+the keys <code>_kombu.binding.*</code>.</p>
 <h3 id="removed-settings">Removed settings<a class="headerlink" href="#removed-settings" title="Permanent link">&para;</a></h3>
 <p>The app warns once when its configuration sets one of these, and names what to
 do instead. They have no effect:</p>
@@ -2402,11 +2402,9 @@ version its own queues while you move the workers.</p>
   Redis and RabbitMQ</li>
 <li>Without a broker URL, sending a task and starting a worker raise
   <code>ImproperlyConfigured</code>. Celery uses <code>amqp://guest@localhost//</code></li>
-<li>A warm shutdown cancels the running <code>async def</code> tasks after
-  <code>worker_warm_shutdown_timeout</code>, or <code>worker_soft_shutdown_timeout</code> when that is
-  not set, which is 0 seconds by default. Celery waits for every task, as
-  <code>worker_warm_shutdown_timeout = float("inf")</code> does here. Both wait for sync
-  tasks without a limit</li>
+<li>A warm shutdown can have a limit: with <code>worker_warm_shutdown_timeout</code> it
+  cancels the <code>async def</code> tasks that still run after that many seconds. Without
+  it the worker waits for every task, as Celery does</li>
 <li>A cold shutdown that waits <code>worker_soft_shutdown_timeout</code> goes on as soon as
   the running tasks are done. Celery always waits the whole time</li>
 <li>A task that waits for its <code>rate_limit</code> does not keep a prefetch slot, so the
