@@ -661,6 +661,17 @@ class TestAckReject:
         assert ch._requeue_by_tag.call_count == 2
         assert len(ch._delivered) == 0
 
+    async def test_basic_recover_remembers_what_is_delivered_again_meanwhile(self):
+        async def deliver_again(delivery_tag, leftmost):
+            ch._delivered[delivery_tag] = ("q1", MagicMock())
+
+        ch = _make_channel()
+        ch._requeue_by_tag = AsyncMock(side_effect=deliver_again)
+        ch._delivered = {"tag1": ("q1", MagicMock()), "tag2": ("q1", MagicMock())}
+
+        await ch.basic_recover(requeue=True)
+        assert set(ch._delivered) == {"tag1", "tag2"}
+
 
 # ---------------------------------------------------------------------------
 # Enqueue due messages

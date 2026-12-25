@@ -2116,12 +2116,8 @@ class Channel:
             raise NotImplementedError("Does not support recover(requeue=False)")
         await self._restore_prefetch_buffer()
         for delivery_tag in list(self._delivered):
-            if delivery_tag not in self._fanout_tags:
-                await self._requeue_by_tag(delivery_tag, leftmost=True)
-        self._delivered.clear()
-        self._fanout_tags.clear()
-        self._failed_tags.clear()
-        self._slot_freed.set()
+            # Forgets each one before its requeue, as this channel can get it again at once, under the same tag.
+            await self.basic_reject(delivery_tag, requeue=True)
 
     async def _requeue_by_tag(
         self,

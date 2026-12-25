@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Redis: after `channel.basic_recover()`, the channel could forget a message
+  that it had delivered again already. The ack of that message did nothing, and
+  the message came back after the visibility timeout. Celery itself does not
+  call this method
+
 ## v6.0.0a10
 
 ### Read before you upgrade
