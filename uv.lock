@@ -172,7 +172,7 @@ wheels = [
 
 [[package]]
 name = "celery-asyncio"
-version = "6.0.0a9"
+version = "6.0.0a10"
 source = { editable = "." }
 dependencies = [
     { name = "asgiref" },

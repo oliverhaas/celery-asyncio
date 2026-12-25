@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v6.0.0a10
 
 ### Read before you upgrade
 
