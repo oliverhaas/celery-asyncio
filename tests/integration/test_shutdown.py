@@ -51,8 +51,8 @@ async_task_acked_late = app.task(name="async_task_acked_late", acks_late=True)(a
 def start_worker():
     workers = []
 
-    def start():
-        options = ["--loop-concurrency", "1", "--sync-workers", "1", "-n", f"{uuid4().hex}@shutdown"]
+    def start(*settings):
+        options = ["--loop-concurrency", "1", "--sync-workers", "1", "-n", f"{uuid4().hex}@shutdown", "--", *settings]
         workers.append(subprocess.Popen([sys.executable, "-m", "celery", "-A", __name__, "worker", *options]))
         return workers[-1]
 
@@ -87,9 +87,10 @@ def send_three(task, log):
     return result
 
 
-def test_sigterm_lets_a_sync_task_finish_and_leaves_the_waiting_ones_to_the_next_worker(start_worker, log):
+@pytest.mark.parametrize("task", [sync_task, async_task], ids=["sync", "async"])
+def test_sigterm_lets_a_task_finish_and_leaves_the_waiting_ones_to_the_next_worker(start_worker, log, task):
     worker = start_worker()
-    results = send_three(sync_task, log)
+    results = send_three(task, log)
     worker.send_signal(signal.SIGTERM)
     time.sleep(1)
     release(log)
@@ -103,8 +104,8 @@ def test_sigterm_lets_a_sync_task_finish_and_leaves_the_waiting_ones_to_the_next
     assert sorted(runs(log)) == ["a", "b", "c"]
 
 
-def test_an_async_task_that_was_acknowledged_early_fails_at_sigterm(start_worker, log):
-    worker = start_worker()
+def test_an_async_task_that_was_acknowledged_early_fails_when_the_time_of_sigterm_is_over(start_worker, log):
+    worker = start_worker("worker.warm_shutdown_timeout=1")
     results = send_three(async_task, log)
     worker.send_signal(signal.SIGTERM)
 
@@ -128,7 +129,7 @@ def test_an_async_task_that_was_acknowledged_early_fails_at_sigterm(start_worker
     ids=["async-SIGTERM", "async-SIGKILL", "sync-SIGKILL"],
 )
 def test_an_interrupted_acks_late_task_runs_again_in_the_next_worker(start_worker, log, task, signum):
-    worker = start_worker()
+    worker = start_worker("worker.warm_shutdown_timeout=1")
     results = send_three(task, log)
     worker.send_signal(signum)
     worker.wait(TIMEOUT)

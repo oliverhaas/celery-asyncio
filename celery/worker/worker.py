@@ -7,6 +7,7 @@ The worker consists of several components, all managed by async bootsteps
 """
 
 import asyncio
+import math
 import os
 import sys
 import time
@@ -439,7 +440,7 @@ class WorkController:
                 await asyncio.sleep(min(left, _SHUTDOWN_POLL_INTERVAL))
 
     async def wait_for_warm_shutdown(self):
-        """Wait for the running tasks, up to ``worker_warm_shutdown_timeout`` seconds.
+        """Wait for the running tasks, up to ``worker_warm_shutdown_timeout`` seconds if that is set.
 
         Then cancel the async tasks still running as a cold shutdown does: the pool's stop would store
         them revoked and acknowledge an acks_late task. The sync tasks are left to finish.
@@ -450,15 +451,19 @@ class WorkController:
             return
         timeout = self.app.conf.worker_warm_shutdown_timeout
         if timeout is None:
-            timeout = self.app.conf.worker_soft_shutdown_timeout
+            timeout = math.inf
         if timeout > 0 and (active := _active_count()):
-            logger.warning("Warm shutdown: waiting up to %s seconds for %d active task(s)", timeout, active)
+            limit = "" if timeout == math.inf else f"up to {timeout} seconds "
+            logger.warning("Warm shutdown: waiting %sfor %d active task(s)", limit, active)
             deadline = time.monotonic() + timeout
-            while _active_count() and (left := deadline - time.monotonic()) > 0:
+            # A cold shutdown in the meantime cancels the tasks itself.
+            while _active_count() and not state.should_terminate:
+                if (left := deadline - time.monotonic()) <= 0:
+                    break
                 await asyncio.sleep(min(left, _SHUTDOWN_POLL_INTERVAL))
 
         remaining = _active_count()
-        if remaining and self.consumer is not None:
+        if remaining and not state.should_terminate and self.consumer is not None:
             if timeout > 0:
                 logger.warning("Force-cancelling %d remaining task(s) after %ss timeout", remaining, timeout)
             self.consumer.cancel_active_requests(interrupt_threads=False)

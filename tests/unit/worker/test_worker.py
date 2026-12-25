@@ -406,15 +406,16 @@ class test_WorkController(ConsumerCase):
         state.task_ready(request)
 
     @pytest.mark.parametrize(
-        ("wait", "setting"),
+        ("wait", "conf"),
         [
-            ("wait_for_soft_shutdown", "worker_soft_shutdown_timeout"),
-            ("wait_for_warm_shutdown", "worker_warm_shutdown_timeout"),
-            ("wait_for_warm_shutdown", "worker_soft_shutdown_timeout"),
+            ("wait_for_soft_shutdown", {"worker_soft_shutdown_timeout": 30}),
+            ("wait_for_warm_shutdown", {"worker_warm_shutdown_timeout": 30}),
+            ("wait_for_warm_shutdown", {"worker_soft_shutdown_timeout": 0.01}),
         ],
+        ids=["soft", "warm", "warm without a limit"],
     )
-    async def test_shutdown_waits_until_the_running_tasks_are_done(self, active_request, wait, setting):
-        self.app.conf[setting] = 30
+    async def test_shutdown_waits_until_the_running_tasks_are_done(self, active_request, wait, conf):
+        self.app.conf.update(conf)
         self.worker.consumer = Mock(name="consumer")
         waiting = asyncio.create_task(getattr(self.worker, wait)())
         await asyncio.sleep(0.05)
@@ -436,23 +437,27 @@ class test_WorkController(ConsumerCase):
 
         waiting.cancel()
 
-    @pytest.mark.parametrize(
-        "conf",
-        [
-            {},
-            {"worker_warm_shutdown_timeout": 0.01},
-            {"worker_warm_shutdown_timeout": 0, "worker_soft_shutdown_timeout": 30},
-        ],
-        ids=["no time", "time is over", "no time, but some for a cold shutdown"],
-    )
-    async def test_warm_shutdown_cancels_the_async_tasks_that_outlast_its_time(self, active_request, conf):
-        self.app.conf.update(conf)
+    @pytest.mark.parametrize("timeout", [0, 0.01])
+    async def test_warm_shutdown_cancels_the_async_tasks_that_outlast_its_time(self, active_request, timeout):
+        self.app.conf.worker_warm_shutdown_timeout = timeout
         self.worker.consumer = Mock(name="consumer")
 
         await asyncio.wait_for(self.worker.wait_for_warm_shutdown(), 5)
 
         self.worker.consumer.cancel_active_requests.assert_called_once_with(interrupt_threads=False)
         active_request.cancel.assert_not_called()
+
+    @pytest.mark.usefixtures("active_request")
+    async def test_a_cold_shutdown_ends_the_wait_of_a_warm_one(self, monkeypatch):
+        self.worker.consumer = Mock(name="consumer")
+        waiting = asyncio.create_task(self.worker.wait_for_warm_shutdown())
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+
+        monkeypatch.setattr(state, "should_terminate", True)
+
+        await asyncio.wait_for(waiting, 5)
+        self.worker.consumer.cancel_active_requests.assert_not_called()
 
 
 class test_WorkController_pool_sizing:

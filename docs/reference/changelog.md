@@ -22,6 +22,13 @@
   again, so the setting did nothing. With the default of 100 this takes about
   47 minutes. Without a supervisor that starts the worker again, set it to
   `None` for no limit
+- A warm shutdown (`SIGTERM`, the first `SIGINT`) waits until the running async
+  tasks are done, as in Celery. It cancelled them, at once or after
+  `worker_soft_shutdown_timeout`, and those without `acks_late` were lost. That
+  setting is for a cold shutdown only now. If your supervisor kills the worker
+  after some time, such as Docker after 10 seconds and Kubernetes after 30, set
+  `worker_warm_shutdown_timeout` to a few seconds less. The worker then cancels
+  the async tasks itself, and an `acks_late` task goes back to the queue at once
 - Tasks that wait for their `rate_limit` no longer take the prefetch slots of
   other tasks. A burst of them stopped the worker from running anything else
   until the rate let them go. The worker now sets up to 4 times its prefetch
@@ -105,9 +112,8 @@
 #### Worker
 
 - `worker_warm_shutdown_timeout` sets how many seconds a warm shutdown
-  (`SIGTERM`, the first `SIGINT`) lets the running async tasks finish. Not set,
-  it is `worker_soft_shutdown_timeout`, so nothing changes. `float("inf")`
-  waits for all of them, as Celery does
+  (`SIGTERM`, the first `SIGINT`) lets the running async tasks finish before it
+  cancels them. Not set, there is no limit
 - `worker_eta_task_limit` is back. It caps the messages a worker holds, tasks
   that wait for their `eta`, `countdown` or `rate_limit` included. The default
   is `None`: no limit for tasks with an `eta` or `countdown`, as in Celery, and

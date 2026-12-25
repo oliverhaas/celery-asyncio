@@ -46,7 +46,7 @@ def test_setting_is_how_long_a_warm_shutdown_waits(name, monkeypatch):
         settle(worker_settings.create_worker(app).wait_for_warm_shutdown())
         return bool(waits)
 
-    assert attempt(shut_down) is False
+    assert attempt(shut_down, **{name: 0}) is False
     assert attempt(shut_down, **{name: 0.01}) is True
 
 
