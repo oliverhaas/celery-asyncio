@@ -8,6 +8,8 @@
   that it had delivered again already. The ack of that message did nothing, and
   the message came back after the visibility timeout. Celery itself does not
   call this method
+- A message with an empty text as its body arrives as `""`, not as `b""`. An
+  empty binary body stays `b""`
 
 ## v6.0.0a10
 

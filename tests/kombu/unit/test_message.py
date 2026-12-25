@@ -46,6 +46,14 @@ class test_Message:
         assert result2 == "decoded"
         m._decode.assert_called_once()  # Only called once, then cached
 
+    @pytest.mark.parametrize(
+        ("content_type", "content_encoding", "expected"),
+        [("text/plain", "utf-8", ""), ("text/plain", None, ""), ("application/data", "binary", b"")],
+    )
+    def test_decode_empty_body(self, content_type, content_encoding, expected):
+        message = Message(body=b"", content_type=content_type, content_encoding=content_encoding)
+        assert message.payload == expected
+
     def test_payload_property(self):
         m = Message(body=b"test")
         m._decoded_cache = "cached_value"

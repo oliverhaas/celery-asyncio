@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Concatenate
 from .compression import decompress
 from .exceptions import ContentDisallowed, MessageStateError, reraise
 from .log import get_logger
-from .serialization import loads, prepare_accept_content
+from .serialization import SKIP_DECODE, loads, prepare_accept_content
 from .utils.awaiting import OWN_MODULES, AwaitedCoroutine
 
 if TYPE_CHECKING:
@@ -299,12 +299,16 @@ class Message:
         return self._decoded_cache
 
     def _decode(self) -> Any:
-        return loads(
+        payload = loads(
             self.body,
             self.content_type,
             self.content_encoding,
             accept=self.accept,
         )
+        if self.body == b"" and (self.content_encoding or "utf-8").lower() not in SKIP_DECODE:
+            # loads() returns an empty body as it is, which is bytes for a text.
+            return ""
+        return payload
 
     @property
     def acknowledged(self) -> bool:
