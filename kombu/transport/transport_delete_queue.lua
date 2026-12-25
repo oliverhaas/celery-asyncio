@@ -28,9 +28,6 @@ for i = 1, 2 do
 end
 redis.call('DEL', KEYS[3], KEYS[4])
 for i = 7, #KEYS do
-    -- The table is a plain set when an older version wrote it.
-    if type(redis.pcall('ZREM', KEYS[i], ARGV[i - 4])) == 'table' then
-        redis.call('SREM', KEYS[i], ARGV[i - 4])
-    end
+    redis.call('ZREM', KEYS[i], ARGV[i - 4])
 end
 return size

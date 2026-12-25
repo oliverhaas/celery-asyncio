@@ -64,14 +64,15 @@ Other options go to the client library if it knows them. The rest, such as ``pri
 
 Binding lifetime
 ================
-``_kombu.binding.{exchange}`` is a sorted set scored with the unix time each binding goes
+``_kombu.bindings.{exchange}`` is a sorted set scored with the unix time each binding goes
 stale, which is ``x-expires`` after its last refresh (at least ``MIN_BINDING_LIFETIME``).
 A queue without ``x-expires`` is scored ``+inf`` and its binding only ever goes away on an
 explicit unbind. Declaring, refreshing and publishing all rescore; the publish path drops
 whatever has aged out, so cleanup rides the read path and nothing has to sweep. A channel
 declares each queue once, so a publish that misses a binding its channel declared binds it
-again. The key is a sorted set rather than the set kombu's own Redis transport writes, so
-the two can no longer share it; the first bind converts an inherited set in place.
+again. Up to 6.0.0a9 the key was ``_kombu.binding.{exchange}``, which kombu's own Redis
+transport uses for a plain set. Each channel copies such an old table when it first uses the
+exchange, unless another one did before.
 """
 
 import asyncio
@@ -158,7 +159,10 @@ QUEUE_KEY_PREFIX = "queue:"
 MESSAGE_KEY_PREFIX = "message:"
 MESSAGES_INDEX_PREFIX = "messages_index:"
 MESSAGES_RENEWED_PREFIX = "messages_renewed:"
-BINDING_KEY_PREFIX = "_kombu.binding."
+BINDING_KEY_PREFIX = "_kombu.bindings."
+# The table of 6.0.0a9 and before. Celery has a set of its own under this name.
+OLD_BINDING_KEY_PREFIX = "_kombu.binding."
+TAKEN_OVER_KEY = "_kombu.taken_over"
 # An application can have keys of its own in this database, so a new one starts with `_kombu.`.
 QUEUE_CONSUMERS_PREFIX = "_kombu.queue_consumers."
 LAST_CLAIM_PREFIX = "_kombu.last_claim."
@@ -275,7 +279,7 @@ _ENQUEUE_DUE_MESSAGES_LUA = (_PACKAGE_DIR / "transport_enqueue_due_messages.lua"
 _REQUEUE_MESSAGE_LUA = (_PACKAGE_DIR / "transport_requeue_message.lua").read_text(encoding="utf-8")
 _CONSUME_MESSAGE_LUA = (_PACKAGE_DIR / "transport_consume_message.lua").read_text(encoding="utf-8")
 _ACK_MESSAGE_LUA = (_PACKAGE_DIR / "transport_ack_message.lua").read_text(encoding="utf-8")
-_CONVERT_BINDINGS_LUA = (_PACKAGE_DIR / "transport_convert_bindings.lua").read_text(encoding="utf-8")
+_TAKE_OVER_BINDINGS_LUA = (_PACKAGE_DIR / "transport_take_over_bindings.lua").read_text(encoding="utf-8")
 _RENEW_MESSAGES_LUA = (_PACKAGE_DIR / "transport_renew_messages.lua").read_text(encoding="utf-8")
 _DELETE_MESSAGES_LUA = (_PACKAGE_DIR / "transport_delete_messages.lua").read_text(encoding="utf-8")
 _DELETE_QUEUE_LUA = (_PACKAGE_DIR / "transport_delete_queue.lua").read_text(encoding="utf-8")
@@ -413,7 +417,7 @@ class Channel:
     # Lua script handles. Registered on first use; the accessor's assignment
     # shadows the class default, so each channel keeps its own handle.
     _enqueue_script = _requeue_script = _consume_script = _ack_script = None
-    _convert_bindings_script = _publish_script = None
+    _take_over_bindings_script = _publish_script = None
     _delete_messages_script = _delete_queue_script = None
     _renew_messages_script = None
     _renew_task: asyncio.Task | None = None
@@ -434,6 +438,7 @@ class Channel:
         # queue → {(exchange, member)} for the bindings this channel declared,
         # which are the only ones it may rescore on refresh or publish.
         self._binding_members: dict[str, set[tuple[str, str]]] = {}
+        self._opened_bindings: set[str] = set()
 
         # Fanout state
         self._fanout_queues: dict[str, tuple[str, str]] = {}  # queue → (exchange, rk)
@@ -642,16 +647,16 @@ class Channel:
         if not await self.client.pexpire(key, ttl_ms, gt=True) and await self.client.pttl(key) == -1:
             await self.client.pexpire(key, ttl_ms)
 
-    async def _convert_binding_set(self, exchange: str) -> None:
-        """Turn a binding table left behind as a plain set into a sorted set."""
-        script = await self._get_convert_bindings_script()
-        converted = await script(keys=[self._binding_key(exchange)])
-        logger.info(
-            "Converted the binding table of exchange %r from a set to a sorted set, "
-            "carrying over %s member(s) with no staleness deadline",
-            exchange,
-            converted,
-        )
+    async def _open_bindings(self, exchange: str) -> str:
+        """Return the key of a binding table, after the one of an older version was copied to it."""
+        key = self._binding_key(exchange)
+        if exchange not in self._opened_bindings:
+            old_key = self._prefixed(f"{OLD_BINDING_KEY_PREFIX}{exchange}")
+            script = await self._get_take_over_bindings_script()
+            if taken := await script(keys=[key, old_key, self._prefixed(TAKEN_OVER_KEY)], args=[exchange]):
+                logger.info("Took over %d binding(s) of exchange %r from the key %r", taken, exchange, old_key)
+            self._opened_bindings.add(exchange)
+        return key
 
     # ---- client access -----------------------------------------------------
 
@@ -728,12 +733,12 @@ class Channel:
             )
         return self._delete_queue_script
 
-    async def _get_convert_bindings_script(self):
-        if self._convert_bindings_script is None:
-            self._convert_bindings_script = self.client.register_script(
-                _CONVERT_BINDINGS_LUA,
+    async def _get_take_over_bindings_script(self):
+        if self._take_over_bindings_script is None:
+            self._take_over_bindings_script = self.client.register_script(
+                _TAKE_OVER_BINDINGS_LUA,
             )
-        return self._convert_bindings_script
+        return self._take_over_bindings_script
 
     async def _get_renew_messages_script(self):
         if self._renew_messages_script is None:
@@ -761,7 +766,7 @@ class Channel:
                 self._binding_members[queue] = kept
             else:
                 del self._binding_members[queue]
-        await self.client.delete(self._binding_key(exchange))
+        await self.client.delete(await self._open_bindings(exchange))
 
     # ---- queue operations --------------------------------------------------
 
@@ -846,8 +851,8 @@ class Channel:
         if waiting and search not in _searched_queues:
             logger.warning(
                 "%d message(s) that Celery put into the queue %r wait in this database and are never delivered: "
-                "celery-asyncio stores its queues in another way. Let the workers of Celery finish them, and use "
-                "another database until then. The migration guide has the steps.",
+                "celery-asyncio stores its queues in another way. Let the workers of Celery finish them. The "
+                "migration guide has the steps.",
                 waiting,
                 queue,
             )
@@ -867,23 +872,11 @@ class Channel:
             # A binding takes effect when it is made, not when a consumer
             # attaches, so the read position is fixed here.
             await self._remember_stream_position(exchange)
-            # Fanout delivery is one XADD to the stream and never consults the
-            # table, yet every worker binds its own amq.gen-* queues to it, so
-            # the table only grows: one dead member per worker that ever ran.
-            # Drop what earlier versions accumulated.
-            await self.client.delete(self._binding_key(exchange))
             return
 
         member = self._binding_member(routing_key, queue)
         self._binding_members.setdefault(queue, set()).add((exchange, member))
-        key = self._binding_key(exchange)
-        try:
-            await self.client.zadd(key, {member: self._binding_stale_at(queue)})
-        except _redis_channel_errors as exc:
-            if not _is_wrongtype(exc):
-                raise
-            await self._convert_binding_set(exchange)
-            await self.client.zadd(key, {member: self._binding_stale_at(queue)})
+        await self.client.zadd(await self._open_bindings(exchange), {member: self._binding_stale_at(queue)})
         await self._touch_binding_key(exchange, queue)
 
     async def queue_unbind(
@@ -905,14 +898,7 @@ class Channel:
             declared.discard((exchange, member))
             if not declared:
                 del self._binding_members[queue]
-        try:
-            await self.client.zrem(self._binding_key(exchange), member)
-        except _redis_channel_errors as exc:
-            if not _is_wrongtype(exc):
-                raise
-            # Table still a plain set from an older deployment. Unbinding is
-            # no reason to convert it, so just remove the member in place.
-            await self.client.srem(self._binding_key(exchange), member)
+        await self.client.zrem(await self._open_bindings(exchange), member)
 
     async def queue_purge(self, queue: str) -> int:
         """Delete the messages that wait in a queue, the delayed ones as well.
@@ -956,10 +942,11 @@ class Channel:
 
     async def _find_bindings(self, queue: str) -> set[tuple[str, str]]:
         """Look for a queue in the binding tables of all exchanges."""
-        prefix = self._binding_key("")
+        prefixes = self._binding_key(""), self._prefixed(OLD_BINDING_KEY_PREFIX)
+        pattern = re.sub(r"([*?\[\]\\])", r"\\\1", self._prefixed("_kombu.binding")) + "*"
+        keys = [key.decode() async for key in self.client.scan_iter(match=pattern, count=1000)]
         found = set()
-        async for key in self.client.scan_iter(match=re.sub(r"([*?\[\]\\])", r"\\\1", prefix) + "*", count=1000):
-            exchange = key.decode()[len(prefix) :]
+        for exchange in {key.removeprefix(prefix) for prefix in prefixes for key in keys if key.startswith(prefix)}:
             found |= {(exchange, member) for bound, _, member in await self._load_bindings(exchange) if bound == queue}
         return found
 
@@ -1087,23 +1074,15 @@ class Channel:
         silently reroutes messages, so the log line is the only way to tell an
         aged-out route from one that never existed.
         """
-        key = self._binding_key(exchange)
+        key = await self._open_bindings(exchange)
         now = time()
-        try:
-            # Not a transaction: this runs on the publish path, and a bind
-            # landing between the commands is indistinguishable from one
-            # landing just after the read.
-            async with self.client.pipeline(transaction=False) as pipe:
-                await pipe.zrangebyscore(key, "-inf", now)
-                await pipe.zremrangebyscore(key, "-inf", now)
-                await pipe.zrange(key, 0, -1)
-                stale, _removed, live = await pipe.execute()
-        except _redis_channel_errors as exc:
-            if not _is_wrongtype(exc):
-                raise
-            # Table still a plain set from an older deployment or from kombu's
-            # own Redis transport. Readable as it is; the next bind converts it.
-            return await self.client.smembers(key)
+        # Not a transaction: a bind that lands between the commands is as
+        # good as one that lands just after the read.
+        async with self.client.pipeline(transaction=False) as pipe:
+            await pipe.zrangebyscore(key, "-inf", now)
+            await pipe.zremrangebyscore(key, "-inf", now)
+            await pipe.zrange(key, 0, -1)
+            stale, _removed, live = await pipe.execute()
         if stale:
             logger.info(
                 "Exchange %r: dropped %d abandoned binding(s): %s",

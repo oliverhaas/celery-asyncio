@@ -27,8 +27,7 @@ local ttl_ms = tonumber(ARGV[9])
 local time_result = redis.call('TIME')
 local now = tonumber(time_result[1]) + tonumber(time_result[2]) / 1000000
 
--- pcall, as the table can be the plain set of an older version.
-if ARGV[12] ~= '' and not redis.pcall('ZSCORE', KEYS[5], ARGV[12]) then
+if ARGV[12] ~= '' and not redis.call('ZSCORE', KEYS[5], ARGV[12]) then
     return 0
 end
 if #ARGV > 14 then

@@ -68,11 +68,20 @@
 - A broker or result backend URL with `valkeys://` checks that the certificate
   of the server has the name of its host, as `rediss://` does. Add
   `?ssl_check_hostname=false` if it does not
+- On Valkey/Redis the bindings of an exchange are in `_kombu.bindings.{exchange}`.
+  The old name, `_kombu.binding.{exchange}`, belongs to a key of another type in
+  Celery, which failed with a `WRONGTYPE` error in the same database. The new
+  version copies the old bindings once, so programs of both versions can run side
+  by side and send tasks to each other. Until all are updated, `inspect` and
+  `control` only get the answers of workers of their own version, and a worker
+  that starts does not learn from the others which tasks were revoked. If Celery
+  uses the database too, delete the keys `_kombu.binding.*` when no older version
+  runs any more
 - A Valkey/Redis user with ACL rules needs more permissions, or it can no
   longer publish: the keys `_kombu.*` (before, `_kombu.binding.*`) and the
-  commands `TIME`, `ZSCORE`, `ZMSCORE`, `ZREMRANGEBYRANK`, `SCAN` and `RENAME`.
-  Change the rules before the upgrade. The configuration page has all keys and
-  commands
+  commands `TIME`, `TYPE`, `ZSCORE`, `ZMSCORE`, `ZREMRANGEBYRANK`, `SCAN` and
+  `RENAME`. Change the rules before the upgrade. The configuration page has all
+  keys and commands
 
 ### Added
 

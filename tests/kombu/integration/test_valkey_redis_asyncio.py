@@ -478,13 +478,10 @@ class TestExchangeTypes:
         """
         exchange_name = "test_fanout_no_binding_table"
         await channel.declare_exchange(Exchange(exchange_name, type="fanout"))
-        binding_key = channel._binding_key(exchange_name)
-        # What an older version of the transport left behind.
-        await channel.client.sadd(binding_key, "amq.gen-from-a-worker-that-is-gone")
 
         await channel.queue_bind(queue="amq.gen-current", exchange=exchange_name)
 
-        assert await channel.client.exists(binding_key) == 0
+        assert await channel.client.exists(channel._binding_key(exchange_name)) == 0
         assert "amq.gen-current" in channel._fanout_queues
 
     async def test_a_fanout_message_published_before_the_first_drain_arrives(self):
@@ -607,25 +604,32 @@ class TestBindingLifetime:
         assert await channel.client.zscore(binding_key, member) == float("inf")
         assert await load_bindings(channel, exchange_name) == [("q1", "rk")]
 
-    async def test_a_legacy_set_table_is_converted_on_bind(self, channel):
-        """Kombu's own Redis transport, and older versions of this one, wrote a plain set."""
-        exchange_name = "test_binding_convert"
-        await channel.declare_exchange(Exchange(exchange_name, type="direct"))
-        binding_key = channel._binding_key(exchange_name)
-        await channel.client.delete(binding_key)
-        inherited = channel._binding_member("old", "q-old")
-        await channel.client.sadd(binding_key, inherited)
+    async def test_the_bindings_of_an_older_version_are_taken_over_once(self, own_db):
+        first, second = [await conn.default_channel() for conn in own_db]
+        old_key = first._prefixed("_kombu.binding.ex")
+        old = {first._binding_member(key, f"q-{key}"): score for key, score in (("a", "inf"), ("b", time() + 60))}
+        await first.client.zadd(old_key, old)
 
-        await channel.queue_bind(queue="q-new", exchange=exchange_name, routing_key="new")
+        assert sorted(await load_bindings(first, "ex")) == [("q-a", "a"), ("q-b", "b")]
+        await first.queue_delete("q-a")
+        await first.queue_unbind("q-b", "ex", "b")
+        await second.queue_bind("q-new", "ex", "new")
 
-        assert await channel.client.type(binding_key) == b"zset"
-        # Inherited members score +inf: this transport did not write them, so it
-        # cannot know when they go stale and must never prune them.
-        assert await channel.client.zscore(binding_key, inherited) == float("inf")
-        assert sorted(await load_bindings(channel, exchange_name)) == [
-            ("q-new", "new"),
-            ("q-old", "old"),
-        ]
+        assert await load_bindings(second, "ex") == [("q-new", "new")]
+        assert await first.client.zcard(old_key) == 2
+
+    async def test_the_bindings_of_celery_are_left_alone(self, own_db):
+        channel = await own_db[0].default_channel()
+        key, member = channel._prefixed("_kombu.binding.ex"), channel._binding_member("rk", "of-celery")
+        await channel.client.sadd(key, member)
+
+        await channel.queue_bind("ours", "ex", "rk")
+        assert await load_bindings(channel, "ex") == [("ours", "rk")]
+        await channel.queue_delete("of-celery")
+        await channel.queue_unbind("of-celery", "ex", "rk")
+        await channel.exchange_delete("ex")
+
+        assert await channel.client.smembers(key) == {member.encode()}
 
     async def test_a_refresh_pushes_the_deadline_out(self, channel):
         exchange_name = "test_binding_refresh"
@@ -1391,7 +1395,7 @@ class TestDatabaseOfCelery:
         assert await channel.drain_events(timeout=5)
 
         assert {re.sub("[0-9a-f-]{36}", "ID", key) for key in await TestQueueRemoval.keys(channel)} == {
-            "_kombu.binding.ex",
+            "_kombu.bindings.ex",
             "_kombu.last_claim.ID",
             "_kombu.published",
             "_kombu.queue_consumers.mail",
@@ -1438,7 +1442,7 @@ class TestQueueRemoval:
 
         await owner.publish(JSON_MESSAGE, exchange="other", routing_key="rk")
         await owner.publish(JSON_MESSAGE, exchange="ex", routing_key="rk")
-        assert await self.keys(owner) == ["_kombu.binding.ex", "messages_index:kept", "queue:kept"]
+        assert await self.keys(owner) == ["_kombu.bindings.ex", "messages_index:kept", "queue:kept"]
         assert await owner.queue_delete("kept") == 2
         assert await self.keys(owner) == []
 

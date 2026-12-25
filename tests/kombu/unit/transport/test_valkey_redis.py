@@ -264,7 +264,7 @@ class TestExchangeOps:
         ch._exchanges["test_ex"] = {"type": "direct"}
         await ch.exchange_delete("test_ex")
         assert "test_ex" not in ch._exchanges
-        ch.client.delete.assert_awaited_once_with("_kombu.binding.test_ex")
+        ch.client.delete.assert_awaited_once_with("_kombu.bindings.test_ex")
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +363,7 @@ class TestQueueOps:
         await ch.queue_unbind("q1", "ex1", "rk1")
         assert "q1" not in ch._binding_members
         ch.client.zrem.assert_awaited_once_with(
-            "_kombu.binding.ex1",
+            "_kombu.bindings.ex1",
             BINDING_SEP.join(["rk1", "rk1", "q1"]),
         )
 
@@ -1446,10 +1446,6 @@ class TestLoadBindings:
 # ---------------------------------------------------------------------------
 
 
-def _wrongtype() -> Exception:
-    return ResponseError("WRONGTYPE Operation against a key holding the wrong kind of value")
-
-
 class TestBindingLifetime:
     async def test_a_bind_scores_the_member_with_its_staleness_deadline(self):
         ch = _make_channel()
@@ -1460,7 +1456,7 @@ class TestBindingLifetime:
             await ch.queue_bind("q1", "ex1", "rk1")
 
         member = BINDING_SEP.join(["rk1", "rk1", "q1"])
-        ch.client.zadd.assert_called_once_with("_kombu.binding.ex1", {member: 1900.0})
+        ch.client.zadd.assert_called_once_with("_kombu.bindings.ex1", {member: 1900.0})
 
     async def test_a_queue_without_expires_binds_forever(self):
         """Nothing can refresh it, but nothing needs to: it never goes away on its own."""
@@ -1480,40 +1476,6 @@ class TestBindingLifetime:
         with patch("kombu.transport.valkey_redis.time", return_value=1000.0):
             assert ch._binding_stale_at("q1") == 1000.0 + MIN_BINDING_LIFETIME
 
-    async def test_a_legacy_set_is_converted_on_bind(self):
-        ch = _make_channel()
-        _stub_binding_writes(ch)
-        ch.client.zadd = AsyncMock(side_effect=[_wrongtype(), 1])
-        script = AsyncMock(return_value=3)
-        ch.client.register_script = MagicMock(return_value=script)
-
-        await ch.queue_bind("q1", "ex1", "rk1")
-
-        script.assert_awaited_once_with(keys=["_kombu.binding.ex1"])
-        assert ch.client.zadd.await_count == 2
-
-    async def test_a_bind_error_that_is_not_wrongtype_propagates(self):
-        ch = _make_channel()
-        _stub_binding_writes(ch)
-        ch.client.zadd = AsyncMock(side_effect=ResponseError("NOSCRIPT"))
-
-        with pytest.raises(ResponseError, match="NOSCRIPT"):
-            await ch.queue_bind("q1", "ex1", "rk1")
-
-    async def test_unbind_removes_the_member_in_place_from_a_legacy_set(self):
-        """Unbinding is no reason to convert a table another deployment still writes."""
-        ch = _make_channel()
-        _stub_binding_writes(ch)
-        ch.client.zrem = AsyncMock(side_effect=_wrongtype())
-        ch.client.srem = AsyncMock()
-
-        await ch.queue_unbind("q1", "ex1", "rk1")
-
-        ch.client.srem.assert_awaited_once_with(
-            "_kombu.binding.ex1",
-            BINDING_SEP.join(["rk1", "rk1", "q1"]),
-        )
-
     async def test_the_binding_key_gets_no_ttl_without_queue_expires(self):
         """A per-queue x-expires must not expire a table shared with queues that never do."""
         ch = _make_channel()
@@ -1530,7 +1492,7 @@ class TestBindingLifetime:
 
         await ch.queue_bind("q1", "ex1", "rk1")
 
-        ch.client.pexpire.assert_awaited_once_with("_kombu.binding.ex1", 900_000, gt=True)
+        ch.client.pexpire.assert_awaited_once_with("_kombu.bindings.ex1", 900_000, gt=True)
 
     async def test_a_key_that_has_no_ttl_yet_gets_one(self):
         """PEXPIRE GT reads a missing TTL as infinite and declines, so bootstrap it."""
@@ -1541,7 +1503,7 @@ class TestBindingLifetime:
 
         await ch.queue_bind("q1", "ex1", "rk1")
 
-        assert ch.client.pexpire.await_args_list[-1].args == ("_kombu.binding.ex1", 900_000)
+        assert ch.client.pexpire.await_args_list[-1].args == ("_kombu.bindings.ex1", 900_000)
 
     async def test_a_key_whose_ttl_is_already_longer_is_left_alone(self):
         ch = _make_channel(queue_expires=900)
@@ -1565,26 +1527,6 @@ class TestBindingLifetime:
         fmt, *rest = mock_logger.info.call_args[0]
         assert "q-gone" in fmt % tuple(rest)
 
-    async def test_reading_a_legacy_set_falls_back_to_smembers(self):
-        """Kombu's own Redis transport writes a plain set; stay readable against it."""
-        ch = _make_channel()
-        member = BINDING_SEP.join(["rk1", "rk1", "q1"]).encode()
-        pipe = AsyncMock()
-        pipe.execute = AsyncMock(side_effect=_wrongtype())
-        ch.client.pipeline = MagicMock(return_value=_AsyncContext(pipe))
-        ch.client.smembers = AsyncMock(return_value={member})
-
-        assert await ch._load_bindings("ex1") == [("q1", "rk1", BINDING_SEP.join(["rk1", "rk1", "q1"]))]
-
-    async def test_a_read_error_that_is_not_wrongtype_propagates(self):
-        ch = _make_channel()
-        pipe = AsyncMock()
-        pipe.execute = AsyncMock(side_effect=ResponseError("LOADING"))
-        ch.client.pipeline = MagicMock(return_value=_AsyncContext(pipe))
-
-        with pytest.raises(ResponseError, match="LOADING"):
-            await ch._load_bindings("ex1")
-
     async def test_the_refresh_rescores_the_bindings_this_channel_declared(self):
         ch = _make_channel()
         _stub_binding_writes(ch)
@@ -1597,7 +1539,7 @@ class TestBindingLifetime:
             await ch._refresh_queue_expires()
 
         member = BINDING_SEP.join(["rk1", "rk1", "q1"])
-        pipe.zadd.assert_awaited_once_with("_kombu.binding.ex1", {member: 1900.0}, gt=True)
+        pipe.zadd.assert_awaited_once_with("_kombu.bindings.ex1", {member: 1900.0}, gt=True)
 
     async def test_the_refresh_leaves_another_channels_longer_deadline_alone(self):
         """GT, so a short-lived declarer cannot pull a route out from under a long one."""
@@ -1626,7 +1568,7 @@ class TestBindingLifetime:
 
         member = BINDING_SEP.join(["rk1", "rk1", "q1"])
         assert any(
-            c.args == ("_kombu.binding.ex1", {member: 1900.0}) and c.kwargs == {"gt": True}
+            c.args == ("_kombu.bindings.ex1", {member: 1900.0}) and c.kwargs == {"gt": True}
             for c in pipe.zadd.await_args_list
         )
 
@@ -1673,7 +1615,7 @@ class TestBindingLifetime:
             await ch.publish(b'{"body": "hi"}', exchange="ex1", routing_key="rk1")
 
         member = BINDING_SEP.join(["rk1", "rk1", "q1"])
-        ch.client.zadd.assert_awaited_once_with("_kombu.binding.ex1", {member: float("inf")})
+        ch.client.zadd.assert_awaited_once_with("_kombu.bindings.ex1", {member: float("inf")})
         ch._put_message.assert_awaited_once_with("q1", b'{"body": "hi"}', None, ("ex1", member))
         assert "q1" in caplog.text
 
@@ -1691,7 +1633,7 @@ class TestBindingLifetime:
 
         assert [c.args[0] for c in ch._put_message.await_args_list] == ["q2", "q1"]
         member = BINDING_SEP.join(["user.#", "user.#", "q1"])
-        ch.client.zadd.assert_awaited_once_with("_kombu.binding.topic_ex", {member: float("inf")})
+        ch.client.zadd.assert_awaited_once_with("_kombu.bindings.topic_ex", {member: float("inf")})
 
     async def test_a_binding_still_in_the_table_is_not_written_again(self):
         ch = _make_channel()

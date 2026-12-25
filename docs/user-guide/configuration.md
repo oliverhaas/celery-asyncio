@@ -144,9 +144,9 @@ redis-cli ACL SETUSER celery on '>secret' \
 A rule that names each command needs these for the broker: `BZMPOP`, `CLIENT`,
 `DEL`, `EVALSHA`, `EXEC`, `EXISTS`, `EXPIRE`, `GET`, `HELLO`, `HGET`, `HINCRBY`,
 `HMGET`, `HSET`, `LLEN`, `MULTI`, `PEXPIRE`, `PING`, `PTTL`, `RENAME`, `SCAN`,
-`SCRIPT`, `SELECT`, `SET`, `SMEMBERS`, `SREM`, `TIME`, `TYPE`, `XADD`, `XREAD`,
-`XREVRANGE`, `ZADD`, `ZCARD`, `ZMSCORE`, `ZPOPMIN`, `ZRANGE`, `ZRANGEBYSCORE`,
-`ZREM`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZSCAN` and `ZSCORE`.
+`SCRIPT`, `SELECT`, `SET`, `TIME`, `TYPE`, `XADD`, `XREAD`, `XREVRANGE`, `ZADD`,
+`ZCARD`, `ZMSCORE`, `ZPOPMIN`, `ZRANGE`, `ZRANGEBYSCORE`, `ZREM`,
+`ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZSCAN` and `ZSCORE`.
 
 A worker also reads the length of the lists in which Celery keeps tasks, to warn
 about [tasks that nobody delivers](../getting-started/migration.md#an-existing-redis-or-valkey-broker). Without the
