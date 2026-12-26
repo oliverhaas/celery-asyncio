@@ -20,7 +20,7 @@ from . import local
 
 SERIES = "asyncio"
 
-__version__ = "6.0.0a10"
+__version__ = "6.0.0a11"
 __author__ = "Oliver Haas"
 __contact__ = "ohaas@e1plus.de"
 __homepage__ = "https://oliverhaas.github.io/celery-asyncio/"
